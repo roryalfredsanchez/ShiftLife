@@ -30,6 +30,8 @@ interface Props {
   myDayOverrides: DayOverride[];
   privateEventsCount: number;
   overtimeLogsCount?: number;
+  wellbeingLogsCount?: number;
+  sharedShoppingCount?: number;
   onBack: () => void;
 }
 
@@ -53,6 +55,8 @@ export const PartnerPrivacyPreview: React.FC<Props> = ({
   myDayOverrides,
   privateEventsCount,
   overtimeLogsCount = 0,
+  wellbeingLogsCount = 0,
+  sharedShoppingCount = 0,
   onBack,
 }) => {
   const homeTz = myAvailability?.homeTimeZone || myRotaConfig?.timeZone || DEFAULT_TIME_ZONE;
@@ -282,6 +286,16 @@ export const PartnerPrivacyPreview: React.FC<Props> = ({
             </ul>
           )}
         </div>
+        {/* 5. Collaborative shared shopping list, ideas & home board */}
+        <div className="p-4 rounded-2xl bg-white dark:bg-[#111B2E] border border-slate-900/[0.07] dark:border-white/[0.07] space-y-1.5">
+          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            Shared home hub (collaborative while linked)
+          </p>
+          <p className="text-sm text-slate-700 dark:text-slate-200">
+            Your shared shopping list ({sharedShoppingCount} items), date ideas, and home board notes
+            can be added to and ticked off by both of you. Unlinking removes access immediately.
+          </p>
+        </div>
       </section>
 
       {/* ALWAYS HIDDEN FROM PARTNER */}
@@ -302,7 +316,10 @@ export const PartnerPrivacyPreview: React.FC<Props> = ({
             </li>
             <li className="flex items-center gap-2">
               <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-              <span>Sleep logs, energy &amp; fatigue ratings</span>
+              <span>
+                My Wellbeing: sleep logs, energy, fatigue &amp; exercise plans
+                {wellbeingLogsCount > 0 ? ` (${wellbeingLogsCount} hidden)` : ''}
+              </span>
             </li>
             <li className="flex items-center gap-2">
               <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />

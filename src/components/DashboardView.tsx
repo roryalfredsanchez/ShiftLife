@@ -4,20 +4,34 @@ import {
   CalendarPlus,
   Check,
   ChevronRight,
+  Clock,
+  Heart,
+  HeartPulse,
+  Moon,
   Repeat,
+  ShoppingBasket,
+  SlidersHorizontal,
+  Sparkles,
   Upload,
   WifiOff,
 } from 'lucide-react';
 import type {
   DayOverride,
+  ExercisePlan,
+  HouseholdNote,
+  LeaveAllowanceConfig,
   ManualShift,
   NavSection,
+  OvertimeLog,
   PartnerAvailability,
   PartnerShift,
   Partnership,
   RotaConfig,
   RotaPattern,
   ShiftType,
+  ShoppingItem,
+  SleepLog,
+  WellbeingCheckin,
 } from '../types';
 import {
   computeDashboardSummary,
@@ -34,6 +48,11 @@ import {
   formatUtcInHomeDateTime,
   parseUtcOrLocalTimestamp,
 } from '../utils/togetherEngine';
+import {
+  computeHoursSummaryForRange,
+  computeLeaveBalanceSummary,
+  getWeekRange,
+} from '../utils/workAnalytics';
 import { SevenDayTimeline } from './SevenDayTimeline';
 
 interface Props {
@@ -45,6 +64,13 @@ interface Props {
   dayOverrides: DayOverride[];
   manualShifts: ManualShift[];
   myPartnerShifts: PartnerShift[];
+  leaveAllowance: LeaveAllowanceConfig | null;
+  overtimeLogs: OvertimeLog[];
+  sleepLogs: SleepLog[];
+  wellbeingCheckins: WellbeingCheckin[];
+  exercisePlans: ExercisePlan[];
+  shoppingItems: ShoppingItem[];
+  householdNotes: HouseholdNote[];
   partnership: Partnership | null;
   partnerDisplayName: string | null;
   partnerAvailability: PartnerAvailability | null;
@@ -92,6 +118,13 @@ export const DashboardView: React.FC<Props> = ({
   dayOverrides,
   manualShifts,
   myPartnerShifts,
+  leaveAllowance,
+  overtimeLogs,
+  sleepLogs,
+  wellbeingCheckins,
+  exercisePlans,
+  shoppingItems,
+  householdNotes,
   partnership,
   partnerDisplayName,
   partnerAvailability,
@@ -136,9 +169,9 @@ export const DashboardView: React.FC<Props> = ({
   );
 
   const partnerHasSchedule = Boolean(
-    ((partnerRotaConfig && partnerRotaConfig.cycleDays.length > 0) ||
+    (((partnerRotaConfig && partnerRotaConfig.cycleDays.length > 0) ||
       partnerRotaPatterns.length > 0) &&
-      partnerShiftTypes.length > 0 ||
+      partnerShiftTypes.length > 0) ||
       partnerManualShifts.length > 0 ||
       partnerShifts.length > 0
   );
@@ -262,6 +295,76 @@ export const DashboardView: React.FC<Props> = ({
     [nowMs, rotaConfig, shiftTypes, dayOverrides, manualShifts, rotaPatterns]
   );
 
+  // Interactive Quick-View Summary Metrics
+  const weekHoursSummary = useMemo(() => {
+    const bounds = getWeekRange(summary.todayDate);
+    return computeHoursSummaryForRange({
+      startDate: bounds.startDate,
+      endDate: bounds.endDate,
+      periodMode: 'week',
+      rotaConfig,
+      rotaPatterns,
+      shiftTypes,
+      dayOverrides,
+      manualShifts,
+      partnerShifts: myPartnerShifts,
+      overtimeLogs,
+      timeZone: homeTz,
+    });
+  }, [
+    summary.todayDate,
+    rotaConfig,
+    rotaPatterns,
+    shiftTypes,
+    dayOverrides,
+    manualShifts,
+    myPartnerShifts,
+    overtimeLogs,
+    homeTz,
+  ]);
+
+  const leaveSummary = useMemo(
+    () =>
+      computeLeaveBalanceSummary({
+        todayIso: summary.todayDate,
+        allowanceConfig: leaveAllowance,
+        dayOverrides,
+        rotaConfig,
+        rotaPatterns,
+        shiftTypes,
+      }),
+    [summary.todayDate, leaveAllowance, dayOverrides, rotaConfig, rotaPatterns, shiftTypes]
+  );
+
+  const wellbeingSnapshot = useMemo(() => {
+    const sortedSleep = [...sleepLogs].sort((a, b) => b.date.localeCompare(a.date));
+    const recent7 = sortedSleep.slice(0, 7);
+    const avgSleep =
+      recent7.length > 0
+        ? Math.round((recent7.reduce((acc, s) => acc + s.durationHours, 0) / recent7.length) * 10) /
+          10
+        : null;
+    const latestCheckin = [...wellbeingCheckins].sort((a, b) => b.date.localeCompare(a.date))[0] ?? null;
+    const upcomingExCount = exercisePlans.filter(
+      (p) => !p.completed && p.date >= summary.todayDate
+    ).length;
+    return {
+      avgSleep,
+      latestSleep: sortedSleep[0] ?? null,
+      latestCheckin,
+      upcomingExCount,
+    };
+  }, [sleepLogs, wellbeingCheckins, exercisePlans, summary.todayDate]);
+
+  const shoppingPendingCount = useMemo(
+    () => shoppingItems.filter((item) => !item.checked).length,
+    [shoppingItems]
+  );
+  const openHomeNotesCount = useMemo(
+    () => householdNotes.filter((n) => !n.done).length,
+    [householdNotes]
+  );
+
   const hasAnySchedule =
     summary.hasAnySchedule || rotaPatterns.length > 0 || myPartnerShifts.length > 0;
 
@@ -308,27 +411,47 @@ export const DashboardView: React.FC<Props> = ({
           : 'On leave'
         : 'Off duty';
 
+  // Pick a vibrant, shift-aware ambient hero aura
+  const heroAuraClass = useMemo(() => {
+    if (summary.currentStatus === 'on_shift' || nextCrewDuty.active) return 'hero-aurora-amber';
+    if (
+      summary.nextShift &&
+      (summary.nextShift.crossesMidnight || /\bnight\b/i.test(summary.nextShift.label))
+    ) {
+      return 'hero-aurora-indigo';
+    }
+    if (summary.currentStatus === 'off' && nextTogether?.isNow) return 'hero-aurora-teal';
+    return 'hero-aurora-amber';
+  }, [summary.currentStatus, summary.nextShift, nextCrewDuty.active, nextTogether?.isNow]);
+
+  const activePatternLabel =
+    rotaPatterns[0]?.patternName || rotaConfig?.patternName || (manualShifts.length > 0 ? `${manualShifts.length} custom shifts` : 'Flexible schedule');
+
   return (
-    <div className="space-y-8 sm:space-y-10">
-      {/* Minimal Top Context Row + Single Warm Amber Main Action */}
-      <div className="flex items-center justify-between gap-4">
-        <p className="text-sm text-slate-500 dark:text-slate-400 tabular-nums truncate">
-          <span className="text-[#0F172A] dark:text-[#F1F4F8] font-medium">
-            {formatShortDate(summary.todayDate)}
-          </span>
-          <span aria-hidden="true"> · </span>
-          <span
-            className={
-              summary.currentStatus === 'off'
-                ? 'text-teal-700 dark:text-teal-300'
-                : summary.currentStatus === 'on_shift'
-                  ? 'text-amber-700 dark:text-amber-400'
-                  : 'text-slate-600 dark:text-slate-300'
-            }
-          >
-            {statusLabel}
-          </span>
-        </p>
+    <div className="space-y-6 sm:space-y-8">
+      {/* Top Context Row + Quick Actions */}
+      <div className="flex items-center justify-between gap-3">
+        <div className="min-w-0">
+          <p className="text-sm font-medium tabular-nums text-slate-600 dark:text-slate-300 truncate">
+            <span className="font-semibold text-slate-900 dark:text-white">
+              {formatShortDate(summary.todayDate)}
+            </span>
+            <span aria-hidden="true" className="mx-1.5 opacity-40">
+              ·
+            </span>
+            <span
+              className={
+                summary.currentStatus === 'off'
+                  ? 'font-semibold text-teal-700 dark:text-teal-300'
+                  : summary.currentStatus === 'on_shift'
+                    ? 'font-semibold text-amber-600 dark:text-amber-400'
+                    : 'font-semibold text-indigo-600 dark:text-indigo-300'
+              }
+            >
+              {statusLabel}
+            </span>
+          </p>
+        </div>
 
         {hasAnySchedule && (
           <div className="flex items-center gap-2 shrink-0">
@@ -336,27 +459,27 @@ export const DashboardView: React.FC<Props> = ({
               type="button"
               disabled={!isOnline}
               onClick={() => onOpenRosterImport('screenshot')}
-              className="tap-press min-h-[44px] px-3.5 rounded-xl border border-slate-900/10 dark:border-white/10 bg-white dark:bg-[#111B2E] text-[#0F172A] dark:text-[#F1F4F8] text-sm font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 whitespace-nowrap shrink-0"
+              className="tap-press min-h-[44px] px-3.5 rounded-xl border border-slate-900/10 dark:border-white/10 bg-white/90 dark:bg-[#101C32]/90 text-slate-900 dark:text-slate-100 text-sm font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 whitespace-nowrap shrink-0 shadow-xs"
             >
-              <Upload className="w-4 h-4 text-teal-600 dark:text-teal-400" strokeWidth={1.8} />
+              <Upload className="w-4 h-4 text-teal-600 dark:text-teal-400" strokeWidth={1.9} />
               <span>Import</span>
             </button>
             <button
               type="button"
               disabled={!isOnline}
               onClick={() => onOpenQuickAdd()}
-              className="tap-press min-h-[44px] px-4 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#0B1220] text-sm font-semibold inline-flex items-center gap-2 cursor-pointer disabled:opacity-40 whitespace-nowrap shrink-0"
+              className="tap-press min-h-[44px] px-4 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 whitespace-nowrap shrink-0 shadow-md shadow-amber-500/20"
             >
-              <CalendarPlus className="w-4 h-4" strokeWidth={1.9} />
+              <CalendarPlus className="w-4 h-4" strokeWidth={2} />
               <span>Add shifts</span>
             </button>
           </div>
         )}
       </div>
 
-      {/* Offline Notice (only when offline) */}
+      {/* Offline Notice */}
       {!isOnline && (
-        <div className="flex items-center gap-2.5 text-xs sm:text-sm text-slate-600 dark:text-slate-300 py-2 border-y border-slate-900/[0.07] dark:border-white/[0.07]">
+        <div className="flex items-center gap-2.5 rounded-2xl bg-slate-900/[0.04] dark:bg-white/[0.05] px-4 py-2.5 text-xs sm:text-sm text-slate-600 dark:text-slate-300">
           <WifiOff className="w-4 h-4 shrink-0 text-slate-500 dark:text-slate-400" strokeWidth={1.75} />
           <span className="tabular-nums">
             Offline schedule
@@ -372,14 +495,14 @@ export const DashboardView: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Clash Alert (only when real overlaps exist) */}
+      {/* Clash Alert */}
       {summary.upcomingClashes.length > 0 && (
         <div
           role="alert"
-          className="rounded-xl bg-rose-500/10 border border-rose-500/25 px-4 py-3 flex items-center justify-between gap-3"
+          className="rounded-2xl bg-rose-500/10 border border-rose-500/25 px-4 py-3 flex items-center justify-between gap-3"
         >
           <div className="flex items-center gap-2.5 text-xs sm:text-sm text-rose-900 dark:text-rose-200 min-w-0">
-            <AlertTriangle className="w-4 h-4 shrink-0 text-rose-500" strokeWidth={1.75} />
+            <AlertTriangle className="w-4 h-4 shrink-0 text-rose-500" strokeWidth={1.8} />
             <span className="truncate tabular-nums">
               {summary.upcomingClashes.length}{' '}
               {summary.upcomingClashes.length === 1 ? 'shift clash' : 'shift clashes'} · first on{' '}
@@ -389,7 +512,7 @@ export const DashboardView: React.FC<Props> = ({
           <button
             type="button"
             onClick={() => onInspectDate(summary.upcomingClashes[0].date)}
-            className="tap-press min-h-[40px] px-3 rounded-lg text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-500/10 cursor-pointer whitespace-nowrap shrink-0"
+            className="tap-press min-h-[40px] px-3 rounded-xl text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-500/10 cursor-pointer whitespace-nowrap shrink-0"
           >
             Review
           </button>
@@ -398,16 +521,16 @@ export const DashboardView: React.FC<Props> = ({
 
       {/* NEW USER ONBOARDING (plain, calm, neither option pre-selected) */}
       {!hasAnySchedule ? (
-        <section className="space-y-6 pt-2">
+        <section className="hero-aurora-amber rounded-3xl border border-slate-200/80 dark:border-white/10 bg-white/95 dark:bg-[#0F1A2E]/95 p-6 sm:p-8 space-y-6 shadow-sm">
           <h1
-            className="text-2xl sm:text-3xl font-semibold tracking-tight text-[#0F172A] dark:text-[#F1F4F8]"
+            className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white"
             style={{ textWrap: 'balance' }}
           >
             How do your shifts work?
           </h1>
 
           <div
-            className="grid grid-cols-1 sm:grid-cols-2 gap-3"
+            className="grid grid-cols-1 sm:grid-cols-2 gap-3.5"
             role="radiogroup"
             aria-label="Schedule style"
           >
@@ -416,10 +539,10 @@ export const DashboardView: React.FC<Props> = ({
               role="radio"
               aria-checked={onboardingChoice === 'pattern'}
               onClick={() => setOnboardingChoice('pattern')}
-              className={`tap-press min-h-[104px] p-5 rounded-2xl border text-left flex flex-col justify-between gap-3 cursor-pointer ${
+              className={`tap-press min-h-[112px] p-5 rounded-2xl border text-left flex flex-col justify-between gap-3 cursor-pointer ${
                 onboardingChoice === 'pattern'
-                  ? 'border-amber-500/70 bg-amber-500/[0.08]'
-                  : 'border-slate-900/[0.08] dark:border-white/[0.08] bg-white dark:bg-[#111B2E]'
+                  ? 'border-amber-500 bg-amber-500/12 shadow-sm'
+                  : 'border-slate-900/10 dark:border-white/10 bg-white/80 dark:bg-[#091224]/80'
               }`}
             >
               <div className="flex items-center justify-between">
@@ -429,12 +552,12 @@ export const DashboardView: React.FC<Props> = ({
                       ? 'text-amber-600 dark:text-amber-400'
                       : 'text-slate-500 dark:text-slate-400'
                   }`}
-                  strokeWidth={1.75}
+                  strokeWidth={1.8}
                 />
                 <span
                   className={`w-5 h-5 rounded-full border flex items-center justify-center ${
                     onboardingChoice === 'pattern'
-                      ? 'border-amber-500 bg-amber-500 text-[#0B1220]'
+                      ? 'border-amber-500 bg-amber-500 text-slate-950'
                       : 'border-slate-300 dark:border-slate-600'
                   }`}
                 >
@@ -442,7 +565,7 @@ export const DashboardView: React.FC<Props> = ({
                 </span>
               </div>
               <div>
-                <p className="text-base font-semibold text-[#0F172A] dark:text-[#F1F4F8]">
+                <p className="text-base font-semibold text-slate-900 dark:text-white">
                   I work a repeating pattern
                 </p>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
@@ -456,10 +579,10 @@ export const DashboardView: React.FC<Props> = ({
               role="radio"
               aria-checked={onboardingChoice === 'vary'}
               onClick={() => setOnboardingChoice('vary')}
-              className={`tap-press min-h-[104px] p-5 rounded-2xl border text-left flex flex-col justify-between gap-3 cursor-pointer ${
+              className={`tap-press min-h-[112px] p-5 rounded-2xl border text-left flex flex-col justify-between gap-3 cursor-pointer ${
                 onboardingChoice === 'vary'
-                  ? 'border-amber-500/70 bg-amber-500/[0.08]'
-                  : 'border-slate-900/[0.08] dark:border-white/[0.08] bg-white dark:bg-[#111B2E]'
+                  ? 'border-amber-500 bg-amber-500/12 shadow-sm'
+                  : 'border-slate-900/10 dark:border-white/10 bg-white/80 dark:bg-[#091224]/80'
               }`}
             >
               <div className="flex items-center justify-between">
@@ -469,12 +592,12 @@ export const DashboardView: React.FC<Props> = ({
                       ? 'text-amber-600 dark:text-amber-400'
                       : 'text-slate-500 dark:text-slate-400'
                   }`}
-                  strokeWidth={1.75}
+                  strokeWidth={1.8}
                 />
                 <span
                   className={`w-5 h-5 rounded-full border flex items-center justify-center ${
                     onboardingChoice === 'vary'
-                      ? 'border-amber-500 bg-amber-500 text-[#0B1220]'
+                      ? 'border-amber-500 bg-amber-500 text-slate-950'
                       : 'border-slate-300 dark:border-slate-600'
                   }`}
                 >
@@ -482,7 +605,7 @@ export const DashboardView: React.FC<Props> = ({
                 </span>
               </div>
               <div>
-                <p className="text-base font-semibold text-[#0F172A] dark:text-[#F1F4F8]">
+                <p className="text-base font-semibold text-slate-900 dark:text-white">
                   My shifts vary
                 </p>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
@@ -498,9 +621,9 @@ export const DashboardView: React.FC<Props> = ({
                 type="button"
                 disabled={!isOnline}
                 onClick={onOpenPatternBuilder}
-                className="tap-press w-full sm:w-auto min-h-[48px] px-6 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#0B1220] text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                className="tap-press w-full sm:w-auto min-h-[48px] px-6 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 shadow-md shadow-amber-500/20"
               >
-                <Repeat className="w-4 h-4" strokeWidth={1.9} />
+                <Repeat className="w-4 h-4" strokeWidth={2} />
                 <span>Set up a repeating pattern</span>
               </button>
             )}
@@ -511,18 +634,18 @@ export const DashboardView: React.FC<Props> = ({
                   type="button"
                   disabled={!isOnline}
                   onClick={() => onOpenQuickAdd()}
-                  className="tap-press w-full sm:w-auto min-h-[48px] px-6 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#0B1220] text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                  className="tap-press w-full sm:w-auto min-h-[48px] px-6 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 shadow-md shadow-amber-500/20"
                 >
-                  <CalendarPlus className="w-4 h-4" strokeWidth={1.9} />
+                  <CalendarPlus className="w-4 h-4" strokeWidth={2} />
                   <span>Add shifts</span>
                 </button>
                 <button
                   type="button"
                   disabled={!isOnline}
                   onClick={() => onOpenRosterImport('screenshot')}
-                  className="tap-press w-full sm:w-auto min-h-[48px] px-5 rounded-xl border border-slate-900/10 dark:border-white/10 bg-white dark:bg-[#111B2E] text-[#0F172A] dark:text-[#F1F4F8] text-sm font-medium inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                  className="tap-press w-full sm:w-auto min-h-[48px] px-5 rounded-xl border border-slate-900/10 dark:border-white/10 bg-white dark:bg-[#101C32] text-slate-900 dark:text-slate-100 text-sm font-medium inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
                 >
-                  <Upload className="w-4 h-4 text-teal-600 dark:text-teal-400" strokeWidth={1.8} />
+                  <Upload className="w-4 h-4 text-teal-600 dark:text-teal-400" strokeWidth={1.9} />
                   <span>Import screenshot or .ics</span>
                 </button>
               </div>
@@ -532,39 +655,48 @@ export const DashboardView: React.FC<Props> = ({
       ) : (
         <>
           {/* =============================================================== */}
-          {/* 1. NEXT SHIFT WITH COUNTDOWN                                    */}
+          {/* 1. VIBRANT SHIFT-AWARE HERO + COUNTDOWN                         */}
           {/* =============================================================== */}
-          <section aria-label="Next shift" className="space-y-5">
-            {/* Active Shift Line (shown cleanly above if currently on shift) */}
+          <section
+            aria-label="Next shift"
+            className={`${heroAuraClass} rounded-3xl border border-slate-200/80 dark:border-white/10 bg-white/95 dark:bg-[#0F1A2E]/95 p-5 sm:p-7 shadow-sm space-y-5`}
+          >
+            {/* Active Shift Line */}
             {summary.activeShift && activeRemaining && (
-              <div className="flex flex-wrap items-baseline justify-between gap-2 pb-4 border-b border-slate-900/[0.07] dark:border-white/[0.07]">
-                <p className="text-sm text-slate-600 dark:text-slate-300 tabular-nums">
-                  <span className="font-semibold text-amber-700 dark:text-amber-400">
+              <div className="flex flex-wrap items-baseline justify-between gap-2 pb-4 border-b border-slate-900/[0.08] dark:border-white/[0.08]">
+                <p className="text-sm text-slate-700 dark:text-slate-200 tabular-nums">
+                  <span className="font-semibold text-amber-600 dark:text-amber-400">
                     On shift now
                   </span>
-                  <span aria-hidden="true"> · </span>
-                  <span className="font-medium text-[#0F172A] dark:text-[#F1F4F8]">
+                  <span aria-hidden="true" className="mx-1.5 opacity-40">
+                    ·
+                  </span>
+                  <span className="font-semibold text-slate-900 dark:text-white">
                     {summary.activeShift.label}
                   </span>
-                  <span aria-hidden="true"> · </span>
+                  <span aria-hidden="true" className="mx-1.5 opacity-40">
+                    ·
+                  </span>
                   <span>
                     {summary.activeShift.startTime}–{summary.activeShift.endTime}
                     {summary.activeShift.crossesMidnight ? ' (+1d)' : ''}
                   </span>
                 </p>
-                <p className="text-sm font-semibold tabular-nums text-amber-700 dark:text-amber-400">
+                <p className="font-display text-sm font-bold tabular-nums text-amber-600 dark:text-amber-400">
                   Ends in {activeRemaining.compact}
                 </p>
               </div>
             )}
 
             {summary.nextShift && nextShiftCountdown ? (
-              <div className="space-y-4">
-                <div className="flex items-baseline justify-between gap-3">
+              <div className="space-y-5">
+                <div className="flex items-start justify-between gap-3">
                   <div className="space-y-1 min-w-0">
-                    <p className="text-sm text-slate-500 dark:text-slate-400">Next shift</p>
-                    <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-[#0F172A] dark:text-[#F1F4F8] flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
-                      <span className="text-amber-700 dark:text-amber-400">
+                    <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                      Next shift
+                    </p>
+                    <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
+                      <span className="text-amber-600 dark:text-amber-400">
                         {summary.nextShift.label}
                       </span>
                       <span className="text-base sm:text-lg font-medium text-slate-600 dark:text-slate-300 tabular-nums">
@@ -578,16 +710,16 @@ export const DashboardView: React.FC<Props> = ({
                   <button
                     type="button"
                     onClick={() => onInspectDate(summary.nextShift!.date)}
-                    className="tap-press min-h-[44px] px-2 -mr-2 rounded-xl text-sm font-medium text-slate-500 dark:text-slate-400 hover:text-[#0F172A] dark:hover:text-[#F1F4F8] inline-flex items-center gap-0.5 cursor-pointer shrink-0"
+                    className="tap-press min-h-[44px] px-3 rounded-xl text-sm font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-900/[0.05] dark:hover:bg-white/[0.06] inline-flex items-center gap-0.5 cursor-pointer shrink-0"
                   >
                     <span>Edit</span>
-                    <ChevronRight className="w-4 h-4" strokeWidth={1.75} />
+                    <ChevronRight className="w-4 h-4" strokeWidth={1.8} />
                   </button>
                 </div>
 
-                {/* Open, Aligned Tabular Countdown (no boxed tiles) */}
+                {/* Expressive Outfit Tabular Countdown */}
                 <div
-                  className="flex items-baseline gap-5 sm:gap-8 pt-1"
+                  className="flex items-baseline gap-5 sm:gap-9 pt-1"
                   aria-label="Countdown to next shift"
                 >
                   {[
@@ -597,18 +729,18 @@ export const DashboardView: React.FC<Props> = ({
                     { val: nextShiftCountdown.seconds, unit: 's' },
                   ].map((part) => (
                     <div key={part.unit} className="flex items-baseline gap-1">
-                      <span className="text-4xl sm:text-5xl font-semibold tabular-nums tracking-tight text-[#0F172A] dark:text-[#F1F4F8] leading-none">
+                      <span className="font-display text-4xl sm:text-6xl font-bold tabular-nums tracking-tight text-slate-900 dark:text-white leading-none">
                         {String(part.val).padStart(2, '0')}
                       </span>
-                      <span className="text-base sm:text-lg font-normal text-slate-400 dark:text-slate-500">
+                      <span className="font-display text-base sm:text-xl font-medium text-slate-400 dark:text-slate-500">
                         {part.unit}
                       </span>
                     </div>
                   ))}
                 </div>
 
-                {/* Quiet Metadata + Optional Next Free Together Line */}
-                <div className="space-y-2 pt-0.5">
+                {/* Shift Paid Length + Partner Free Together Link */}
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                   <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 tabular-nums">
                     {formatMinutesAsHours(summary.nextShift.paidMinutes)} paid
                     {summary.nextShift.unpaidBreakMinutes > 0
@@ -627,44 +759,41 @@ export const DashboardView: React.FC<Props> = ({
                     <button
                       type="button"
                       onClick={() => onNavigate('together')}
-                      className="tap-press min-h-[44px] -ml-2 px-2 rounded-xl text-left inline-flex items-center gap-1.5 text-sm text-teal-700 dark:text-teal-300 hover:bg-teal-500/[0.08] cursor-pointer"
+                      className="tap-press min-h-[42px] px-3.5 rounded-xl bg-teal-500/12 hover:bg-teal-500/20 text-left inline-flex items-center gap-1.5 text-xs sm:text-sm font-medium text-teal-800 dark:text-teal-200 cursor-pointer"
                     >
+                      <Heart className="w-3.5 h-3.5 shrink-0 text-teal-600 dark:text-teal-300" />
                       {nextTogether && togetherCountdown ? (
                         <span className="tabular-nums">
-                          <span className="font-medium">
-                            {nextTogether.isNow
-                              ? `Free with ${partnerFirstName || 'partner'} now`
-                              : `Next free with ${partnerFirstName || 'partner'}`}
-                          </span>
-                          <span aria-hidden="true"> · </span>
-                          <span>
-                            {nextTogether.isFullDayOff
-                              ? `${formatShortDate(nextTogether.date)}, all day`
-                              : `${formatShortDate(nextTogether.date)}, ${nextTogether.startTimeLabel}–${nextTogether.endTimeLabel}`}
-                          </span>
+                          {nextTogether.isNow
+                            ? `Together with ${partnerFirstName || 'partner'} now`
+                            : `Together ${
+                                nextTogether.isFullDayOff
+                                  ? `${formatShortDate(nextTogether.date)}`
+                                  : `${formatShortDate(nextTogether.date)} ${nextTogether.startTimeLabel}`
+                              }`}
                         </span>
                       ) : (
                         <span>
                           {partnerHasSchedule
-                            ? `No shared free time in the next 30 days`
+                            ? 'View Together calendar'
                             : `Waiting for ${partnerFirstName || 'partner'}’s schedule`}
                         </span>
                       )}
-                      <ChevronRight className="w-4 h-4 shrink-0 opacity-75" strokeWidth={1.75} />
+                      <ChevronRight className="w-4 h-4 shrink-0 opacity-75" strokeWidth={1.8} />
                     </button>
                   )}
                 </div>
               </div>
             ) : nextCrewDuty.next && nextShiftCountdown ? (
-              <div className="space-y-4">
+              <div className="space-y-5">
                 <div className="space-y-1">
-                  <p className="text-sm text-slate-500 dark:text-slate-400">
+                  <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
                     {nextCrewDuty.next.shift.kind === 'trip' || nextCrewDuty.next.shift.isAwayFromHome
                       ? 'Next trip'
                       : 'Next duty'}
                   </p>
-                  <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-[#0F172A] dark:text-[#F1F4F8] flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
-                    <span className="text-amber-700 dark:text-amber-400">
+                  <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
+                    <span className="text-amber-600 dark:text-amber-400">
                       {nextCrewDuty.next.shift.title}
                     </span>
                     <span className="text-base sm:text-lg font-medium text-slate-600 dark:text-slate-300 tabular-nums">
@@ -675,7 +804,7 @@ export const DashboardView: React.FC<Props> = ({
                 </div>
 
                 <div
-                  className="flex items-baseline gap-5 sm:gap-8 pt-1"
+                  className="flex items-baseline gap-5 sm:gap-9 pt-1"
                   aria-label="Countdown to next duty"
                 >
                   {[
@@ -685,10 +814,10 @@ export const DashboardView: React.FC<Props> = ({
                     { val: nextShiftCountdown.seconds, unit: 's' },
                   ].map((part) => (
                     <div key={part.unit} className="flex items-baseline gap-1">
-                      <span className="text-4xl sm:text-5xl font-semibold tabular-nums tracking-tight text-[#0F172A] dark:text-[#F1F4F8] leading-none">
+                      <span className="font-display text-4xl sm:text-6xl font-bold tabular-nums tracking-tight text-slate-900 dark:text-white leading-none">
                         {String(part.val).padStart(2, '0')}
                       </span>
-                      <span className="text-base sm:text-lg font-normal text-slate-400 dark:text-slate-500">
+                      <span className="font-display text-base sm:text-xl font-medium text-slate-400 dark:text-slate-500">
                         {part.unit}
                       </span>
                     </div>
@@ -699,37 +828,26 @@ export const DashboardView: React.FC<Props> = ({
                   <button
                     type="button"
                     onClick={() => onNavigate('together')}
-                    className="tap-press min-h-[44px] -ml-2 px-2 rounded-xl text-left inline-flex items-center gap-1.5 text-sm text-teal-700 dark:text-teal-300 hover:bg-teal-500/[0.08] cursor-pointer"
+                    className="tap-press min-h-[42px] px-3.5 rounded-xl bg-teal-500/12 hover:bg-teal-500/20 text-left inline-flex items-center gap-1.5 text-xs sm:text-sm font-medium text-teal-800 dark:text-teal-200 cursor-pointer"
                   >
+                    <Heart className="w-3.5 h-3.5 shrink-0 text-teal-600 dark:text-teal-300" />
                     {nextTogether && togetherCountdown ? (
                       <span className="tabular-nums">
-                        <span className="font-medium">
-                          {nextTogether.isNow
-                            ? `Free with ${partnerFirstName || 'partner'} now`
-                            : `Next free with ${partnerFirstName || 'partner'}`}
-                        </span>
-                        <span aria-hidden="true"> · </span>
-                        <span>
-                          {nextTogether.isFullDayOff
-                            ? `${formatShortDate(nextTogether.date)}, all day`
-                            : `${formatShortDate(nextTogether.date)}, ${nextTogether.startTimeLabel}–${nextTogether.endTimeLabel}`}
-                        </span>
+                        {nextTogether.isNow
+                          ? `Together with ${partnerFirstName || 'partner'} now`
+                          : `Next together · ${formatShortDate(nextTogether.date)}`}
                       </span>
                     ) : (
-                      <span>
-                        {partnerHasSchedule
-                          ? `No shared free time in the next 30 days`
-                          : `Waiting for ${partnerFirstName || 'partner'}’s schedule`}
-                      </span>
+                      <span>Open Together</span>
                     )}
-                    <ChevronRight className="w-4 h-4 shrink-0 opacity-75" strokeWidth={1.75} />
+                    <ChevronRight className="w-4 h-4 shrink-0 opacity-75" strokeWidth={1.8} />
                   </button>
                 )}
               </div>
             ) : (
               <div className="space-y-4">
-                <p className="text-sm text-slate-500 dark:text-slate-400">Next shift</p>
-                <p className="text-2xl font-semibold tracking-tight text-[#0F172A] dark:text-[#F1F4F8]">
+                <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Next shift</p>
+                <p className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
                   No upcoming shifts
                 </p>
                 {!rotaConfig && (
@@ -737,9 +855,9 @@ export const DashboardView: React.FC<Props> = ({
                     type="button"
                     disabled={!isOnline}
                     onClick={onOpenPatternBuilder}
-                    className="tap-press min-h-[44px] px-4 rounded-xl bg-slate-900/[0.06] dark:bg-white/[0.08] text-sm font-medium text-[#0F172A] dark:text-[#F1F4F8] inline-flex items-center gap-2 cursor-pointer disabled:opacity-40"
+                    className="tap-press min-h-[44px] px-4 rounded-xl bg-amber-500 text-slate-950 text-sm font-semibold inline-flex items-center gap-2 cursor-pointer disabled:opacity-40"
                   >
-                    <Repeat className="w-4 h-4" strokeWidth={1.75} />
+                    <Repeat className="w-4 h-4" strokeWidth={1.9} />
                     <span>Set up a repeating pattern</span>
                   </button>
                 )}
@@ -750,7 +868,7 @@ export const DashboardView: React.FC<Props> = ({
           {/* =============================================================== */}
           {/* 2. SIGNATURE 7-DAY REAL-TIME TIMELINE                           */}
           {/* =============================================================== */}
-          <div className="pt-8 border-t border-slate-900/[0.07] dark:border-white/[0.07]">
+          <section className="rounded-3xl border border-slate-200/80 dark:border-white/10 bg-white/95 dark:bg-[#0F1A2E]/95 p-5 sm:p-6 shadow-sm">
             <SevenDayTimeline
               rows={timelineRows}
               hasPartner={Boolean(partnership)}
@@ -758,18 +876,216 @@ export const DashboardView: React.FC<Props> = ({
               onInspectDate={onInspectDate}
               onOpenCalendar={() => onNavigate('calendar')}
             />
-          </div>
+          </section>
 
           {/* =============================================================== */}
-          {/* 3. UPCOMING DAYS OFF                                            */}
+          {/* 3. INTERACTIVE QUICK-VIEW SUMMARY (LIFE AT A GLANCE)            */}
+          {/* =============================================================== */}
+          <section aria-label="Quick view summary" className="space-y-3.5">
+            <div className="flex items-center justify-between">
+              <h2 className="font-display text-lg font-semibold tracking-tight text-slate-900 dark:text-white">
+                At a glance
+              </h2>
+              <span className="text-xs text-slate-500 dark:text-slate-400">Tap any card to open</span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              {/* Card 1: My Wellbeing (Private) */}
+              <button
+                type="button"
+                onClick={() => onNavigate('wellbeing')}
+                className="tap-press group rounded-3xl border border-indigo-200/70 dark:border-indigo-400/20 bg-white/95 dark:bg-[#0F1A2E]/95 p-4.5 text-left transition hover:border-indigo-400/60 shadow-sm cursor-pointer"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <div className="flex h-9 w-9 items-center justify-center rounded-2xl bg-indigo-500/15 text-indigo-600 dark:text-indigo-300">
+                      <HeartPulse className="h-4.5 w-4.5" />
+                    </div>
+                    <div>
+                      <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                        My wellbeing
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">Private sleep & energy</p>
+                    </div>
+                  </div>
+                  <ChevronRight className="h-4 w-4 text-slate-400 transition group-hover:translate-x-0.5" />
+                </div>
+
+                <div className="mt-4 flex items-end justify-between gap-3">
+                  <div>
+                    <p className="font-display text-2xl font-bold tabular-nums text-slate-900 dark:text-white">
+                      {wellbeingSnapshot.avgSleep !== null ? `${wellbeingSnapshot.avgSleep}h` : 'Log sleep'}
+                    </p>
+                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                      {wellbeingSnapshot.latestCheckin
+                        ? `Energy ${wellbeingSnapshot.latestCheckin.energyLevel}/5 · Fatigue ${wellbeingSnapshot.latestCheckin.fatigueLevel}/5`
+                        : 'Takes under 10 seconds'}
+                    </p>
+                  </div>
+                  <div className="text-right text-xs font-medium text-indigo-600 dark:text-indigo-300 tabular-nums">
+                    {wellbeingSnapshot.upcomingExCount > 0
+                      ? `${wellbeingSnapshot.upcomingExCount} workout${wellbeingSnapshot.upcomingExCount === 1 ? '' : 's'}`
+                      : 'Plan movement'}
+                  </div>
+                </div>
+              </button>
+
+              {/* Card 2: Hours & Annual Leave */}
+              <button
+                type="button"
+                onClick={() => onNavigate('hours')}
+                className="tap-press group rounded-3xl border border-amber-200/70 dark:border-amber-400/20 bg-white/95 dark:bg-[#0F1A2E]/95 p-4.5 text-left transition hover:border-amber-400/60 shadow-sm cursor-pointer"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <div className="flex h-9 w-9 items-center justify-center rounded-2xl bg-amber-500/15 text-amber-600 dark:text-amber-300">
+                      <Clock className="h-4.5 w-4.5" />
+                    </div>
+                    <div>
+                      <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                        Hours & leave
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">This week & allowance</p>
+                    </div>
+                  </div>
+                  <ChevronRight className="h-4 w-4 text-slate-400 transition group-hover:translate-x-0.5" />
+                </div>
+
+                <div className="mt-4 flex items-end justify-between gap-3">
+                  <div>
+                    <p className="font-display text-2xl font-bold tabular-nums text-slate-900 dark:text-white">
+                      {formatMinutesAsHours(weekHoursSummary.totalWorkedMinutes)}
+                    </p>
+                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                      This week · {weekHoursSummary.shiftCount}{' '}
+                      {weekHoursSummary.shiftCount === 1 ? 'shift' : 'shifts'}
+                    </p>
+                  </div>
+                  <div className="text-right text-xs font-medium text-amber-700 dark:text-amber-300 tabular-nums">
+                    {leaveSummary.remaining} {leaveSummary.unit} leave left
+                  </div>
+                </div>
+              </button>
+
+              {/* Card 3: Together & Shared Shopping / Home Hub */}
+              <button
+                type="button"
+                onClick={() => onNavigate('together')}
+                className="tap-press group rounded-3xl border border-teal-200/70 dark:border-teal-400/20 bg-white/95 dark:bg-[#0F1A2E]/95 p-4.5 text-left transition hover:border-teal-400/60 shadow-sm cursor-pointer"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <div className="flex h-9 w-9 items-center justify-center rounded-2xl bg-teal-500/15 text-teal-600 dark:text-teal-300">
+                      {partnership ? (
+                        <ShoppingBasket className="h-4.5 w-4.5" />
+                      ) : (
+                        <Heart className="h-4.5 w-4.5" />
+                      )}
+                    </div>
+                    <div>
+                      <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                        Together & home
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        {partnership
+                          ? `Synced with ${partnerFirstName || 'partner'}`
+                          : 'Link partner & shared lists'}
+                      </p>
+                    </div>
+                  </div>
+                  <ChevronRight className="h-4 w-4 text-slate-400 transition group-hover:translate-x-0.5" />
+                </div>
+
+                <div className="mt-4 flex items-end justify-between gap-3">
+                  <div>
+                    <p className="font-display text-2xl font-bold tabular-nums text-slate-900 dark:text-white">
+                      {partnership
+                        ? shoppingPendingCount > 0
+                          ? `${shoppingPendingCount} to buy`
+                          : nextTogether
+                            ? formatShortDate(nextTogether.date)
+                            : 'Synced'
+                        : 'Invite partner'}
+                    </p>
+                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                      {partnership
+                        ? `${openHomeNotesCount} home ${openHomeNotesCount === 1 ? 'note' : 'notes'} · shopping & ideas`
+                        : 'Two-lane view, shopping list & ideas'}
+                    </p>
+                  </div>
+                  <div className="text-right text-xs font-medium text-teal-700 dark:text-teal-300">
+                    {partnership ? 'Open hub' : 'Set up'}
+                  </div>
+                </div>
+              </button>
+
+              {/* Card 4: Active Rota & Patterns */}
+              <button
+                type="button"
+                onClick={() => onNavigate('setup')}
+                className="tap-press group rounded-3xl border border-sky-200/70 dark:border-sky-400/20 bg-white/95 dark:bg-[#0F1A2E]/95 p-4.5 text-left transition hover:border-sky-400/60 shadow-sm cursor-pointer"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <div className="flex h-9 w-9 items-center justify-center rounded-2xl bg-sky-500/15 text-sky-600 dark:text-sky-300">
+                      <SlidersHorizontal className="h-4.5 w-4.5" />
+                    </div>
+                    <div>
+                      <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                        Rota & patterns
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        Manage shift types & dates
+                      </p>
+                    </div>
+                  </div>
+                  <ChevronRight className="h-4 w-4 text-slate-400 transition group-hover:translate-x-0.5" />
+                </div>
+
+                <div className="mt-4 flex items-end justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="font-display truncate text-xl font-bold text-slate-900 dark:text-white">
+                      {activePatternLabel}
+                    </p>
+                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                      {shiftTypes.length} shift {shiftTypes.length === 1 ? 'type' : 'types'} ·{' '}
+                      {rotaPatterns.length || (rotaConfig ? 1 : 0)}{' '}
+                      {(rotaPatterns.length || (rotaConfig ? 1 : 0)) === 1 ? 'pattern' : 'patterns'}
+                    </p>
+                  </div>
+                  <div className="shrink-0 text-right text-xs font-medium text-sky-700 dark:text-sky-300">
+                    Configure
+                  </div>
+                </div>
+              </button>
+            </div>
+          </section>
+
+          {/* =============================================================== */}
+          {/* 4. UPCOMING DAYS OFF                                            */}
           {/* =============================================================== */}
           <section
             aria-label="Upcoming days off"
-            className="pt-8 border-t border-slate-900/[0.07] dark:border-white/[0.07] space-y-4"
+            className="rounded-3xl border border-slate-200/80 dark:border-white/10 bg-white/95 dark:bg-[#0F1A2E]/95 p-5 sm:p-6 shadow-sm space-y-3"
           >
-            <h2 className="text-base sm:text-lg font-semibold tracking-tight text-[#0F172A] dark:text-[#F1F4F8]">
-              Upcoming days off
-            </h2>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Sparkles className="h-4.5 w-4.5 text-teal-500" />
+                <h2 className="font-display text-lg font-semibold tracking-tight text-slate-900 dark:text-white">
+                  Upcoming days off
+                </h2>
+              </div>
+              {wellbeingSnapshot.latestSleep && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('wellbeing')}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 dark:text-indigo-300 hover:underline cursor-pointer"
+                >
+                  <Moon className="h-3.5 w-3.5" />
+                  <span>Last sleep {wellbeingSnapshot.latestSleep.durationHours}h</span>
+                </button>
+              )}
+            </div>
 
             {upcomingDaysOffRuns.length === 0 ? (
               <p className="text-sm text-slate-500 dark:text-slate-400">
@@ -784,14 +1100,14 @@ export const DashboardView: React.FC<Props> = ({
                       key={run.startDate}
                       type="button"
                       onClick={() => onInspectDate(run.startDate)}
-                      className="tap-press w-full min-h-[56px] py-3.5 flex items-center justify-between gap-4 text-left cursor-pointer rounded-xl -mx-2 px-2 hover:bg-slate-900/[0.03] dark:hover:bg-white/[0.03]"
+                      className="tap-press w-full min-h-[56px] py-3 flex items-center justify-between gap-4 text-left cursor-pointer rounded-xl -mx-2 px-2 hover:bg-slate-900/[0.03] dark:hover:bg-white/[0.04]"
                     >
                       <div className="flex items-baseline gap-4 min-w-0">
                         <span
-                          className={`tabular-nums shrink-0 ${
+                          className={`font-display tabular-nums shrink-0 ${
                             isFirst
-                              ? 'text-2xl sm:text-3xl font-semibold text-teal-700 dark:text-teal-300'
-                              : 'text-lg font-semibold text-teal-700/80 dark:text-teal-300/80'
+                              ? 'text-2xl sm:text-3xl font-bold text-teal-600 dark:text-teal-300'
+                              : 'text-lg font-semibold text-teal-600/80 dark:text-teal-300/80'
                           }`}
                         >
                           {run.lengthDays}{' '}
@@ -800,14 +1116,14 @@ export const DashboardView: React.FC<Props> = ({
                           </span>
                         </span>
 
-                        <span className="text-sm font-medium text-[#0F172A] dark:text-[#F1F4F8] tabular-nums truncate">
+                        <span className="text-sm font-medium text-slate-900 dark:text-slate-100 tabular-nums truncate">
                           {formatRangeDates(run.startDate, run.endDate)}
                         </span>
                       </div>
 
                       <div className="flex items-center gap-1.5 shrink-0 text-xs sm:text-sm text-slate-500 dark:text-slate-400 tabular-nums">
                         <span>{formatRelativeStart(run.startsInDays, run.isCurrent)}</span>
-                        <ChevronRight className="w-4 h-4 opacity-60" strokeWidth={1.75} />
+                        <ChevronRight className="w-4 h-4 opacity-60" strokeWidth={1.8} />
                       </div>
                     </button>
                   );

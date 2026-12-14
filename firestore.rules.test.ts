@@ -1641,8 +1641,183 @@ describe('ShiftLife Firestore Security Rules — Privacy & Isolation Suite', () 
     expect(engine.canGet(`users/${ALICE.uid}/rotaPatterns/pat_summer`, BOB)).toBe(false);
     expect(engine.canList(`users/${ALICE.uid}/rotaPatterns`, BOB)).toBe(false);
   });
+
+  it('enforces strictly private V4 Wellbeing (sleepLogs, wellbeingCheckins, exercisePlans) and collaborative active-partnership hub collections', () => {
+    const pid = linkAliceAndBob('SHFT-V400-8821');
+
+    // --- 1. Strictly private V4 ExercisePlans (Tier A: Owner-Only) ---
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/exercisePlans/exr_01`, ALICE, {
+        ownerId: ALICE.uid,
+        date: '2026-12-16',
+        title: '30m brisk walk before Late',
+        activityType: 'walk',
+        startTime: '10:30',
+        durationMinutes: 30,
+        intensity: 'moderate',
+        shiftContext: 'Before Late shift',
+        completed: false,
+        notes: 'Keep it light after yesterday',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Reject shadow field or invalid duration on exercisePlans
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/exercisePlans/exr_bad`, ALICE, {
+        ownerId: ALICE.uid,
+        date: '2026-12-16',
+        title: 'Too short',
+        activityType: 'walk',
+        startTime: '10:30',
+        durationMinutes: 1,
+        intensity: 'gentle',
+        shiftContext: '',
+        completed: false,
+        notes: '',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // Linked partner Bob and stranger Charlie are DENIED all access to Alice's exercisePlans, sleepLogs, and wellbeingCheckins
+    expect(engine.canGet(`users/${ALICE.uid}/exercisePlans/exr_01`, BOB)).toBe(false);
+    expect(engine.canList(`users/${ALICE.uid}/exercisePlans`, BOB)).toBe(false);
+    expect(engine.canGet(`users/${ALICE.uid}/exercisePlans/exr_01`, CHARLIE)).toBe(false);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}/exercisePlans/exr_01`, BOB, {
+        completed: true,
+        updatedAt: now,
+      })
+    ).toBe(false);
+    expect(engine.canDelete(`users/${ALICE.uid}/exercisePlans/exr_01`, BOB)).toBe(false);
+
+    // Owner Alice can read, update, and delete her own exercisePlans
+    expect(engine.canGet(`users/${ALICE.uid}/exercisePlans/exr_01`, ALICE)).toBe(true);
+    expect(engine.canList(`users/${ALICE.uid}/exercisePlans`, ALICE)).toBe(true);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}/exercisePlans/exr_01`, ALICE, {
+        completed: true,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // --- 2. Collaborative Shared Shopping List (Active Linked Partners Only) ---
+    expect(
+      engine.canCreate(`partnerships/${pid}/shoppingItems/shp_01`, ALICE, {
+        pairId: pid,
+        addedByUid: ALICE.uid,
+        addedByName: 'Alice Mercer',
+        name: 'Oat milk',
+        quantity: '2 cartons',
+        category: 'dairy',
+        checked: false,
+        checkedByName: '',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Both Alice and linked partner Bob can read, list, and check off shared shopping items
+    expect(engine.canGet(`partnerships/${pid}/shoppingItems/shp_01`, BOB)).toBe(true);
+    expect(engine.canList(`partnerships/${pid}/shoppingItems`, BOB)).toBe(true);
+    expect(
+      engine.canUpdate(`partnerships/${pid}/shoppingItems/shp_01`, BOB, {
+        checked: true,
+        checkedByName: 'Bob Lin',
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Bob CANNOT spoof addedByUid when creating a shopping item
+    expect(
+      engine.canCreate(`partnerships/${pid}/shoppingItems/shp_spoof`, BOB, {
+        pairId: pid,
+        addedByUid: ALICE.uid,
+        addedByName: 'Alice Mercer',
+        name: 'Spoofed',
+        quantity: '',
+        category: 'other',
+        checked: false,
+        checkedByName: '',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // Unrelated stranger Charlie is completely DENIED on shoppingItems
+    expect(engine.canGet(`partnerships/${pid}/shoppingItems/shp_01`, CHARLIE)).toBe(false);
+    expect(engine.canList(`partnerships/${pid}/shoppingItems`, CHARLIE)).toBe(false);
+    expect(
+      engine.canCreate(`partnerships/${pid}/shoppingItems/shp_stranger`, CHARLIE, {
+        pairId: pid,
+        addedByUid: CHARLIE.uid,
+        addedByName: 'Charlie',
+        name: 'Intruder item',
+        quantity: '',
+        category: 'other',
+        checked: false,
+        checkedByName: '',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(false);
+    expect(engine.canDelete(`partnerships/${pid}/shoppingItems/shp_01`, CHARLIE)).toBe(false);
+
+    // --- 3. Collaborative Couple Ideas & Household Notes ---
+    expect(
+      engine.canCreate(`partnerships/${pid}/coupleIdeas/ida_01`, BOB, {
+        pairId: pid,
+        addedByUid: BOB.uid,
+        addedByName: 'Bob Lin',
+        title: 'Coastal walk and fish & chips',
+        category: 'outdoors',
+        durationBucket: 'half_day',
+        notes: 'Next sunny off-day together',
+        done: false,
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+    expect(engine.canGet(`partnerships/${pid}/coupleIdeas/ida_01`, ALICE)).toBe(true);
+    expect(
+      engine.canUpdate(`partnerships/${pid}/coupleIdeas/ida_01`, ALICE, {
+        done: true,
+        updatedAt: now,
+      })
+    ).toBe(true);
+    expect(engine.canGet(`partnerships/${pid}/coupleIdeas/ida_01`, CHARLIE)).toBe(false);
+
+    expect(
+      engine.canCreate(`partnerships/${pid}/householdNotes/hnt_01`, ALICE, {
+        pairId: pid,
+        addedByUid: ALICE.uid,
+        addedByName: 'Alice Mercer',
+        text: 'Green recycling bin out tonight',
+        kind: 'chore',
+        targetDate: '2026-12-17',
+        done: false,
+        pinned: true,
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+    expect(engine.canGet(`partnerships/${pid}/householdNotes/hnt_01`, BOB)).toBe(true);
+    expect(
+      engine.canUpdate(`partnerships/${pid}/householdNotes/hnt_01`, BOB, {
+        done: true,
+        updatedAt: now,
+      })
+    ).toBe(true);
+    expect(engine.canGet(`partnerships/${pid}/householdNotes/hnt_01`, CHARLIE)).toBe(false);
+
+    // --- 4. Instant revocation upon unlinking ---
+    expect(engine.canDelete(`partnerships/${pid}`, ALICE)).toBe(true);
+    expect(engine.canGet(`partnerships/${pid}/shoppingItems/shp_01`, ALICE)).toBe(false);
+    expect(engine.canGet(`partnerships/${pid}/shoppingItems/shp_01`, BOB)).toBe(false);
+    expect(engine.canList(`partnerships/${pid}/shoppingItems`, BOB)).toBe(false);
+    expect(engine.canGet(`partnerships/${pid}/coupleIdeas/ida_01`, BOB)).toBe(false);
+    expect(engine.canGet(`partnerships/${pid}/householdNotes/hnt_01`, ALICE)).toBe(false);
+  });
 });
-
-
-
-

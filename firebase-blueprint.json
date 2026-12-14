@@ -1390,6 +1390,269 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "ExercisePlan": {
+      "title": "ExercisePlan",
+      "description": "Owner-only exercise or movement session planned around upcoming shifts. Never visible to a partner.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "date": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "activityType": {
+          "type": "string",
+          "enum": ["walk", "run", "gym", "yoga", "cycle", "swim", "home", "other"]
+        },
+        "startTime": {
+          "type": "string",
+          "maxLength": 5
+        },
+        "durationMinutes": {
+          "type": "number"
+        },
+        "intensity": {
+          "type": "string",
+          "enum": ["gentle", "moderate", "strong"]
+        },
+        "shiftContext": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "completed": {
+          "type": "boolean"
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "date",
+        "title",
+        "activityType",
+        "startTime",
+        "durationMinutes",
+        "intensity",
+        "shiftContext",
+        "completed",
+        "notes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ShoppingItem": {
+      "title": "ShoppingItem",
+      "description": "Shared grocery or shopping list item accessible collaboratively by both active members of a partnership.",
+      "type": "object",
+      "properties": {
+        "pairId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 257,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "addedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "addedByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "quantity": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "category": {
+          "type": "string",
+          "enum": ["produce", "dairy", "pantry", "household", "pharmacy", "other"]
+        },
+        "checked": {
+          "type": "boolean"
+        },
+        "checkedByName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "pairId",
+        "addedByUid",
+        "addedByName",
+        "name",
+        "quantity",
+        "category",
+        "checked",
+        "checkedByName",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CoupleIdea": {
+      "title": "CoupleIdea",
+      "description": "Shared date or day-off bucket list idea accessible collaboratively by both active members of a partnership.",
+      "type": "object",
+      "properties": {
+        "pairId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 257,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "addedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "addedByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "category": {
+          "type": "string",
+          "enum": ["food", "outdoors", "at_home", "day_trip", "treat"]
+        },
+        "durationBucket": {
+          "type": "string",
+          "enum": ["quick", "half_day", "full_day"]
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "done": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "pairId",
+        "addedByUid",
+        "addedByName",
+        "title",
+        "category",
+        "durationBucket",
+        "notes",
+        "done",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "HouseholdNote": {
+      "title": "HouseholdNote",
+      "description": "Shared household pinboard note, chore, or countdown accessible collaboratively by both active members of a partnership.",
+      "type": "object",
+      "properties": {
+        "pairId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 257,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "addedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "addedByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["note", "chore", "countdown"]
+        },
+        "targetDate": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "done": {
+          "type": "boolean"
+        },
+        "pinned": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "pairId",
+        "addedByUid",
+        "addedByName",
+        "text",
+        "kind",
+        "targetDate",
+        "done",
+        "pinned",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -1481,6 +1744,10 @@
       "schema": { "$ref": "#/entities/OvertimeLog" },
       "description": "Strictly private logged overtime hours, multipliers, and notes. Owner only."
     },
+    "/users/{uid}/exercisePlans/{planId}": {
+      "schema": { "$ref": "#/entities/ExercisePlan" },
+      "description": "Strictly private exercise and movement plans scheduled around shifts. Owner only."
+    },
     "/partnerInvites/{inviteCode}": {
       "schema": { "$ref": "#/entities/PartnerInvite" },
       "description": "One-time partner invitation records."
@@ -1488,6 +1755,18 @@
     "/partnerships/{pairId}": {
       "schema": { "$ref": "#/entities/Partnership" },
       "description": "Active two-person partnership Master Gate. Deleting revokes partner access immediately."
+    },
+    "/partnerships/{pairId}/shoppingItems/{itemId}": {
+      "schema": { "$ref": "#/entities/ShoppingItem" },
+      "description": "Shared grocery and shopping list items editable by both active linked partners. Access revoked immediately upon unlinking."
+    },
+    "/partnerships/{pairId}/coupleIdeas/{ideaId}": {
+      "schema": { "$ref": "#/entities/CoupleIdea" },
+      "description": "Shared date and day-off ideas bucket list editable by both active linked partners. Access revoked immediately upon unlinking."
+    },
+    "/partnerships/{pairId}/householdNotes/{noteId}": {
+      "schema": { "$ref": "#/entities/HouseholdNote" },
+      "description": "Shared household pinboard notes, chores, and couple countdowns editable by both active linked partners. Access revoked immediately upon unlinking."
     }
   }
 }

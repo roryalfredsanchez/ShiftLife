@@ -101,6 +101,60 @@ function readFileAsBase64(file: File): Promise<string> {
   });
 }
 
+/**
+ * Downscales large Retina screenshots (max 1600px longest side, JPEG 0.85) in-browser
+ * so uploads shrink from 4-8 MB to ~250-500 KB and Gemini Vision responds much faster.
+ */
+async function compressScreenshotForScan(
+  file: File
+): Promise<{ base64: string; mimeType: string; finalBytes: number }> {
+  if (file.size <= 350 * 1024) {
+    const base64 = await readFileAsBase64(file);
+    return { base64, mimeType: file.type, finalBytes: file.size };
+  }
+
+  try {
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const image = new Image();
+        image.onload = () => resolve(image);
+        image.onerror = () => reject(new Error('Could not decode image'));
+        image.src = objectUrl;
+      });
+
+      const MAX_DIM = 1600;
+      const scale = Math.min(1, MAX_DIM / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+      const targetW = Math.max(1, Math.round(img.naturalWidth * scale));
+      const targetH = Math.max(1, Math.round(img.naturalHeight * scale));
+
+      const canvas = document.createElement('canvas');
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Canvas unavailable');
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, targetW, targetH);
+      ctx.drawImage(img, 0, 0, targetW, targetH);
+
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+      const commaIdx = dataUrl.indexOf(',');
+      const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+      const approxBytes = Math.round((base64.length * 3) / 4);
+      if (approxBytes < file.size) {
+        return { base64, mimeType: 'image/jpeg', finalBytes: approxBytes };
+      }
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+  } catch {
+    // Graceful fallback to original bytes if canvas is unavailable
+  }
+
+  const base64 = await readFileAsBase64(file);
+  return { base64, mimeType: file.type, finalBytes: file.size };
+}
+
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
@@ -128,11 +182,16 @@ export const RosterImportModal: React.FC<Props> = ({
 
   // Screenshot scan state (kept strictly in memory; cleared right after scan & on unmount)
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [previewThumbUrl, setPreviewThumbUrl] = useState<string | null>(null);
   const [referenceYearMonth, setReferenceYearMonth] = useState<string>(todayIso.slice(0, 7));
   const [scanTimeZone, setScanTimeZone] = useState<string>(homeTz);
   const [scanning, setScanning] = useState(false);
+  const [scanStage, setScanStage] = useState<'idle' | 'optimising' | 'reading' | 'matching'>('idle');
+  const [scanElapsedSec, setScanElapsedSec] = useState(0);
+  const [scanSizeNote, setScanSizeNote] = useState<string>('');
   const [scanError, setScanError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const scanAbortRef = useRef<AbortController | null>(null);
 
   // Calendar (.ics) state
   const [feedUrl, setFeedUrl] = useState('');
@@ -178,12 +237,38 @@ export const RosterImportModal: React.FC<Props> = ({
     setLocalCodes(rosterCodes);
   }, [rosterCodes]);
 
-  // Ensure any in-memory file reference is dropped on unmount
+  // Live elapsed timer while scanning so user clearly sees progress
+  useEffect(() => {
+    if (!scanning) {
+      setScanElapsedSec(0);
+      return;
+    }
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => {
+      setScanElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [scanning]);
+
+  // Ensure any in-memory file reference, preview object URL, or active scan is dropped on unmount
   useEffect(() => {
     return () => {
+      scanAbortRef.current?.abort();
       setSelectedFile(null);
     };
   }, []);
+
+  useEffect(() => {
+    if (!selectedFile) {
+      setPreviewThumbUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(selectedFile);
+    setPreviewThumbUrl(url);
+    return () => {
+      URL.revokeObjectURL(url);
+    };
+  }, [selectedFile]);
 
   // Re-evaluate duplicate/update matching if existingPartnerShifts changes while preview is open
   useEffect(() => {
@@ -265,6 +350,15 @@ export const RosterImportModal: React.FC<Props> = ({
     setSelectedFile(file);
   };
 
+  const handleCancelScan = () => {
+    scanAbortRef.current?.abort();
+    scanAbortRef.current = null;
+    setScanning(false);
+    setScanStage('idle');
+    setScanSizeNote('');
+    setScanError('Scan cancelled.');
+  };
+
   const handleScanScreenshot = async () => {
     if (!selectedFile) {
       setScanError('Choose a roster screenshot first.');
@@ -273,6 +367,11 @@ export const RosterImportModal: React.FC<Props> = ({
     setScanError(null);
     setSaveError(null);
     setScanning(true);
+    setScanStage('optimising');
+    setScanSizeNote('');
+
+    const controller = new AbortController();
+    scanAbortRef.current = controller;
 
     try {
       const idToken = await auth.currentUser?.getIdToken();
@@ -281,24 +380,34 @@ export const RosterImportModal: React.FC<Props> = ({
         return;
       }
 
-      const imageBase64 = await readFileAsBase64(selectedFile);
-      const mimeType = selectedFile.type;
+      const originalSize = selectedFile.size;
       const fileName = selectedFile.name;
+      const compressed = await compressScreenshotForScan(selectedFile);
+      if (controller.signal.aborted) return;
+
+      if (compressed.finalBytes < originalSize) {
+        setScanSizeNote(
+          `Optimised ${formatBytes(originalSize)} → ${formatBytes(compressed.finalBytes)} for faster scan`
+        );
+      }
 
       // Immediately release File selection reference so the screenshot isn't retained in component state
       setSelectedFile(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
 
+      setScanStage('reading');
+
       const res = await fetch('/api/parse-roster-screenshot', {
         method: 'POST',
+        signal: controller.signal,
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${idToken}`,
           'X-Requested-With': 'ShiftLife-Roster-Import',
         },
         body: JSON.stringify({
-          imageBase64,
-          mimeType,
+          imageBase64: compressed.base64,
+          mimeType: compressed.mimeType,
           homeTimeZone: scanTimeZone,
           referenceYearMonth,
           knownCodes: localCodes.map((c) => ({
@@ -324,6 +433,8 @@ export const RosterImportModal: React.FC<Props> = ({
         setScanError(data?.error || 'Could not read shifts from that screenshot.');
         return;
       }
+
+      setScanStage('matching');
 
       const rawEntries = Array.isArray(data.entries) ? data.entries : [];
       if (rawEntries.length === 0) {
@@ -353,11 +464,16 @@ export const RosterImportModal: React.FC<Props> = ({
       setDetectedHintBanner(hintParts.join(' · '));
       setPreviewFilter('all');
     } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') {
+        return;
+      }
       setScanError(
         err instanceof Error ? err.message : 'Network error while reading the screenshot.'
       );
     } finally {
+      scanAbortRef.current = null;
       setScanning(false);
+      setScanStage('idle');
     }
   };
 
@@ -826,27 +942,36 @@ export const RosterImportModal: React.FC<Props> = ({
                   />
                   <label
                     htmlFor="roster-screenshot-file"
-                    className="flex min-h-[84px] cursor-pointer flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 bg-slate-50/80 px-4 py-4 text-center transition hover:border-amber-500/70 hover:bg-amber-50/40 dark:border-slate-700 dark:bg-[#0E1729]/60 dark:hover:border-amber-400/60 dark:hover:bg-amber-500/5"
+                    className="flex min-h-[92px] cursor-pointer flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 bg-slate-50/80 px-4 py-4 text-center transition hover:border-amber-500/70 hover:bg-amber-50/40 dark:border-slate-700 dark:bg-[#0E1729]/60 dark:hover:border-amber-400/60 dark:hover:bg-amber-500/5"
                   >
-                    <FileUp className="h-5 w-5 text-slate-500 dark:text-slate-400" />
-                    {selectedFile ? (
-                      <div className="mt-1.5">
-                        <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                          {selectedFile.name}
-                        </p>
-                        <p className="text-xs text-slate-500 dark:text-slate-400">
-                          {formatBytes(selectedFile.size)} · Tap to choose a different image
-                        </p>
+                    {selectedFile && previewThumbUrl ? (
+                      <div className="flex w-full items-center gap-3 text-left">
+                        <img
+                          src={previewThumbUrl}
+                          alt="Selected roster screenshot preview"
+                          className="h-16 w-16 shrink-0 rounded-xl border border-slate-200/80 object-cover dark:border-slate-700"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
+                            {selectedFile.name}
+                          </p>
+                          <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                            {formatBytes(selectedFile.size)} · Ready to scan · Tap to swap image
+                          </p>
+                        </div>
                       </div>
                     ) : (
-                      <div className="mt-1.5">
-                        <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
-                          Choose a screenshot
-                        </p>
-                        <p className="text-xs text-slate-500 dark:text-slate-400">
-                          PNG, JPEG, or WebP · Up to 8 MB
-                        </p>
-                      </div>
+                      <>
+                        <FileUp className="h-5 w-5 text-amber-500" />
+                        <div className="mt-1.5">
+                          <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
+                            Choose a screenshot
+                          </p>
+                          <p className="text-xs text-slate-500 dark:text-slate-400">
+                            PNG, JPEG, or WebP · Automatically optimised for fast scanning
+                          </p>
+                        </div>
+                      </>
                     )}
                   </label>
                 </div>
@@ -861,7 +986,8 @@ export const RosterImportModal: React.FC<Props> = ({
                       type="month"
                       value={referenceYearMonth}
                       onChange={(e) => setReferenceYearMonth(e.target.value)}
-                      className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm tabular-nums text-slate-900 focus:border-amber-500 focus:outline-none dark:border-slate-700 dark:bg-[#0E1729] dark:text-slate-100"
+                      disabled={scanning}
+                      className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm tabular-nums text-slate-900 focus:border-amber-500 focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-[#0E1729] dark:text-slate-100"
                     />
                   </label>
 
@@ -872,7 +998,8 @@ export const RosterImportModal: React.FC<Props> = ({
                     <select
                       value={scanTimeZone}
                       onChange={(e) => setScanTimeZone(e.target.value)}
-                      className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm text-slate-900 focus:border-amber-500 focus:outline-none dark:border-slate-700 dark:bg-[#0E1729] dark:text-slate-100"
+                      disabled={scanning}
+                      className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm text-slate-900 focus:border-amber-500 focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-[#0E1729] dark:text-slate-100"
                     >
                       {timeZoneOptions.map((tzOpt) => (
                         <option key={tzOpt} value={tzOpt}>
@@ -883,11 +1010,63 @@ export const RosterImportModal: React.FC<Props> = ({
                   </label>
                 </div>
 
-                {localCodes.length > 0 && (
+                {localCodes.length > 0 && !scanning && (
                   <p className="mt-3 text-xs text-teal-700 dark:text-teal-300">
                     Using your {localCodes.length} taught roster{' '}
                     {localCodes.length === 1 ? 'code' : 'codes'} to decode abbreviations automatically.
                   </p>
+                )}
+
+                {scanning && (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="mt-4 rounded-2xl border border-amber-500/30 bg-amber-500/[0.08] p-4"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2.5">
+                        <Loader2 className="h-4 w-4 animate-spin text-amber-500" />
+                        <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                          {scanStage === 'optimising'
+                            ? 'Optimising screenshot…'
+                            : scanStage === 'reading'
+                              ? 'Reading dates and shift times…'
+                              : 'Matching your roster codes…'}
+                        </span>
+                      </div>
+                      <span className="text-xs font-semibold tabular-nums text-amber-700 dark:text-amber-300">
+                        {scanElapsedSec}s
+                      </span>
+                    </div>
+
+                    {/* Visual step progress bar */}
+                    <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-slate-200/80 dark:bg-slate-800">
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-amber-500 via-amber-400 to-teal-400 transition-all duration-500"
+                        style={{
+                          width:
+                            scanStage === 'optimising'
+                              ? '24%'
+                              : scanStage === 'reading'
+                                ? `${Math.min(86, 40 + scanElapsedSec * 5)}%`
+                                : '96%',
+                        }}
+                      />
+                    </div>
+
+                    <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
+                      <span>
+                        {scanSizeNote || 'Working on your screenshot — usually takes 3–8 seconds.'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleCancelScan}
+                        className="min-h-[34px] rounded-lg px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-500/10 dark:text-rose-300"
+                      >
+                        Cancel scan
+                      </button>
+                    </div>
+                  </div>
                 )}
 
                 {scanError && (
@@ -897,24 +1076,17 @@ export const RosterImportModal: React.FC<Props> = ({
                   </div>
                 )}
 
-                <button
-                  type="button"
-                  onClick={handleScanScreenshot}
-                  disabled={!selectedFile || scanning}
-                  className="mt-4 flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-amber-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {scanning ? (
-                    <>
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                      <span>Reading screenshot…</span>
-                    </>
-                  ) : (
-                    <>
-                      <Sparkles className="h-4 w-4" />
-                      <span>Read screenshot into preview</span>
-                    </>
-                  )}
-                </button>
+                {!scanning && (
+                  <button
+                    type="button"
+                    onClick={handleScanScreenshot}
+                    disabled={!selectedFile}
+                    className="tap-press mt-4 flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-amber-500 px-4 py-2.5 text-sm font-semibold text-slate-950 shadow-md shadow-amber-500/20 transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <Sparkles className="h-4 w-4" />
+                    <span>Read screenshot into preview</span>
+                  </button>
+                )}
               </div>
             </div>
           )}

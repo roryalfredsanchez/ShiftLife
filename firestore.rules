@@ -94,6 +94,16 @@ service cloud.firestore {
         && get(/databases/$(database)/documents/partnerships/$(pairId(ownerUid, request.auth.uid))).data.status == 'active';
     }
 
+    // Master Gate: Active member of a specific partnership document.
+    // Deleting /partnerships/{pid} revokes access to all partnership subcollections instantaneously.
+    function isActivePartnershipMember(pid) {
+      return isSignedIn()
+        && isValidPairId(pid)
+        && exists(/databases/$(database)/documents/partnerships/$(pid))
+        && get(/databases/$(database)/documents/partnerships/$(pid)).data.status == 'active'
+        && request.auth.uid in get(/databases/$(database)/documents/partnerships/$(pid)).data.members;
+    }
+
     // =========================================================================
     // VALIDATION BLUEPRINTS (PILLAR 2: ANTI-UPDATE-GAP & STRICT ALLOWLISTS)
     // =========================================================================
@@ -626,6 +636,102 @@ service cloud.firestore {
         && data.multiplier is number && data.multiplier >= 1 && data.multiplier <= 5
         && data.compensation in ['paid', 'toil']
         && data.note is string && data.note.size() <= 400
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Tier A (strictly owner-only): private exercise plans scheduled around shifts.
+    function isValidExercisePlan(data, uid) {
+      return data.keys().hasAll([
+          'ownerId', 'date', 'title', 'activityType', 'startTime',
+          'durationMinutes', 'intensity', 'shiftContext', 'completed', 'notes',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'date', 'title', 'activityType', 'startTime',
+          'durationMinutes', 'intensity', 'shiftContext', 'completed', 'notes',
+          'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == uid
+        && isValidId(data.ownerId)
+        && isValidDateStr(data.date)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
+        && data.activityType in ['walk', 'run', 'gym', 'yoga', 'cycle', 'swim', 'home', 'other']
+        && isValidOptionalTimeStr(data.startTime)
+        && data.durationMinutes is number && data.durationMinutes >= 5 && data.durationMinutes <= 360
+        && data.intensity in ['gentle', 'moderate', 'strong']
+        && data.shiftContext is string && data.shiftContext.size() <= 60
+        && data.completed is bool
+        && data.notes is string && data.notes.size() <= 400
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Tier C (active partnership collaborative): shared shopping/grocery item.
+    function isValidShoppingItem(data, pid) {
+      return data.keys().hasAll([
+          'pairId', 'addedByUid', 'addedByName', 'name', 'quantity',
+          'category', 'checked', 'checkedByName', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'pairId', 'addedByUid', 'addedByName', 'name', 'quantity',
+          'category', 'checked', 'checkedByName', 'createdAt', 'updatedAt'
+        ])
+        && data.pairId == pid
+        && isValidPairId(data.pairId)
+        && isValidId(data.addedByUid)
+        && data.addedByName is string && data.addedByName.size() >= 1 && data.addedByName.size() <= 80
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.quantity is string && data.quantity.size() <= 30
+        && data.category in ['produce', 'dairy', 'pantry', 'household', 'pharmacy', 'other']
+        && data.checked is bool
+        && data.checkedByName is string && data.checkedByName.size() <= 80
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Tier C (active partnership collaborative): shared date & day-off bucket list idea.
+    function isValidCoupleIdea(data, pid) {
+      return data.keys().hasAll([
+          'pairId', 'addedByUid', 'addedByName', 'title', 'category',
+          'durationBucket', 'notes', 'done', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'pairId', 'addedByUid', 'addedByName', 'title', 'category',
+          'durationBucket', 'notes', 'done', 'createdAt', 'updatedAt'
+        ])
+        && data.pairId == pid
+        && isValidPairId(data.pairId)
+        && isValidId(data.addedByUid)
+        && data.addedByName is string && data.addedByName.size() >= 1 && data.addedByName.size() <= 80
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.category in ['food', 'outdoors', 'at_home', 'day_trip', 'treat']
+        && data.durationBucket in ['quick', 'half_day', 'full_day']
+        && data.notes is string && data.notes.size() <= 300
+        && data.done is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Tier C (active partnership collaborative): shared household pinboard note, chore, or countdown.
+    function isValidHouseholdNote(data, pid) {
+      return data.keys().hasAll([
+          'pairId', 'addedByUid', 'addedByName', 'text', 'kind',
+          'targetDate', 'done', 'pinned', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'pairId', 'addedByUid', 'addedByName', 'text', 'kind',
+          'targetDate', 'done', 'pinned', 'createdAt', 'updatedAt'
+        ])
+        && data.pairId == pid
+        && isValidPairId(data.pairId)
+        && isValidId(data.addedByUid)
+        && data.addedByName is string && data.addedByName.size() >= 1 && data.addedByName.size() <= 80
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 240
+        && data.kind in ['note', 'chore', 'countdown']
+        && isValidOptionalDateStr(data.targetDate)
+        && data.done is bool
+        && data.pinned is bool
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -1201,6 +1307,32 @@ service cloud.firestore {
           ]);
         allow delete: if isVerifiedOwner(uid) && isValidId(uid) && isValidId(logId);
       }
+
+      // -----------------------------------------------------------------------
+      // TIER A (STRICTLY PRIVATE — OWNER ONLY): EXERCISE PLANS AROUND SHIFTS
+      // -----------------------------------------------------------------------
+      match /exercisePlans/{planId} {
+        allow get: if isOwner(uid) && isValidId(uid) && isValidId(planId);
+        allow list: if isOwner(uid) && isValidId(uid) && existing().ownerId == uid;
+        allow create: if isVerifiedOwner(uid)
+          && isValidId(uid)
+          && isValidId(planId)
+          && isValidExercisePlan(incoming(), uid)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isVerifiedOwner(uid)
+          && isValidId(uid)
+          && isValidId(planId)
+          && isValidExercisePlan(incoming(), uid)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'date', 'title', 'activityType', 'startTime', 'durationMinutes',
+            'intensity', 'shiftContext', 'completed', 'notes', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(uid) && isValidId(uid) && isValidId(planId);
+      }
     }
 
     // =========================================================================
@@ -1350,6 +1482,96 @@ service cloud.firestore {
       allow delete: if isVerifiedUser()
         && isValidPairId(pid)
         && request.auth.uid in existing().members;
+
+      // -----------------------------------------------------------------------
+      // SHARED SHOPPING & GROCERY LIST (ACTIVE LINKED PARTNERS ONLY)
+      // -----------------------------------------------------------------------
+      match /shoppingItems/{itemId} {
+        allow get: if isValidId(itemId) && isActivePartnershipMember(pid);
+        allow list: if existing().pairId == pid && isActivePartnershipMember(pid);
+        allow create: if isVerifiedUser()
+          && isValidId(itemId)
+          && isValidShoppingItem(incoming(), pid)
+          && incoming().addedByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isActivePartnershipMember(pid);
+        allow update: if isVerifiedUser()
+          && isValidId(itemId)
+          && isValidShoppingItem(incoming(), pid)
+          && incoming().pairId == existing().pairId
+          && incoming().addedByUid == existing().addedByUid
+          && incoming().addedByName == existing().addedByName
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'quantity', 'category', 'checked', 'checkedByName', 'updatedAt'
+          ])
+          && isActivePartnershipMember(pid);
+        allow delete: if isVerifiedUser()
+          && isValidId(itemId)
+          && isActivePartnershipMember(pid);
+      }
+
+      // -----------------------------------------------------------------------
+      // SHARED DATE & DAY-OFF IDEAS BUCKET LIST (ACTIVE LINKED PARTNERS ONLY)
+      // -----------------------------------------------------------------------
+      match /coupleIdeas/{ideaId} {
+        allow get: if isValidId(ideaId) && isActivePartnershipMember(pid);
+        allow list: if existing().pairId == pid && isActivePartnershipMember(pid);
+        allow create: if isVerifiedUser()
+          && isValidId(ideaId)
+          && isValidCoupleIdea(incoming(), pid)
+          && incoming().addedByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isActivePartnershipMember(pid);
+        allow update: if isVerifiedUser()
+          && isValidId(ideaId)
+          && isValidCoupleIdea(incoming(), pid)
+          && incoming().pairId == existing().pairId
+          && incoming().addedByUid == existing().addedByUid
+          && incoming().addedByName == existing().addedByName
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'category', 'durationBucket', 'notes', 'done', 'updatedAt'
+          ])
+          && isActivePartnershipMember(pid);
+        allow delete: if isVerifiedUser()
+          && isValidId(ideaId)
+          && isActivePartnershipMember(pid);
+      }
+
+      // -----------------------------------------------------------------------
+      // SHARED HOUSEHOLD PINBOARD NOTES & CHORES (ACTIVE LINKED PARTNERS ONLY)
+      // -----------------------------------------------------------------------
+      match /householdNotes/{noteId} {
+        allow get: if isValidId(noteId) && isActivePartnershipMember(pid);
+        allow list: if existing().pairId == pid && isActivePartnershipMember(pid);
+        allow create: if isVerifiedUser()
+          && isValidId(noteId)
+          && isValidHouseholdNote(incoming(), pid)
+          && incoming().addedByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isActivePartnershipMember(pid);
+        allow update: if isVerifiedUser()
+          && isValidId(noteId)
+          && isValidHouseholdNote(incoming(), pid)
+          && incoming().pairId == existing().pairId
+          && incoming().addedByUid == existing().addedByUid
+          && incoming().addedByName == existing().addedByName
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'text', 'kind', 'targetDate', 'done', 'pinned', 'updatedAt'
+          ])
+          && isActivePartnershipMember(pid);
+        allow delete: if isVerifiedUser()
+          && isValidId(noteId)
+          && isActivePartnershipMember(pid);
+      }
     }
   }
 }

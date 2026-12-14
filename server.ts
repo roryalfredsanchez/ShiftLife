@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 
@@ -449,7 +449,8 @@ async function parseRosterScreenshotWithGemini(params: {
     'Extract every visible shift, duty, trip, or coded day from this roster screenshot into the JSON schema.',
   ].join('\n');
 
-  const response = await ai.models.generateContent({
+  const GEMINI_SCAN_TIMEOUT_MS = 45_000;
+  const geminiPromise = ai.models.generateContent({
     model: 'gemini-4-hydrogen',
     contents: {
       parts: [
@@ -464,6 +465,7 @@ async function parseRosterScreenshotWithGemini(params: {
     },
     config: {
       systemInstruction,
+      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
       responseMimeType: 'application/json',
       responseSchema: {
         type: Type.OBJECT,
@@ -557,6 +559,18 @@ async function parseRosterScreenshotWithGemini(params: {
       },
     },
   });
+
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    setTimeout(() => {
+      reject(
+        new Error(
+          'Scanning took longer than expected. Try cropping closer to the roster table and scanning again.'
+        )
+      );
+    }, GEMINI_SCAN_TIMEOUT_MS);
+  });
+
+  const response = await Promise.race([geminiPromise, timeoutPromise]);
 
   const rawJson = (response.text ?? '').trim();
   if (!rawJson) {
@@ -781,6 +795,24 @@ async function startServer() {
       },
       appType: 'spa',
     });
+    if (hmrDisabled) {
+      app.get('/@vite/client', async (_req, res, next) => {
+        try {
+          const transformed = await vite.transformRequest('/@vite/client');
+          if (!transformed?.code) {
+            next();
+            return;
+          }
+          const patched = transformed.code.replace(
+            'transport.connect(createHMRHandler(handleMessage));',
+            '/* HMR WebSocket disabled via DISABLE_HMR=true */'
+          );
+          res.type('application/javascript').send(patched);
+        } catch (err) {
+          next(err);
+        }
+      });
+    }
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');

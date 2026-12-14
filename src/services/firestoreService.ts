@@ -18,12 +18,21 @@ import { auth, db, googleProvider, handleFirestoreError, OperationType } from '.
 import type {
   AvailabilityStatus,
   Budget,
+  CoupleIdea,
+  CoupleIdeaCategory,
+  CoupleIdeaDuration,
   CurrencyCode,
   DayOverride,
   DayOverrideType,
   EventKind,
+  ExerciseActivityType,
+  ExerciseIntensity,
+  ExercisePlan,
   Goal,
+  GroceryCategory,
   Habit,
+  HouseholdNote,
+  HouseholdNoteKind,
   LeaveAllowanceConfig,
   LeaveAllowanceUnit,
   LifeTask,
@@ -48,6 +57,7 @@ import type {
   ShiftColor,
   ShiftKind,
   ShiftType,
+  ShoppingItem,
   SleepLog,
   SleepType,
   TaskPriority,
@@ -901,6 +911,247 @@ export async function deleteWellbeingCheckin(uid: string, id: string): Promise<v
   }
 }
 
+export async function createExercisePlan(
+  uid: string,
+  input: {
+    date: string;
+    title: string;
+    activityType: ExerciseActivityType;
+    startTime: string;
+    durationMinutes: number;
+    intensity: ExerciseIntensity;
+    shiftContext: string;
+    notes: string;
+  }
+): Promise<string> {
+  const id = makeSafeId('exr');
+  try {
+    await setDoc(doc(db, 'users', uid, 'exercisePlans', id), {
+      ownerId: uid,
+      date: clampStr(input.date, 10),
+      title: clampStr(input.title, 100) || 'Movement session',
+      activityType: input.activityType,
+      startTime: clampStr(input.startTime, 5),
+      durationMinutes: clampNum(Math.round(input.durationMinutes), 5, 360),
+      intensity: input.intensity,
+      shiftContext: clampStr(input.shiftContext, 60),
+      completed: false,
+      notes: clampStr(input.notes, 400),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return id;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `users/${uid}/exercisePlans/${id}`);
+  }
+}
+
+export async function toggleExercisePlanCompleted(
+  uid: string,
+  id: string,
+  completed: boolean
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'users', uid, 'exercisePlans', id), {
+      completed: Boolean(completed),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}/exercisePlans/${id}`);
+  }
+}
+
+export async function deleteExercisePlan(uid: string, id: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'exercisePlans', id));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `users/${uid}/exercisePlans/${id}`);
+  }
+}
+
+// ============================================================================
+// SHARED TOGETHERNESS HUB (ACTIVE PARTNERSHIP COLLABORATIVE SUBCOLLECTIONS)
+// ============================================================================
+
+export async function addShoppingItem(
+  pairId: string,
+  addedByUid: string,
+  addedByName: string,
+  input: {
+    name: string;
+    quantity: string;
+    category: GroceryCategory;
+  }
+): Promise<string> {
+  const id = makeSafeId('shp');
+  try {
+    await setDoc(doc(db, 'partnerships', pairId, 'shoppingItems', id), {
+      pairId,
+      addedByUid,
+      addedByName: clampStr(addedByName, 80) || 'Partner',
+      name: clampStr(input.name, 100) || 'Item',
+      quantity: clampStr(input.quantity, 30),
+      category: input.category,
+      checked: false,
+      checkedByName: '',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return id;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `partnerships/${pairId}/shoppingItems/${id}`);
+  }
+}
+
+export async function toggleShoppingItemChecked(
+  pairId: string,
+  itemId: string,
+  checked: boolean,
+  checkedByName: string
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'partnerships', pairId, 'shoppingItems', itemId), {
+      checked: Boolean(checked),
+      checkedByName: checked ? clampStr(checkedByName, 80) : '',
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `partnerships/${pairId}/shoppingItems/${itemId}`);
+  }
+}
+
+export async function deleteShoppingItem(pairId: string, itemId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'partnerships', pairId, 'shoppingItems', itemId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `partnerships/${pairId}/shoppingItems/${itemId}`);
+  }
+}
+
+export async function clearCheckedShoppingItems(
+  pairId: string,
+  checkedIds: string[]
+): Promise<void> {
+  if (checkedIds.length === 0) return;
+  try {
+    const batch = writeBatch(db);
+    checkedIds.slice(0, 200).forEach((id) => {
+      batch.delete(doc(db, 'partnerships', pairId, 'shoppingItems', id));
+    });
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `partnerships/${pairId}/shoppingItems/clear`);
+  }
+}
+
+export async function addCoupleIdea(
+  pairId: string,
+  addedByUid: string,
+  addedByName: string,
+  input: {
+    title: string;
+    category: CoupleIdeaCategory;
+    durationBucket: CoupleIdeaDuration;
+    notes: string;
+  }
+): Promise<string> {
+  const id = makeSafeId('ida');
+  try {
+    await setDoc(doc(db, 'partnerships', pairId, 'coupleIdeas', id), {
+      pairId,
+      addedByUid,
+      addedByName: clampStr(addedByName, 80) || 'Partner',
+      title: clampStr(input.title, 120) || 'Date idea',
+      category: input.category,
+      durationBucket: input.durationBucket,
+      notes: clampStr(input.notes, 300),
+      done: false,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return id;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `partnerships/${pairId}/coupleIdeas/${id}`);
+  }
+}
+
+export async function toggleCoupleIdeaDone(
+  pairId: string,
+  ideaId: string,
+  done: boolean
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'partnerships', pairId, 'coupleIdeas', ideaId), {
+      done: Boolean(done),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `partnerships/${pairId}/coupleIdeas/${ideaId}`);
+  }
+}
+
+export async function deleteCoupleIdea(pairId: string, ideaId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'partnerships', pairId, 'coupleIdeas', ideaId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `partnerships/${pairId}/coupleIdeas/${ideaId}`);
+  }
+}
+
+export async function addHouseholdNote(
+  pairId: string,
+  addedByUid: string,
+  addedByName: string,
+  input: {
+    text: string;
+    kind: HouseholdNoteKind;
+    targetDate: string;
+    pinned: boolean;
+  }
+): Promise<string> {
+  const id = makeSafeId('hnt');
+  try {
+    await setDoc(doc(db, 'partnerships', pairId, 'householdNotes', id), {
+      pairId,
+      addedByUid,
+      addedByName: clampStr(addedByName, 80) || 'Partner',
+      text: clampStr(input.text, 240) || 'Note',
+      kind: input.kind,
+      targetDate: clampStr(input.targetDate, 10),
+      done: false,
+      pinned: Boolean(input.pinned),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return id;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `partnerships/${pairId}/householdNotes/${id}`);
+  }
+}
+
+export async function updateHouseholdNote(
+  pairId: string,
+  noteId: string,
+  patch: { done?: boolean; pinned?: boolean }
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'partnerships', pairId, 'householdNotes', noteId), {
+      ...patch,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `partnerships/${pairId}/householdNotes/${noteId}`);
+  }
+}
+
+export async function deleteHouseholdNote(pairId: string, noteId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'partnerships', pairId, 'householdNotes', noteId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `partnerships/${pairId}/householdNotes/${noteId}`);
+  }
+}
+
 // ============================================================================
 // MY MONEY (STRICTLY PRIVATE: PAY, OVERTIME, BILLS, EXPENSES, BUDGETS)
 // ============================================================================
@@ -1311,8 +1562,15 @@ export async function confirmPartnerInviteAtomically(
   }
 }
 
+const PARTNERSHIP_SUBCOLLECTIONS = ['shoppingItems', 'coupleIdeas', 'householdNotes'] as const;
+
 export async function unlinkPartnershipImmediately(pairId: string): Promise<void> {
   try {
+    for (const sub of PARTNERSHIP_SUBCOLLECTIONS) {
+      await deleteQueryInChunks(() =>
+        query(collection(db, 'partnerships', pairId, sub), where('pairId', '==', pairId), limit(400))
+      );
+    }
     await deleteDoc(doc(db, 'partnerships', pairId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `partnerships/${pairId}`);
@@ -2055,6 +2313,7 @@ const USER_SUBCOLLECTIONS = [
   'sharedEvents',
   'sleepLogs',
   'wellbeingCheckins',
+  'exercisePlans',
   'moneyEntries',
   'budgets',
   'lifeTasks',
@@ -2141,10 +2400,18 @@ export async function deleteAccountAndAllData(uid: string): Promise<void> {
   }
 
   try {
-    // 1. Delete ALL active partnerships first so partner access stops immediately
-    await deleteQueryInChunks(() =>
-      query(collection(db, 'partnerships'), where('members', 'array-contains', uid), limit(400))
+    // 1. Delete ALL active partnership subcollections + partnerships first so partner access stops immediately
+    const activePSnap = await getDocs(
+      query(collection(db, 'partnerships'), where('members', 'array-contains', uid), limit(20))
     );
+    for (const pDoc of activePSnap.docs) {
+      for (const sub of PARTNERSHIP_SUBCOLLECTIONS) {
+        await deleteQueryInChunks(() =>
+          query(collection(db, 'partnerships', pDoc.id, sub), where('pairId', '==', pDoc.id), limit(400))
+        );
+      }
+      await deleteDoc(pDoc.ref);
+    }
 
     // 2. Delete ALL invites created by this user
     await deleteQueryInChunks(() =>
@@ -2197,9 +2464,12 @@ export async function deleteAccountAndAllData(uid: string): Promise<void> {
 // Re-export type helpers for clean imports
 export type {
   Budget,
+  CoupleIdea,
   DayOverride,
+  ExercisePlan,
   Goal,
   Habit,
+  HouseholdNote,
   LeaveAllowanceConfig,
   LifeTask,
   ManualShift,
@@ -2217,6 +2487,7 @@ export type {
   RotaPattern,
   SharedEvent,
   ShiftType,
+  ShoppingItem,
   SleepLog,
   UserAccount,
   WellbeingCheckin,

@@ -26,8 +26,10 @@ import {
 } from 'lucide-react';
 import type {
   AvailabilityStatus,
+  CoupleIdea,
   DayOverride,
   EventKind,
+  HouseholdNote,
   ManualShift,
   PartnerAvailability,
   PartnerInvite,
@@ -37,6 +39,7 @@ import type {
   RotaPattern,
   SharedEvent,
   ShiftType,
+  ShoppingItem,
   UserAccount,
 } from '../types';
 import {
@@ -80,6 +83,7 @@ import { CombinedTogetherCalendar } from './CombinedTogetherCalendar';
 import { CrewDutyAndImportModal } from './CrewDutyAndImportModal';
 import { PartnerPrivacyPreview } from './PartnerPrivacyPreview';
 import { SwapImpactPreviewCard } from './SwapImpactPreviewCard';
+import { TogetherHubPanel } from './TogetherHubPanel';
 
 interface Props {
   uid: string;
@@ -106,6 +110,10 @@ interface Props {
   acceptedInvites: PartnerInvite[];
   privateEventsCount: number;
   overtimeLogsCount?: number;
+  wellbeingLogsCount?: number;
+  shoppingItems: ShoppingItem[];
+  coupleIdeas: CoupleIdea[];
+  householdNotes: HouseholdNote[];
   initialInviteCode: string | null;
   onClearInitialInvite: () => void;
   onOpenRosterImport: (tab?: 'screenshot' | 'ics' | 'codes') => void;
@@ -193,6 +201,10 @@ export const TogetherView: React.FC<Props> = ({
   acceptedInvites,
   privateEventsCount,
   overtimeLogsCount = 0,
+  wellbeingLogsCount = 0,
+  shoppingItems,
+  coupleIdeas,
+  householdNotes,
   initialInviteCode,
   onClearInitialInvite,
   onOpenRosterImport,
@@ -895,6 +907,8 @@ export const TogetherView: React.FC<Props> = ({
         myDayOverrides={myDayOverrides}
         privateEventsCount={privateEventsCount}
         overtimeLogsCount={overtimeLogsCount}
+        wellbeingLogsCount={wellbeingLogsCount}
+        sharedShoppingCount={shoppingItems.length}
         onBack={() => setShowPrivacyPreview(false)}
       />
     );
@@ -910,7 +924,7 @@ export const TogetherView: React.FC<Props> = ({
       {/* Top Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-[#0F172A] dark:text-[#F1F4F8]">
+          <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-[#0F172A] dark:text-[#F1F4F8]">
             Together
           </h1>
           {partnership && partnerDisplayName && (
@@ -1930,6 +1944,23 @@ export const TogetherView: React.FC<Props> = ({
               </div>
             )}
           </section>
+
+          {/* 5. SHARED HOME HUB: GROCERY & SHOPPING LIST, DATE IDEAS & HOME BOARD */}
+          <div className="pt-8 border-t border-slate-900/[0.07] dark:border-white/[0.07]">
+            <TogetherHubPanel
+              pairId={partnership.pairId}
+              uid={uid}
+              myDisplayName={account.displayName}
+              partnerFirstName={partnerFirstName}
+              homeTimeZone={homeTz}
+              nextTogetherLengthHours={
+                nextTogether ? Math.round((nextTogether.durationMinutes / 60) * 10) / 10 : null
+              }
+              shoppingItems={shoppingItems}
+              coupleIdeas={coupleIdeas}
+              householdNotes={householdNotes}
+            />
+          </div>
         </>
       )}
 

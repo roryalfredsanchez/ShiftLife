@@ -29,9 +29,15 @@ export type DayOverrideType = 'swap' | 'sickness' | 'annual_leave' | 'overtime';
 export type DstTransitionType = 'none' | 'spring_forward' | 'autumn_fall_back';
 export type LiveShiftStatus = 'on_shift' | 'on_leave' | 'off';
 
-export type NavSection = 'dashboard' | 'calendar' | 'hours' | 'setup' | 'together';
+export type NavSection = 'dashboard' | 'calendar' | 'wellbeing' | 'hours' | 'setup' | 'together';
 export type LeaveAllowanceUnit = 'days' | 'hours';
 export type OvertimeCompensation = 'paid' | 'toil';
+export type ExerciseActivityType = 'walk' | 'run' | 'gym' | 'yoga' | 'cycle' | 'swim' | 'home' | 'other';
+export type ExerciseIntensity = 'gentle' | 'moderate' | 'strong';
+export type GroceryCategory = 'produce' | 'dairy' | 'pantry' | 'household' | 'pharmacy' | 'other';
+export type CoupleIdeaCategory = 'food' | 'outdoors' | 'at_home' | 'day_trip' | 'treat';
+export type CoupleIdeaDuration = 'quick' | 'half_day' | 'full_day';
+export type HouseholdNoteKind = 'note' | 'chore' | 'countdown';
 
 export interface ShiftType {
   id: string;
@@ -342,6 +348,64 @@ export interface WellbeingCheckin {
   mood: WellbeingMood;
   caffeineCutoffOk: boolean;
   notes: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface ExercisePlan {
+  id: string;
+  ownerId: string;
+  date: string;
+  title: string;
+  activityType: ExerciseActivityType;
+  startTime: string; // HH:MM or ''
+  durationMinutes: number;
+  intensity: ExerciseIntensity;
+  shiftContext: string;
+  completed: boolean;
+  notes: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface ShoppingItem {
+  id: string;
+  pairId: string;
+  addedByUid: string;
+  addedByName: string;
+  name: string;
+  quantity: string;
+  category: GroceryCategory;
+  checked: boolean;
+  checkedByName: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface CoupleIdea {
+  id: string;
+  pairId: string;
+  addedByUid: string;
+  addedByName: string;
+  title: string;
+  category: CoupleIdeaCategory;
+  durationBucket: CoupleIdeaDuration;
+  notes: string;
+  done: boolean;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface HouseholdNote {
+  id: string;
+  pairId: string;
+  addedByUid: string;
+  addedByName: string;
+  text: string;
+  kind: HouseholdNoteKind;
+  targetDate: string; // YYYY-MM-DD or ''
+  done: boolean;
+  pinned: boolean;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }

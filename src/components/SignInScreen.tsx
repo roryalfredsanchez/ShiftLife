@@ -36,22 +36,26 @@ export const SignInScreen: React.FC<Props> = ({
   };
 
   return (
-    <div className="min-h-screen bg-[#F4F6FA] dark:bg-[#090D16] text-slate-900 dark:text-slate-100 flex flex-col">
-      <header className="w-full max-w-6xl mx-auto px-5 sm:px-8 h-16 flex items-center justify-between gap-4">
-        <div className="flex items-center gap-2.5">
-          <img src="/icon.svg" alt="ShiftLife" className="w-8 h-8 rounded-lg" />
-          <span className="text-lg font-bold tracking-tight whitespace-nowrap">ShiftLife</span>
-        </div>
-        <div className="flex items-center gap-2">
-          <PWAInstallButton compact />
-          <button
-            type="button"
-            onClick={onToggleTheme}
-            aria-label={darkMode ? 'Switch to light theme' : 'Switch to dark theme'}
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#111726] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/[0.06] transition-colors cursor-pointer"
-          >
-            {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-          </button>
+    <div className="min-h-screen shiftlife-canvas text-slate-900 dark:text-slate-100 flex flex-col">
+      <header className="w-full pt-safe">
+        <div className="w-full max-w-6xl mx-auto px-5 sm:px-8 h-16 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-2.5">
+            <img src="/icon.svg" alt="ShiftLife" className="w-8 h-8 rounded-xl shadow-sm" />
+            <span className="font-display text-lg font-bold tracking-tight whitespace-nowrap">
+              ShiftLife
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <PWAInstallButton compact />
+            <button
+              type="button"
+              onClick={onToggleTheme}
+              aria-label={darkMode ? 'Switch to light theme' : 'Switch to dark theme'}
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl border border-slate-200 dark:border-white/[0.08] bg-white/90 dark:bg-[#10192D]/90 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/[0.06] transition-colors cursor-pointer"
+            >
+              {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+          </div>
         </div>
       </header>
 
@@ -61,10 +65,10 @@ export const SignInScreen: React.FC<Props> = ({
             Your life. Your shifts. Your schedule.
           </p>
           <h1
-            className="text-4xl sm:text-5xl font-extrabold tracking-tight text-slate-900 dark:text-slate-50 leading-[1.08]"
+            className="font-display text-4xl sm:text-5xl font-bold tracking-tight text-slate-900 dark:text-slate-50 leading-[1.08]"
             style={{ textWrap: 'balance' }}
           >
-            A calm control centre built for lives outside 9 to 5.
+            Your shift control centre for work, rest, and life together.
           </h1>
           <p className="text-base sm:text-lg text-slate-600 dark:text-slate-400 max-w-xl leading-relaxed">
             Built for every kind of shift schedule—repeating rotas, irregular hours, split days, or
