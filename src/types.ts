@@ -1,0 +1,387 @@
+import type { Timestamp } from 'firebase/firestore';
+
+export type ThemePreference = 'dark' | 'light' | 'system';
+export type CurrencyCode = 'USD' | 'GBP' | 'EUR' | 'AUD' | 'CAD';
+export type AvailabilityStatus = 'working' | 'sleeping' | 'away' | 'free';
+export type ShiftKind = 'shift' | 'trip';
+export type ShiftCategory = 'day' | 'night' | 'swing' | 'on_call' | 'travel' | 'off';
+export type EventKind = 'event' | 'reminder';
+export type SleepType = 'night' | 'day_recovery' | 'nap';
+export type WellbeingMood = 'great' | 'steady' | 'stretched' | 'drained';
+export type MoneyEntryType = 'pay' | 'overtime' | 'expense' | 'bill';
+export type Recurrence = 'none' | 'weekly' | 'fortnightly' | 'monthly';
+export type TaskPriority = 'low' | 'medium' | 'high';
+export type InviteStatus = 'pending' | 'accepted' | 'revoked';
+
+export type ShiftColor =
+  | 'amber'
+  | 'sky'
+  | 'indigo'
+  | 'emerald'
+  | 'rose'
+  | 'violet'
+  | 'teal'
+  | 'slate';
+
+export type DayOverrideType = 'swap' | 'sickness' | 'annual_leave' | 'overtime';
+export type DstTransitionType = 'none' | 'spring_forward' | 'autumn_fall_back';
+export type LiveShiftStatus = 'on_shift' | 'on_leave' | 'off';
+
+export type NavSection = 'dashboard' | 'calendar' | 'setup' | 'together';
+
+export interface ShiftType {
+  id: string;
+  ownerId: string;
+  name: string;
+  code: string;
+  isOff: boolean;
+  startTime: string; // HH:MM or '' when isOff
+  endTime: string;   // HH:MM or '' when isOff
+  unpaidBreakMinutes: number;
+  color: ShiftColor;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface RotaConfig {
+  ownerId: string;
+  patternName: string;
+  cycleStartDate: string; // YYYY-MM-DD
+  cycleDays: string[];    // Ordered ShiftType IDs (1..84)
+  timeZone: string;       // Default 'Europe/London'
+  updatedAt?: Timestamp;
+}
+
+export interface DayOverride {
+  id: string;             // Same as date (YYYY-MM-DD)
+  ownerId: string;
+  date: string;           // YYYY-MM-DD
+  overrideType: DayOverrideType;
+  shiftTypeId: string;    // Optional reference to a ShiftType
+  customLabel: string;
+  startTime: string;      // HH:MM or ''
+  endTime: string;        // HH:MM or ''
+  unpaidBreakMinutes: number;
+  note: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface ManualShift {
+  id: string;
+  ownerId: string;
+  date: string;           // YYYY-MM-DD
+  title: string;
+  code: string;
+  startTime: string;      // HH:MM
+  endTime: string;        // HH:MM (crosses midnight when endTime <= startTime)
+  unpaidBreakMinutes: number;
+  color: ShiftColor;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export type ResolvedShiftSource = 'pattern' | 'override' | 'manual';
+
+export interface ResolvedShiftInstance {
+  id: string;
+  source: ResolvedShiftSource;
+  manualShiftId?: string;
+  shiftTypeId: string | null;
+  date: string;           // YYYY-MM-DD start date in target timezone
+  label: string;
+  code: string;
+  color: ShiftColor;
+  startTime: string;      // HH:MM
+  endTime: string;        // HH:MM
+  endDate: string;        // YYYY-MM-DD (next calendar date if crossesMidnight)
+  crossesMidnight: boolean;
+  startUtcMs: number;
+  endUtcMs: number;
+  grossMinutes: number;
+  unpaidBreakMinutes: number;
+  paidMinutes: number;
+  dstTransition: DstTransitionType;
+  dstDeltaMinutes: number;
+  isOvertime: boolean;
+  overrideType: DayOverrideType | null;
+  timeZone: string;
+}
+
+export interface ShiftClash {
+  date: string;           // YYYY-MM-DD of the later-starting shift (or shared date)
+  shiftA: ResolvedShiftInstance;
+  shiftB: ResolvedShiftInstance;
+  overlapMinutes: number;
+}
+
+export interface ResolvedRotaDay {
+  date: string;           // YYYY-MM-DD in target timezone
+  cycleIndex: number | null; // 0-based index in repeating pattern
+  shiftTypeId: string | null;
+  label: string;
+  code: string;
+  color: ShiftColor;
+  isOff: boolean;
+  isLeave: boolean;       // annual_leave or sickness
+  isSickness: boolean;
+  isOvertime: boolean;
+  isOverridden: boolean;
+  overrideType: DayOverrideType | null;
+  overrideNote: string;
+  baseShiftLabel: string | null;
+  startTime: string;      // Primary shift HH:MM or ''
+  endTime: string;        // Primary shift HH:MM or ''
+  endDate: string;        // YYYY-MM-DD (next calendar date if crossesMidnight)
+  crossesMidnight: boolean;
+  startUtcMs: number | null;
+  endUtcMs: number | null;
+  grossMinutes: number;   // Total across all working shifts on this date
+  unpaidBreakMinutes: number;
+  paidMinutes: number;    // Total paid minutes across all working shifts on this date
+  dstTransition: DstTransitionType;
+  dstDeltaMinutes: number; // -60 on UK Spring Forward, +60 on UK Autumn Fall Back, 0 otherwise
+  timeZone: string;
+  shifts: ResolvedShiftInstance[]; // All working shifts starting on this date (0, 1, or many)
+  manualShiftCount: number;
+  clashes: ShiftClash[];  // Any time overlaps involving shifts on this date (including cross-midnight)
+  hasClashes: boolean;
+}
+
+export interface DaysOffRun {
+  startDate: string;      // YYYY-MM-DD
+  endDate: string;        // YYYY-MM-DD
+  lengthDays: number;
+  startsInDays: number;   // 0 if currently in this run of days off
+  isCurrent: boolean;
+}
+
+export interface DashboardSummary {
+  nowMs: number;
+  todayDate: string;
+  timeZone: string;
+  hasAnySchedule: boolean;
+  currentStatus: LiveShiftStatus;
+  statusHeadline: string;
+  statusDetail: string;
+  activeShift: ResolvedShiftInstance | null;
+  activeShiftRemainingMs: number | null;
+  todayDay: ResolvedRotaDay | null;
+  nextShift: ResolvedShiftInstance | null;
+  nextShiftStartsInMs: number | null;
+  next7Days: ResolvedRotaDay[];
+  nextDaysOffRun: DaysOffRun | null;
+  upcomingClashes: ShiftClash[];
+}
+
+export interface TogetherWindow {
+  isNow: boolean;
+  date: string;           // YYYY-MM-DD in viewer's timezone
+  startUtcMs: number;
+  endUtcMs: number;
+  startTimeLabel: string; // HH:MM
+  endTimeLabel: string;   // HH:MM
+  durationMinutes: number;
+  startsInMs: number;     // 0 when isNow === true
+  remainingMs: number;    // > 0 when isNow === true
+  isFullDayOff: boolean;  // true when both have 0 shifts overlapping daytime on this date
+}
+
+export interface UserAccount {
+  uid: string;
+  displayName: string;
+  email: string;
+  themePreference: ThemePreference;
+  currency: CurrencyCode;
+  defaultHourlyRate: number;
+  overtimeMultiplier: number;
+  workPattern: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface PartnerAvailability {
+  ownerId: string;
+  displayName: string;
+  status: AvailabilityStatus;
+  statusUntil: string;
+  label: string;
+  updatedAt?: Timestamp;
+}
+
+export interface PartnerShift {
+  id: string;
+  ownerId: string;
+  title: string;
+  kind: ShiftKind;
+  shiftCategory: ShiftCategory;
+  startAt: string;
+  endAt: string;
+  location: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface PrivateShiftDetail {
+  id: string;
+  ownerId: string;
+  shiftId: string;
+  hourlyRate: number;
+  overtimeHours: number;
+  overtimeMultiplier: number;
+  shiftAllowance: number;
+  estimatedPay: number;
+  privateNotes: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface PrivateEvent {
+  id: string;
+  ownerId: string;
+  title: string;
+  kind: EventKind;
+  startAt: string;
+  endAt: string;
+  location: string;
+  notes: string;
+  completed: boolean;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface SharedEvent {
+  id: string;
+  ownerId: string;
+  title: string;
+  kind: EventKind;
+  startAt: string;
+  endAt: string;
+  location: string;
+  sharedNote: string;
+  completed: boolean;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface SleepLog {
+  id: string;
+  ownerId: string;
+  date: string;
+  bedtime: string;
+  wakeTime: string;
+  durationHours: number;
+  quality: number;
+  sleepType: SleepType;
+  notes: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface WellbeingCheckin {
+  id: string;
+  ownerId: string;
+  date: string;
+  energyLevel: number;
+  fatigueLevel: number;
+  mood: WellbeingMood;
+  caffeineCutoffOk: boolean;
+  notes: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface MoneyEntry {
+  id: string;
+  ownerId: string;
+  type: MoneyEntryType;
+  title: string;
+  category: string;
+  amount: number;
+  date: string;
+  dueDate: string;
+  isPaid: boolean;
+  recurring: Recurrence;
+  notes: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface Budget {
+  id: string;
+  ownerId: string;
+  category: string;
+  monthlyLimit: number;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface LifeTask {
+  id: string;
+  ownerId: string;
+  title: string;
+  priority: TaskPriority;
+  dueDate: string;
+  completed: boolean;
+  notes: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface Habit {
+  id: string;
+  ownerId: string;
+  title: string;
+  targetPerWeek: number;
+  completedDates: string[];
+  streakCount: number;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface Goal {
+  id: string;
+  ownerId: string;
+  title: string;
+  category: string;
+  targetValue: number;
+  currentValue: number;
+  unit: string;
+  targetDate: string;
+  notes: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface PrivateNote {
+  id: string;
+  ownerId: string;
+  title: string;
+  body: string;
+  pinned: boolean;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface PartnerInvite {
+  inviteCode: string;
+  inviterUid: string;
+  inviterDisplayName: string;
+  status: InviteStatus;
+  acceptedByUid: string;
+  createdAt?: Timestamp;
+  expiresAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface Partnership {
+  pairId: string;
+  userA: string;
+  userB: string;
+  members: [string, string];
+  userADisplayName: string;
+  userBDisplayName: string;
+  inviteCode: string;
+  status: 'active';
+  linkedAt?: Timestamp;
+}

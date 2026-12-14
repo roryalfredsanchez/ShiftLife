@@ -1,0 +1,844 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
+import {
+  collection,
+  doc,
+  limit,
+  onSnapshot,
+  query,
+  where,
+} from 'firebase/firestore';
+import {
+  CalendarDays,
+  Home,
+  LogOut,
+  Moon,
+  SlidersHorizontal,
+  Sun,
+  UserCog,
+  Users,
+} from 'lucide-react';
+import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import { ensureUserInitialized } from './services/firestoreService';
+import type {
+  DayOverride,
+  ManualShift,
+  NavSection,
+  PartnerAvailability,
+  PartnerInvite,
+  PartnerShift,
+  Partnership,
+  RotaConfig,
+  SharedEvent,
+  ShiftType,
+  ThemePreference,
+  UserAccount,
+} from './types';
+import { SignInScreen } from './components/SignInScreen';
+import { DashboardView } from './components/DashboardView';
+import { ShiftCalendarView } from './components/ShiftCalendarView';
+import { ShiftSetupView } from './components/ShiftSetupView';
+import { TogetherView } from './components/TogetherView';
+import { AccountModal } from './components/AccountModal';
+import { QuickAddIrregularModal } from './components/QuickAddIrregularModal';
+import { RepeatingPatternModal } from './components/RepeatingPatternModal';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { useOnlineStatus } from './hooks/useOnlineStatus';
+import {
+  clearOfflineRotaCache,
+  loadOfflineRotaSnapshot,
+  saveOfflineRotaSnapshot,
+} from './utils/offlineRotaCache';
+
+const NAV_ITEMS: Array<{
+  id: NavSection;
+  label: string;
+  shortLabel: string;
+  icon: React.FC<{ className?: string }>;
+}> = [
+  { id: 'dashboard', label: 'Home', shortLabel: 'Home', icon: Home },
+  { id: 'calendar', label: 'Calendar', shortLabel: 'Calendar', icon: CalendarDays },
+  { id: 'setup', label: 'Setup', shortLabel: 'Setup', icon: SlidersHorizontal },
+  { id: 'together', label: 'Together', shortLabel: 'Together', icon: Users },
+];
+
+function resolveDark(pref: ThemePreference): boolean {
+  if (pref === 'dark') return true;
+  if (pref === 'light') return false;
+  return window.matchMedia('(prefers-color-scheme: dark)').matches;
+}
+
+export default function App() {
+  const isOnline = useOnlineStatus();
+
+  // Hydrate offline saved rota snapshot into reactive state so explicit sign-out clears it immediately
+  const [offlineSnapshot, setOfflineSnapshot] = useState(() => loadOfflineRotaSnapshot());
+
+  const [authReady, setAuthReady] = useState(false);
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [account, setAccount] = useState<UserAccount | null>(null);
+  const [initializingAccount, setInitializingAccount] = useState(false);
+
+  const [section, setSection] = useState<NavSection>('dashboard');
+  const [calendarJumpDate, setCalendarJumpDate] = useState<string | null>(null);
+  const [showAccountModal, setShowAccountModal] = useState(false);
+  const [showPatternBuilder, setShowPatternBuilder] = useState(false);
+  const [quickAddState, setQuickAddState] = useState<{ open: boolean; initialDate?: string }>({
+    open: false,
+  });
+
+  const [themePref, setThemePref] = useState<ThemePreference>(() => {
+    const saved = localStorage.getItem('shiftlife_theme');
+    if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
+    return 'dark';
+  });
+  const [darkMode, setDarkMode] = useState<boolean>(() => resolveDark(themePref));
+
+  const [pendingInviteCode, setPendingInviteCode] = useState<string | null>(() => {
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get('invite');
+    return code ? code.trim().toUpperCase() : null;
+  });
+
+  // Flexible Rota live state (seeded with offline snapshot if available)
+  const [shiftTypes, setShiftTypes] = useState<ShiftType[]>(
+    () => offlineSnapshot?.shiftTypes ?? []
+  );
+  const [rotaConfig, setRotaConfig] = useState<RotaConfig | null>(
+    () => offlineSnapshot?.rotaConfig ?? null
+  );
+  const [dayOverrides, setDayOverrides] = useState<DayOverride[]>(
+    () => offlineSnapshot?.dayOverrides ?? []
+  );
+  const [manualShifts, setManualShifts] = useState<ManualShift[]>(
+    () => offlineSnapshot?.manualShifts ?? []
+  );
+  const [offlineSavedAt, setOfflineSavedAt] = useState<string | null>(
+    () => offlineSnapshot?.savedAt ?? null
+  );
+
+  // Together / Partner sharing live state (strictly read-only for linked partner)
+  const [shifts, setShifts] = useState<PartnerShift[]>([]);
+  const [sharedEvents, setSharedEvents] = useState<SharedEvent[]>([]);
+  const [myInvites, setMyInvites] = useState<PartnerInvite[]>([]);
+  const [partnerships, setPartnerships] = useState<Partnership[]>([]);
+  const partnership = partnerships[0] ?? null;
+  const [partnerAvailability, setPartnerAvailability] = useState<PartnerAvailability | null>(null);
+  const [partnerShiftTypes, setPartnerShiftTypes] = useState<ShiftType[]>([]);
+  const [partnerRotaConfig, setPartnerRotaConfig] = useState<RotaConfig | null>(null);
+  const [partnerManualShifts, setPartnerManualShifts] = useState<ManualShift[]>([]);
+  const [partnerShifts, setPartnerShifts] = useState<PartnerShift[]>([]);
+  const [partnerSharedEvents, setPartnerSharedEvents] = useState<SharedEvent[]>([]);
+
+  useEffect(() => {
+    const apply = () => {
+      const isDark = resolveDark(themePref);
+      setDarkMode(isDark);
+      document.documentElement.classList.toggle('dark', isDark);
+      const meta = document.querySelector('meta[name="theme-color"]');
+      if (meta) meta.setAttribute('content', isDark ? '#090D16' : '#F4F6FA');
+    };
+    apply();
+    localStorage.setItem('shiftlife_theme', themePref);
+
+    if (themePref === 'system') {
+      const mq = window.matchMedia('(prefers-color-scheme: dark)');
+      mq.addEventListener('change', apply);
+      return () => mq.removeEventListener('change', apply);
+    }
+  }, [themePref]);
+
+  const resetSensitiveState = (preserveOfflineCache: boolean) => {
+    setAccount(null);
+    setPartnerships([]);
+    setPartnerAvailability(null);
+    setPartnerShiftTypes([]);
+    setPartnerRotaConfig(null);
+    setPartnerManualShifts([]);
+    setPartnerShifts([]);
+    setPartnerSharedEvents([]);
+    setShifts([]);
+    setSharedEvents([]);
+    setMyInvites([]);
+    setShowAccountModal(false);
+    setShowPatternBuilder(false);
+    setQuickAddState({ open: false });
+    if (!preserveOfflineCache) {
+      setOfflineSnapshot(null);
+      setShiftTypes([]);
+      setRotaConfig(null);
+      setDayOverrides([]);
+      setManualShifts([]);
+      setOfflineSavedAt(null);
+    }
+  };
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (user) => {
+      setFirebaseUser(user);
+      setAuthReady(true);
+      if (!user) {
+        const persistedOffline = !navigator.onLine ? loadOfflineRotaSnapshot() : null;
+        if (persistedOffline) {
+          setOfflineSnapshot(persistedOffline);
+          resetSensitiveState(true);
+        } else {
+          resetSensitiveState(false);
+        }
+      } else {
+        const cachedForUser = loadOfflineRotaSnapshot(user.uid);
+        if (cachedForUser) {
+          setOfflineSnapshot(cachedForUser);
+          setShiftTypes(cachedForUser.shiftTypes);
+          setRotaConfig(cachedForUser.rotaConfig);
+          setDayOverrides(cachedForUser.dayOverrides);
+          setManualShifts(cachedForUser.manualShifts);
+          setOfflineSavedAt(cachedForUser.savedAt);
+        }
+      }
+    });
+    return unsub;
+  }, []);
+
+  useEffect(() => {
+    if (!authReady || !firebaseUser) return;
+    let active = true;
+
+    const fallbackAccount: UserAccount = {
+      uid: firebaseUser.uid,
+      displayName: firebaseUser.displayName || offlineSnapshot?.displayName || 'ShiftLife Member',
+      email: firebaseUser.email || '',
+      themePreference: themePref,
+      currency: 'GBP',
+      defaultHourlyRate: 0,
+      overtimeMultiplier: 1.5,
+      workPattern: rotaConfig?.patternName || 'Flexible Schedule',
+    };
+
+    if (!navigator.onLine) {
+      setAccount((prev) => prev ?? fallbackAccount);
+      setInitializingAccount(false);
+      return;
+    }
+
+    setInitializingAccount(true);
+    ensureUserInitialized(firebaseUser)
+      .then((acc) => {
+        if (!active) return;
+        setAccount(acc);
+        setThemePref(acc.themePreference);
+        if (pendingInviteCode) {
+          setSection('together');
+        }
+      })
+      .catch(() => {
+        if (active) setAccount((prev) => prev ?? fallbackAccount);
+      })
+      .finally(() => {
+        if (active) setInitializingAccount(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [authReady, firebaseUser, pendingInviteCode]);
+
+  const uid = firebaseUser?.uid ?? null;
+
+  // Owner Firestore subscriptions (strictly gated on authReady && uid)
+  useEffect(() => {
+    if (!authReady || !uid) return;
+
+    const unsubs: Array<() => void> = [];
+
+    unsubs.push(
+      onSnapshot(
+        doc(db, 'users', uid),
+        (snap) => {
+          if (snap.exists()) {
+            setAccount(snap.data() as UserAccount);
+          }
+        },
+        (err) => handleFirestoreError(err, OperationType.GET, `users/${uid}`)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, `users/${uid}/shiftTypes`), where('ownerId', '==', uid), limit(50)),
+        (snap) => {
+          setShiftTypes(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as ShiftType));
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/shiftTypes`)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        doc(db, 'users', uid, 'rotaConfig', 'active'),
+        (snap) => {
+          setRotaConfig(snap.exists() ? (snap.data() as RotaConfig) : null);
+        },
+        (err) => handleFirestoreError(err, OperationType.GET, `users/${uid}/rotaConfig/active`)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(
+          collection(db, `users/${uid}/dayOverrides`),
+          where('ownerId', '==', uid),
+          limit(400)
+        ),
+        (snap) => {
+          setDayOverrides(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as DayOverride));
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/dayOverrides`)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(
+          collection(db, `users/${uid}/manualShifts`),
+          where('ownerId', '==', uid),
+          limit(500)
+        ),
+        (snap) => {
+          setManualShifts(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as ManualShift));
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/manualShifts`)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(
+          collection(db, `users/${uid}/partnerShifts`),
+          where('ownerId', '==', uid),
+          limit(100)
+        ),
+        (snap) => {
+          setShifts(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as PartnerShift));
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/partnerShifts`)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(
+          collection(db, `users/${uid}/sharedEvents`),
+          where('ownerId', '==', uid),
+          limit(100)
+        ),
+        (snap) => {
+          setSharedEvents(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as SharedEvent));
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/sharedEvents`)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, 'partnerInvites'), where('inviterUid', '==', uid), limit(20)),
+        (snap) => {
+          setMyInvites(snap.docs.map((d) => d.data() as PartnerInvite));
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'partnerInvites')
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, 'partnerships'), where('members', 'array-contains', uid), limit(10)),
+        (snap) => {
+          setPartnerships(snap.docs.map((d) => d.data() as Partnership));
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'partnerships')
+      )
+    );
+
+    return () => {
+      unsubs.forEach((fn) => fn());
+    };
+  }, [authReady, uid]);
+
+  // Continuously mirror live rota & manual shifts to localStorage offline cache
+  useEffect(() => {
+    if (!uid) return;
+    if (
+      shiftTypes.length === 0 &&
+      !rotaConfig &&
+      dayOverrides.length === 0 &&
+      manualShifts.length === 0
+    ) {
+      return;
+    }
+    const displayName = account?.displayName || firebaseUser?.displayName || 'ShiftLife Member';
+    saveOfflineRotaSnapshot({
+      uid,
+      displayName,
+      shiftTypes,
+      rotaConfig,
+      dayOverrides,
+      manualShifts,
+    });
+    setOfflineSavedAt(new Date().toISOString());
+  }, [
+    uid,
+    account?.displayName,
+    firebaseUser?.displayName,
+    shiftTypes,
+    rotaConfig,
+    dayOverrides,
+    manualShifts,
+  ]);
+
+  const partnerUid = useMemo(() => {
+    if (!partnership || !uid) return null;
+    return partnership.userA === uid ? partnership.userB : partnership.userA;
+  }, [partnership, uid]);
+
+  const partnerDisplayName = useMemo(() => {
+    if (!partnership || !uid) return null;
+    return partnership.userA === uid
+      ? partnership.userBDisplayName
+      : partnership.userADisplayName;
+  }, [partnership, uid]);
+
+  // Linked Partner Read-Only Subscriptions (strictly Tier B partner-readable docs)
+  useEffect(() => {
+    if (!authReady || !uid || !partnerUid) {
+      setPartnerAvailability(null);
+      setPartnerShiftTypes([]);
+      setPartnerRotaConfig(null);
+      setPartnerManualShifts([]);
+      setPartnerShifts([]);
+      setPartnerSharedEvents([]);
+      return;
+    }
+
+    const unsubs: Array<() => void> = [];
+
+    unsubs.push(
+      onSnapshot(
+        doc(db, 'users', partnerUid, 'partnerAvailability', 'current'),
+        (snap) => {
+          setPartnerAvailability(snap.exists() ? (snap.data() as PartnerAvailability) : null);
+        },
+        () => setPartnerAvailability(null)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(
+          collection(db, `users/${partnerUid}/shiftTypes`),
+          where('ownerId', '==', partnerUid),
+          limit(50)
+        ),
+        (snap) => {
+          setPartnerShiftTypes(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as ShiftType));
+        },
+        () => setPartnerShiftTypes([])
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        doc(db, 'users', partnerUid, 'rotaConfig', 'active'),
+        (snap) => {
+          setPartnerRotaConfig(snap.exists() ? (snap.data() as RotaConfig) : null);
+        },
+        () => setPartnerRotaConfig(null)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(
+          collection(db, `users/${partnerUid}/manualShifts`),
+          where('ownerId', '==', partnerUid),
+          limit(200)
+        ),
+        (snap) => {
+          setPartnerManualShifts(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as ManualShift));
+        },
+        () => setPartnerManualShifts([])
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(
+          collection(db, `users/${partnerUid}/partnerShifts`),
+          where('ownerId', '==', partnerUid),
+          limit(100)
+        ),
+        (snap) => {
+          setPartnerShifts(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as PartnerShift));
+        },
+        () => setPartnerShifts([])
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(
+          collection(db, `users/${partnerUid}/sharedEvents`),
+          where('ownerId', '==', partnerUid),
+          limit(100)
+        ),
+        (snap) => {
+          setPartnerSharedEvents(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as SharedEvent));
+        },
+        () => setPartnerSharedEvents([])
+      )
+    );
+
+    return () => {
+      unsubs.forEach((fn) => fn());
+    };
+  }, [authReady, uid, partnerUid]);
+
+  const handleToggleTheme = () => {
+    setThemePref(darkMode ? 'light' : 'dark');
+  };
+
+  const handleSignOut = () => {
+    clearOfflineRotaCache();
+    resetSensitiveState(false);
+    setSection('dashboard');
+    void signOut(auth);
+  };
+
+  const handleInspectDate = (dateIso: string) => {
+    setCalendarJumpDate(dateIso);
+    setSection('calendar');
+  };
+
+  const handleOpenQuickAdd = (initialDate?: string) => {
+    setQuickAddState({ open: true, initialDate });
+  };
+
+  const handleClearInitialInvite = () => {
+    setPendingInviteCode(null);
+    const url = new URL(window.location.href);
+    url.searchParams.delete('invite');
+    window.history.replaceState({}, '', url.pathname);
+  };
+
+  const offlineFallbackActive =
+    !isOnline &&
+    !firebaseUser &&
+    Boolean(
+      offlineSnapshot &&
+        (offlineSnapshot.rotaConfig || offlineSnapshot.manualShifts.length > 0)
+    );
+
+  const effectiveUid = uid ?? (offlineFallbackActive ? offlineSnapshot!.uid : null);
+  const effectiveDisplayName =
+    account?.displayName ||
+    firebaseUser?.displayName ||
+    offlineSnapshot?.displayName ||
+    'ShiftLife Member';
+
+  if (
+    !offlineFallbackActive &&
+    (!authReady || (firebaseUser && !account && initializingAccount && isOnline))
+  ) {
+    return (
+      <div className="min-h-screen bg-[#F4F6FA] dark:bg-[#090D16] flex items-center justify-center p-6">
+        <div className="flex flex-col items-center gap-3">
+          <img src="/icon.svg" alt="ShiftLife" className="w-10 h-10 rounded-xl" />
+          <p className="text-sm font-medium text-slate-500 dark:text-slate-400">
+            Loading ShiftLife...
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!effectiveUid) {
+    return (
+      <>
+        <SignInScreen
+          darkMode={darkMode}
+          onToggleTheme={handleToggleTheme}
+          pendingInviteCode={pendingInviteCode}
+        />
+        <OfflineIndicator />
+      </>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-[#F4F6FA] dark:bg-[#090D16] text-slate-900 dark:text-slate-100 flex">
+      {/* Desktop Sidebar Navigation (expands gracefully on wide viewports) */}
+      <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:fixed lg:inset-y-0 border-r border-slate-200/80 dark:border-white/[0.07] bg-white dark:bg-[#0D1220] px-4 py-6 justify-between">
+        <div className="space-y-8">
+          <div className="px-2 flex items-center gap-2.5">
+            <img src="/icon.svg" alt="ShiftLife" className="w-8 h-8 rounded-lg" />
+            <span className="text-lg font-bold tracking-tight whitespace-nowrap text-slate-900 dark:text-slate-50">
+              ShiftLife
+            </span>
+          </div>
+
+          <nav aria-label="Primary sections" className="space-y-1">
+            {NAV_ITEMS.map((item) => {
+              const Icon = item.icon;
+              const active = section === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setSection(item.id)}
+                  className={`w-full min-h-[46px] px-3.5 py-2.5 rounded-2xl text-sm font-semibold flex items-center gap-3 transition-colors cursor-pointer whitespace-nowrap ${
+                    active
+                      ? 'bg-amber-500 text-slate-950'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/[0.06] hover:text-slate-900 dark:hover:text-slate-50'
+                  }`}
+                >
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+        </div>
+
+        <div className="space-y-2.5 pt-4 border-t border-slate-200/70 dark:border-white/[0.07]">
+          <PWAInstallButton />
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleToggleTheme}
+              aria-label={darkMode ? 'Switch to light theme' : 'Switch to dark theme'}
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl border border-slate-200 dark:border-white/[0.08] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/[0.06] cursor-pointer shrink-0"
+            >
+              {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+
+            {account && (
+              <button
+                type="button"
+                onClick={() => setShowAccountModal(true)}
+                className="flex-1 min-h-[44px] px-3 rounded-xl border border-slate-200 dark:border-white/[0.08] text-left flex items-center gap-2 hover:bg-slate-100 dark:hover:bg-white/[0.06] cursor-pointer min-w-0"
+              >
+                <UserCog className="w-4 h-4 text-slate-500 shrink-0" />
+                <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 truncate">
+                  {effectiveDisplayName}
+                </span>
+              </button>
+            )}
+
+            {firebaseUser && (
+              <button
+                type="button"
+                onClick={handleSignOut}
+                aria-label="Sign out"
+                title="Sign out"
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl border border-slate-200 dark:border-white/[0.08] text-slate-500 hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer shrink-0"
+              >
+                <LogOut className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Responsive Viewport (iPhone-first, expands cleanly to 1440px desktop) */}
+      <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
+        {/* Compact iPhone Top App Bar */}
+        <header className="lg:hidden sticky top-0 z-30 h-14 pt-safe px-4 border-b border-slate-200/80 dark:border-white/[0.07] bg-[#F4F6FA]/90 dark:bg-[#090D16]/90 backdrop-blur-md flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <img src="/icon.svg" alt="ShiftLife" className="w-7 h-7 rounded-lg" />
+            <span className="text-base font-bold tracking-tight whitespace-nowrap text-slate-900 dark:text-slate-50">
+              ShiftLife
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1">
+            <PWAInstallButton compact />
+            <button
+              type="button"
+              onClick={handleToggleTheme}
+              aria-label={darkMode ? 'Switch to light theme' : 'Switch to dark theme'}
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-white/[0.06] cursor-pointer"
+            >
+              {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+            {account && (
+              <button
+                type="button"
+                onClick={() => setShowAccountModal(true)}
+                aria-label="Account and privacy settings"
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-white/[0.06] cursor-pointer"
+              >
+                <UserCog className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+        </header>
+
+        <main className="flex-1 w-full max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 pt-5 pb-28 lg:py-8">
+          {section === 'dashboard' && (
+            <DashboardView
+              displayName={effectiveDisplayName}
+              shiftTypes={shiftTypes}
+              rotaConfig={rotaConfig}
+              dayOverrides={dayOverrides}
+              manualShifts={manualShifts}
+              myPartnerShifts={shifts}
+              partnership={partnership}
+              partnerDisplayName={partnerDisplayName}
+              partnerAvailability={partnerAvailability}
+              partnerShiftTypes={partnerShiftTypes}
+              partnerRotaConfig={partnerRotaConfig}
+              partnerManualShifts={partnerManualShifts}
+              partnerShifts={partnerShifts}
+              isOnline={isOnline && !offlineFallbackActive}
+              offlineSavedAt={offlineSavedAt}
+              onNavigate={setSection}
+              onInspectDate={handleInspectDate}
+              onOpenQuickAdd={handleOpenQuickAdd}
+              onOpenPatternBuilder={() => setShowPatternBuilder(true)}
+            />
+          )}
+
+          {section === 'calendar' && (
+            <ShiftCalendarView
+              uid={effectiveUid}
+              shiftTypes={shiftTypes}
+              rotaConfig={rotaConfig}
+              dayOverrides={dayOverrides}
+              manualShifts={manualShifts}
+              isOnline={isOnline && !offlineFallbackActive}
+              initialSelectedDate={calendarJumpDate}
+              onClearInitialSelectedDate={() => setCalendarJumpDate(null)}
+              onOpenQuickAdd={handleOpenQuickAdd}
+            />
+          )}
+
+          {section === 'setup' && (
+            <ShiftSetupView
+              uid={effectiveUid}
+              shiftTypes={shiftTypes}
+              rotaConfig={rotaConfig}
+              dayOverrides={dayOverrides}
+              manualShifts={manualShifts}
+              isOnline={isOnline && !offlineFallbackActive}
+              onInspectDate={handleInspectDate}
+              onOpenPatternBuilder={() => setShowPatternBuilder(true)}
+            />
+          )}
+
+          {section === 'together' && account && (
+            <TogetherView
+              uid={effectiveUid}
+              account={account}
+              partnership={partnership}
+              extraPartnerships={partnerships.slice(1)}
+              partnerDisplayName={partnerDisplayName}
+              partnerAvailability={partnerAvailability}
+              myRotaConfig={rotaConfig}
+              myShiftTypes={shiftTypes}
+              myDayOverrides={dayOverrides}
+              myManualShifts={manualShifts}
+              myShifts={shifts}
+              partnerRotaConfig={partnerRotaConfig}
+              partnerShiftTypes={partnerShiftTypes}
+              partnerManualShifts={partnerManualShifts}
+              partnerShifts={partnerShifts}
+              mySharedEvents={sharedEvents}
+              partnerSharedEvents={partnerSharedEvents}
+              myInvites={myInvites}
+              initialInviteCode={pendingInviteCode}
+              onClearInitialInvite={handleClearInitialInvite}
+            />
+          )}
+
+          {section === 'together' && !account && (
+            <div className="rounded-3xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#111726] p-6 text-sm text-slate-600 dark:text-slate-300">
+              Partner linking and shared schedules require an active internet connection. Your
+              personal Home screen and Calendar remain available offline.
+            </div>
+          )}
+        </main>
+      </div>
+
+      {/* iPhone-First Fixed Bottom Navigation Bar */}
+      <nav
+        aria-label="Bottom navigation"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-slate-200/80 dark:border-white/[0.08] bg-white/95 dark:bg-[#0D1220]/95 backdrop-blur-md pb-safe"
+      >
+        <div className="grid grid-cols-4 h-16 max-w-lg mx-auto">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const active = section === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setSection(item.id)}
+                className={`min-h-[44px] flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${
+                  active
+                    ? 'text-amber-600 dark:text-amber-400'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                <Icon className="w-[21px] h-[21px] shrink-0" />
+                <span className="text-[11px] font-semibold tracking-tight leading-none whitespace-nowrap">
+                  {item.shortLabel}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+
+      {/* Editable Repeating Pattern Builder Modal */}
+      {showPatternBuilder && (
+        <RepeatingPatternModal
+          uid={effectiveUid}
+          shiftTypes={shiftTypes}
+          rotaConfig={rotaConfig}
+          dayOverrides={dayOverrides}
+          manualShifts={manualShifts}
+          isOnline={isOnline && !offlineFallbackActive}
+          onClose={() => setShowPatternBuilder(false)}
+          onInspectDate={handleInspectDate}
+        />
+      )}
+
+      {/* Quick Add Irregular / Multi-Day Shifts Modal */}
+      {quickAddState.open && (
+        <QuickAddIrregularModal
+          uid={effectiveUid}
+          shiftTypes={shiftTypes}
+          rotaConfig={rotaConfig}
+          dayOverrides={dayOverrides}
+          manualShifts={manualShifts}
+          isOnline={isOnline && !offlineFallbackActive}
+          initialDate={quickAddState.initialDate}
+          onClose={() => setQuickAddState({ open: false })}
+        />
+      )}
+
+      {/* Account, Export & Delete Modal */}
+      {showAccountModal && account && (
+        <AccountModal
+          account={account}
+          onClose={() => setShowAccountModal(false)}
+          onSignOut={handleSignOut}
+          onThemePreferenceChanged={(pref) => setThemePref(pref)}
+        />
+      )}
+
+      <OfflineIndicator />
+    </div>
+  );
+}
