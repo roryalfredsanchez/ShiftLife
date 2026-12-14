@@ -7,27 +7,36 @@ import {
   Clock,
   Heart,
   HeartPulse,
+  ListTodo,
   Moon,
   Repeat,
   ShoppingBasket,
   SlidersHorizontal,
   Sparkles,
   Upload,
+  Wallet,
   WifiOff,
 } from 'lucide-react';
 import type {
   DayOverride,
   ExercisePlan,
+  Habit,
   HouseholdNote,
   LeaveAllowanceConfig,
+  LifeProject,
+  LifeTask,
   ManualShift,
+  MoneyEntry,
   NavSection,
   OvertimeLog,
   PartnerAvailability,
   PartnerShift,
   Partnership,
+  PaySettings,
+  PrivateShoppingItem,
   RotaConfig,
   RotaPattern,
+  SharedBill,
   ShiftType,
   ShoppingItem,
   SleepLog,
@@ -37,7 +46,13 @@ import {
   computeDashboardSummary,
   formatCountdownParts,
   formatMinutesAsHours,
+  indexOverrides,
 } from '../utils/rotaEngine';
+import {
+  computeMonthlyIncomeEstimate,
+  DEFAULT_PAY_SETTINGS,
+  formatCurrencyAmount,
+} from '../utils/moneyEngine';
 import {
   buildSevenDayTimeline,
   findUpcomingDaysOffRuns,
@@ -71,6 +86,13 @@ interface Props {
   exercisePlans: ExercisePlan[];
   shoppingItems: ShoppingItem[];
   householdNotes: HouseholdNote[];
+  paySettings?: PaySettings | null;
+  moneyEntries?: MoneyEntry[];
+  sharedBills?: SharedBill[];
+  lifeTasks?: LifeTask[];
+  habits?: Habit[];
+  privateShoppingItems?: PrivateShoppingItem[];
+  projects?: LifeProject[];
   partnership: Partnership | null;
   partnerDisplayName: string | null;
   partnerAvailability: PartnerAvailability | null;
@@ -125,6 +147,13 @@ export const DashboardView: React.FC<Props> = ({
   exercisePlans,
   shoppingItems,
   householdNotes,
+  paySettings = null,
+  moneyEntries = [],
+  sharedBills = [],
+  lifeTasks = [],
+  habits = [],
+  privateShoppingItems = [],
+  projects = [],
   partnership,
   partnerDisplayName,
   partnerAvailability,
@@ -158,9 +187,10 @@ export const DashboardView: React.FC<Props> = ({
         shiftTypes,
         dayOverrides,
         manualShifts,
-        rotaPatterns
+        rotaPatterns,
+        myAvailability?.homeTimeZone
       ),
-    [nowMs, rotaConfig, shiftTypes, dayOverrides, manualShifts, rotaPatterns]
+    [nowMs, rotaConfig, shiftTypes, dayOverrides, manualShifts, rotaPatterns, myAvailability?.homeTimeZone]
   );
 
   const partnerFirstName = useMemo(
@@ -182,6 +212,63 @@ export const DashboardView: React.FC<Props> = ({
     [partnerAvailability]
   );
   const homeTz = myAvailability?.homeTimeZone || summary.timeZone;
+
+  const moneySnapshot = useMemo(() => {
+    const [y, m] = summary.todayDate.split('-').map(Number);
+    const effectiveSettings = paySettings
+      ? {
+          payMode: paySettings.payMode,
+          hourlyRate: paySettings.hourlyRate,
+          annualSalary: paySettings.annualSalary,
+          isNetPayEntered: paySettings.isNetPayEntered,
+          monthlyNetPay: paySettings.monthlyNetPay,
+          overtimeMultiplier: paySettings.overtimeMultiplier,
+          nightPremiumRate: paySettings.nightPremiumRate,
+          weekendPremiumRate: paySettings.weekendPremiumRate,
+          bankHolidayMultiplier: paySettings.bankHolidayMultiplier,
+          currency: paySettings.currency,
+        }
+      : DEFAULT_PAY_SETTINGS;
+    const est = computeMonthlyIncomeEstimate({
+      year: y,
+      month: m,
+      paySettings: effectiveSettings,
+      rotaConfig,
+      rotaPatterns,
+      shiftTypes,
+      dayOverrides: indexOverrides(dayOverrides),
+      manualShifts,
+      partnerShifts: myPartnerShifts,
+      overtimeLogs,
+      moneyEntries,
+      timeZone: homeTz,
+    });
+    const unpaidBills =
+      moneyEntries.filter((e) => e.type === 'bill' && !e.isPaid).length +
+      sharedBills.filter((b) => !b.isPaid).length;
+    return { est, currency: effectiveSettings.currency, unpaidBills };
+  }, [
+    summary.todayDate,
+    paySettings,
+    rotaConfig,
+    rotaPatterns,
+    shiftTypes,
+    dayOverrides,
+    manualShifts,
+    myPartnerShifts,
+    overtimeLogs,
+    moneyEntries,
+    sharedBills,
+    homeTz,
+  ]);
+
+  const lifeSnapshot = useMemo(() => {
+    const openTasks = lifeTasks.filter((t) => !t.completed).length;
+    const habitsDoneToday = habits.filter((h) => h.completedDates.includes(summary.todayDate)).length;
+    const privateListPending = privateShoppingItems.filter((i) => !i.checked).length;
+    const activeProjects = projects.filter((p) => p.status === 'active').length;
+    return { openTasks, habitsDoneToday, totalHabits: habits.length, privateListPending, activeProjects };
+  }, [lifeTasks, habits, privateShoppingItems, projects, summary.todayDate]);
 
   const nextTogether = useMemo(() => {
     if (!partnership || !partnerHasSchedule) return null;
@@ -252,6 +339,7 @@ export const DashboardView: React.FC<Props> = ({
             }
           : null,
         hasPartner: Boolean(partnership),
+        partnerTimeZone: partnerAvailability?.homeTimeZone,
         partnerRotaConfig,
         partnerRotaPatterns,
         partnerShiftTypes,
@@ -271,6 +359,7 @@ export const DashboardView: React.FC<Props> = ({
       myBuffers,
       highlightShift,
       partnership,
+      partnerAvailability?.homeTimeZone,
       partnerRotaConfig,
       partnerRotaPatterns,
       partnerShiftTypes,
@@ -290,9 +379,11 @@ export const DashboardView: React.FC<Props> = ({
         manualShifts,
         3,
         60,
-        rotaPatterns
+        rotaPatterns,
+        myPartnerShifts,
+        homeTz
       ),
-    [nowMs, rotaConfig, shiftTypes, dayOverrides, manualShifts, rotaPatterns]
+    [nowMs, rotaConfig, shiftTypes, dayOverrides, manualShifts, rotaPatterns, myPartnerShifts, homeTz]
   );
 
   // Interactive Quick-View Summary Metrics
@@ -1055,6 +1146,89 @@ export const DashboardView: React.FC<Props> = ({
                   </div>
                   <div className="shrink-0 text-right text-xs font-medium text-sky-700 dark:text-sky-300">
                     Configure
+                  </div>
+                </div>
+              </button>
+
+              {/* Card 5: My Money (Private by default) */}
+              <button
+                type="button"
+                onClick={() => onNavigate('money')}
+                className="tap-press group rounded-3xl border border-emerald-200/70 dark:border-emerald-400/20 bg-white/95 dark:bg-[#0F1A2E]/95 p-4.5 text-left transition hover:border-emerald-400/60 shadow-sm cursor-pointer"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <div className="flex h-9 w-9 items-center justify-center rounded-2xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-300">
+                      <Wallet className="h-4.5 w-4.5" />
+                    </div>
+                    <div>
+                      <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                        My Money
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        {moneySnapshot.est.incomeBasisShort} · Private
+                      </p>
+                    </div>
+                  </div>
+                  <ChevronRight className="h-4 w-4 text-slate-400 transition group-hover:translate-x-0.5" />
+                </div>
+
+                <div className="mt-4 flex items-end justify-between gap-3">
+                  <div>
+                    <p className="font-display text-2xl font-bold tabular-nums text-slate-900 dark:text-white">
+                      {formatCurrencyAmount(
+                        moneySnapshot.est.displayMonthlyIncome,
+                        moneySnapshot.currency,
+                        { decimals: 0 }
+                      )}
+                    </p>
+                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                      {moneySnapshot.unpaidBills === 0
+                        ? 'No unpaid bills'
+                        : `${moneySnapshot.unpaidBills} unpaid ${moneySnapshot.unpaidBills === 1 ? 'bill' : 'bills'}`}
+                    </p>
+                  </div>
+                  <div className="text-right text-xs font-medium text-emerald-700 dark:text-emerald-300">
+                    Bills &amp; savings
+                  </div>
+                </div>
+              </button>
+
+              {/* Card 6: My Life (Private by default) */}
+              <button
+                type="button"
+                onClick={() => onNavigate('life')}
+                className="tap-press group rounded-3xl border border-violet-200/70 dark:border-violet-400/20 bg-white/95 dark:bg-[#0F1A2E]/95 p-4.5 text-left transition hover:border-violet-400/60 shadow-sm cursor-pointer"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <div className="flex h-9 w-9 items-center justify-center rounded-2xl bg-violet-500/15 text-violet-600 dark:text-violet-300">
+                      <ListTodo className="h-4.5 w-4.5" />
+                    </div>
+                    <div>
+                      <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                        My Life
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        Tasks, habits, lists &amp; projects
+                      </p>
+                    </div>
+                  </div>
+                  <ChevronRight className="h-4 w-4 text-slate-400 transition group-hover:translate-x-0.5" />
+                </div>
+
+                <div className="mt-4 flex items-end justify-between gap-3">
+                  <div>
+                    <p className="font-display text-2xl font-bold tabular-nums text-slate-900 dark:text-white">
+                      {lifeSnapshot.openTasks} {lifeSnapshot.openTasks === 1 ? 'task' : 'tasks'}
+                    </p>
+                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                      Habits {lifeSnapshot.habitsDoneToday}/{lifeSnapshot.totalHabits} ·{' '}
+                      {lifeSnapshot.activeProjects} active {lifeSnapshot.activeProjects === 1 ? 'project' : 'projects'}
+                    </p>
+                  </div>
+                  <div className="text-right text-xs font-medium text-violet-700 dark:text-violet-300">
+                    Open hub
                   </div>
                 </div>
               </button>

@@ -299,7 +299,8 @@ export function collectPersonBusyIntervals(
       schedule.shiftTypes,
       schedule.dayOverrides ?? [],
       schedule.manualShifts,
-      schedule.rotaPatterns ?? []
+      schedule.rotaPatterns ?? [],
+      personTz
     );
     for (const day of days) {
       for (const sh of day.shifts) {

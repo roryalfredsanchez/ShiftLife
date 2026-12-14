@@ -249,11 +249,13 @@ export const ShiftCalendarView: React.FC<Props> = ({
 
     for (let d = 1; d <= daysInMonth; d++) {
       const iso = `${year}-${String(month).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-      days.push(resolveRotaDay(iso, rotaConfig, typesMap, overridesMap, manualMap, rotaPatterns));
+      days.push(
+        resolveRotaDay(iso, rotaConfig, typesMap, overridesMap, manualMap, rotaPatterns, timeZone)
+      );
     }
 
     return { leadingBlanks, days };
-  }, [activeMonth, rotaConfig, typesMap, overridesMap, manualMap, rotaPatterns]);
+  }, [activeMonth, rotaConfig, typesMap, overridesMap, manualMap, rotaPatterns, timeZone]);
 
   const monthStats = useMemo(() => {
     let shiftCount = 0;
@@ -284,8 +286,16 @@ export const ShiftCalendarView: React.FC<Props> = ({
 
   const selectedDay = useMemo(() => {
     if (!selectedDate) return null;
-    return resolveRotaDay(selectedDate, rotaConfig, typesMap, overridesMap, manualMap, rotaPatterns);
-  }, [selectedDate, rotaConfig, typesMap, overridesMap, manualMap, rotaPatterns]);
+    return resolveRotaDay(
+      selectedDate,
+      rotaConfig,
+      typesMap,
+      overridesMap,
+      manualMap,
+      rotaPatterns,
+      timeZone
+    );
+  }, [selectedDate, rotaConfig, typesMap, overridesMap, manualMap, rotaPatterns, timeZone]);
 
   const activePatternForSelectedDate = useMemo(() => {
     if (!selectedDate) return null;

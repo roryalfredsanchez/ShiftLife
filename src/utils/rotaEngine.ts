@@ -489,13 +489,15 @@ function resolveRawDay(
   shiftTypesById: Record<string, ShiftType>,
   overridesByDate: Record<string, DayOverride>,
   manualByDate: Record<string, ManualShift[]>,
-  rotaPatterns: RotaPattern[] = []
+  rotaPatterns: RotaPattern[] = [],
+  fallbackTimeZone?: string
 ): RawDayResolution {
   const activePattern = resolveEffectivePatternForDate(dateIso, config, rotaPatterns);
   const timeZone =
     activePattern?.timeZone ||
     config?.timeZone ||
     rotaPatterns[0]?.timeZone ||
+    fallbackTimeZone ||
     DEFAULT_TIME_ZONE;
 
   // 1. Optional repeating pattern resolution (dated patterns or legacy active config)
@@ -754,16 +756,26 @@ export function resolveRotaDay(
   shiftTypesById: Record<string, ShiftType>,
   overridesByDate: Record<string, DayOverride>,
   manualByDate: Record<string, ManualShift[]> = {},
-  rotaPatterns: RotaPattern[] = []
+  rotaPatterns: RotaPattern[] = [],
+  fallbackTimeZone?: string
 ): ResolvedRotaDay {
-  const raw = resolveRawDay(dateIso, config, shiftTypesById, overridesByDate, manualByDate, rotaPatterns);
+  const raw = resolveRawDay(
+    dateIso,
+    config,
+    shiftTypesById,
+    overridesByDate,
+    manualByDate,
+    rotaPatterns,
+    fallbackTimeZone
+  );
   const prevRaw = resolveRawDay(
     addDays(dateIso, -1),
     config,
     shiftTypesById,
     overridesByDate,
     manualByDate,
-    rotaPatterns
+    rotaPatterns,
+    fallbackTimeZone
   );
   const nextRaw = resolveRawDay(
     addDays(dateIso, 1),
@@ -771,7 +783,8 @@ export function resolveRotaDay(
     shiftTypesById,
     overridesByDate,
     manualByDate,
-    rotaPatterns
+    rotaPatterns,
+    fallbackTimeZone
   );
 
   const clashes = detectClashesForDay(dateIso, raw.allShifts, prevRaw.allShifts, nextRaw.allShifts);
@@ -870,7 +883,8 @@ export function generateRotaRange(
   shiftTypes: ShiftType[],
   overrides: DayOverride[],
   manualShifts: ManualShift[] = [],
-  rotaPatterns: RotaPattern[] = []
+  rotaPatterns: RotaPattern[] = [],
+  fallbackTimeZone?: string
 ): ResolvedRotaDay[] {
   const typesMap = indexShiftTypes(shiftTypes);
   const overridesMap = indexOverrides(overrides);
@@ -880,7 +894,9 @@ export function generateRotaRange(
 
   for (let i = 0; i < dayCount; i++) {
     const dateIso = dayNumberToIsoDate(startNum + i);
-    result.push(resolveRotaDay(dateIso, config, typesMap, overridesMap, manualMap, rotaPatterns));
+    result.push(
+      resolveRotaDay(dateIso, config, typesMap, overridesMap, manualMap, rotaPatterns, fallbackTimeZone)
+    );
   }
   return result;
 }
@@ -961,9 +977,11 @@ export function detectClashesForCandidateShift(
   overrides: DayOverride[],
   manualShifts: ManualShift[],
   ignoreManualShiftId?: string,
-  rotaPatterns: RotaPattern[] = []
+  rotaPatterns: RotaPattern[] = [],
+  fallbackTimeZone?: string
 ): ShiftClash[] {
-  const timeZone = config?.timeZone || rotaPatterns[0]?.timeZone || DEFAULT_TIME_ZONE;
+  const timeZone =
+    config?.timeZone || rotaPatterns[0]?.timeZone || fallbackTimeZone || DEFAULT_TIME_ZONE;
   const candidateInst = buildManualShiftInstance(
     {
       id: ignoreManualShiftId || '__candidate__',
@@ -986,7 +1004,15 @@ export function detectClashesForCandidateShift(
   const seen = new Set<string>();
 
   for (const d of neighborDates) {
-    const raw = resolveRawDay(d, config, typesMap, overridesMap, manualMap, rotaPatterns);
+    const raw = resolveRawDay(
+      d,
+      config,
+      typesMap,
+      overridesMap,
+      manualMap,
+      rotaPatterns,
+      fallbackTimeZone
+    );
     for (const existing of raw.allShifts) {
       const overlapMinutes = computeIntervalOverlapMinutes(existing, candidateInst);
       if (overlapMinutes > 0 && !seen.has(existing.id)) {
@@ -1017,17 +1043,29 @@ export function findNextDaysOffRun(
   activeShift: ResolvedShiftInstance | null,
   hasAnySchedule: boolean,
   maxLookaheadDays: number = 366,
-  rotaPatterns: RotaPattern[] = []
+  rotaPatterns: RotaPattern[] = [],
+  fallbackTimeZone?: string
 ): DaysOffRun | null {
   if (!hasAnySchedule) return null;
 
-  const todayDay = resolveRotaDay(todayDate, config, typesMap, overridesMap, manualMap, rotaPatterns);
+  const todayDay = resolveRotaDay(
+    todayDate,
+    config,
+    typesMap,
+    overridesMap,
+    manualMap,
+    rotaPatterns,
+    fallbackTimeZone
+  );
 
   if (todayDay.isOff && (!activeShift || activeShift.date !== todayDate)) {
     let runStart = todayDate;
     for (let back = 1; back <= 30; back++) {
       const prev = addDays(todayDate, -back);
-      if (resolveRotaDay(prev, config, typesMap, overridesMap, manualMap, rotaPatterns).isOff) {
+      if (
+        resolveRotaDay(prev, config, typesMap, overridesMap, manualMap, rotaPatterns, fallbackTimeZone)
+          .isOff
+      ) {
         runStart = prev;
       } else {
         break;
@@ -1036,7 +1074,10 @@ export function findNextDaysOffRun(
     let runEnd = todayDate;
     for (let fwd = 1; fwd <= 90; fwd++) {
       const next = addDays(todayDate, fwd);
-      if (resolveRotaDay(next, config, typesMap, overridesMap, manualMap, rotaPatterns).isOff) {
+      if (
+        resolveRotaDay(next, config, typesMap, overridesMap, manualMap, rotaPatterns, fallbackTimeZone)
+          .isOff
+      ) {
         runEnd = next;
       } else {
         break;
@@ -1056,7 +1097,15 @@ export function findNextDaysOffRun(
 
   for (let offset = 1; offset <= maxLookaheadDays; offset++) {
     const dateIso = addDays(todayDate, offset);
-    const resolved = resolveRotaDay(dateIso, config, typesMap, overridesMap, manualMap, rotaPatterns);
+    const resolved = resolveRotaDay(
+      dateIso,
+      config,
+      typesMap,
+      overridesMap,
+      manualMap,
+      rotaPatterns,
+      fallbackTimeZone
+    );
     if (resolved.isOff) {
       if (!foundStart) {
         foundStart = dateIso;
@@ -1093,9 +1142,11 @@ export function computeDashboardSummary(
   shiftTypes: ShiftType[],
   overrides: DayOverride[],
   manualShifts: ManualShift[] = [],
-  rotaPatterns: RotaPattern[] = []
+  rotaPatterns: RotaPattern[] = [],
+  fallbackTimeZone?: string
 ): DashboardSummary {
-  const timeZone = config?.timeZone || rotaPatterns[0]?.timeZone || DEFAULT_TIME_ZONE;
+  const timeZone =
+    config?.timeZone || rotaPatterns[0]?.timeZone || fallbackTimeZone || DEFAULT_TIME_ZONE;
   const todayDate = getIsoDateInTimeZone(nowMs, timeZone);
   const yesterdayDate = addDays(todayDate, -1);
 
@@ -1109,8 +1160,24 @@ export function computeDashboardSummary(
       Boolean(config && config.cycleDays.length > 0));
   const hasAnySchedule = hasPattern || manualShifts.length > 0 || overrides.length > 0;
 
-  const yesterdayDay = resolveRotaDay(yesterdayDate, config, typesMap, overridesMap, manualMap, rotaPatterns);
-  const todayDay = resolveRotaDay(todayDate, config, typesMap, overridesMap, manualMap, rotaPatterns);
+  const yesterdayDay = resolveRotaDay(
+    yesterdayDate,
+    config,
+    typesMap,
+    overridesMap,
+    manualMap,
+    rotaPatterns,
+    timeZone
+  );
+  const todayDay = resolveRotaDay(
+    todayDate,
+    config,
+    typesMap,
+    overridesMap,
+    manualMap,
+    rotaPatterns,
+    timeZone
+  );
 
   // Check ALL shifts from yesterday and today for any currently active shift
   const candidateActiveShifts = [...yesterdayDay.shifts, ...todayDay.shifts];
@@ -1152,7 +1219,9 @@ export function computeDashboardSummary(
   const next7Days: ResolvedRotaDay[] = [];
   for (let i = 0; i < 7; i++) {
     const d = addDays(todayDate, i);
-    next7Days.push(resolveRotaDay(d, config, typesMap, overridesMap, manualMap, rotaPatterns));
+    next7Days.push(
+      resolveRotaDay(d, config, typesMap, overridesMap, manualMap, rotaPatterns, timeZone)
+    );
   }
 
   // Next upcoming working shift across pattern, overrides, and manual shifts (handles multi-shift days!)
@@ -1162,7 +1231,15 @@ export function computeDashboardSummary(
       const day =
         i < next7Days.length
           ? next7Days[i]
-          : resolveRotaDay(addDays(todayDate, i), config, typesMap, overridesMap, manualMap, rotaPatterns);
+          : resolveRotaDay(
+              addDays(todayDate, i),
+              config,
+              typesMap,
+              overridesMap,
+              manualMap,
+              rotaPatterns,
+              timeZone
+            );
       const found = day.shifts.find((s) => s.startUtcMs > nowMs);
       if (found) {
         nextShift = found;
@@ -1188,7 +1265,15 @@ export function computeDashboardSummary(
     const day =
       i < next7Days.length
         ? next7Days[i]
-        : resolveRotaDay(addDays(todayDate, i), config, typesMap, overridesMap, manualMap, rotaPatterns);
+        : resolveRotaDay(
+            addDays(todayDate, i),
+            config,
+            typesMap,
+            overridesMap,
+            manualMap,
+            rotaPatterns,
+            timeZone
+          );
     for (const c of day.clashes) {
       const k =
         c.shiftA.id < c.shiftB.id
@@ -1210,7 +1295,8 @@ export function computeDashboardSummary(
     activeShift,
     hasAnySchedule,
     366,
-    rotaPatterns
+    rotaPatterns,
+    timeZone
   );
 
   return {

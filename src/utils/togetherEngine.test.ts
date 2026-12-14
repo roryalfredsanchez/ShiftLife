@@ -248,4 +248,67 @@ describe('Together Availability Engine — Travel, Post-Night Sleep, Crew Trips 
     expect(insights.holidayWindows12Months[0].shiftsToCover).toBe(0);
     expect(insights.holidayWindows12Months[0].lengthDays).toBeGreaterThanOrEqual(2);
   });
+
+  it('resolves irregular manual-shift partners in different time zones across UK spring-forward DST without falling back to London time', () => {
+    // 2026-03-29: UK springs forward (GMT -> BST at 01:00 UTC -> 02:00 BST).
+    // US already sprang forward on 2026-03-08 (EDT = UTC-4).
+    // Alice (London, manual night shift 22:00–06:00 on Sat 2026-03-28 -> 22:00 UTC to 05:00 UTC = 7h real duration + 30m travel + 7h sleep = busy until 12:30 UTC / 13:30 BST)
+    // Bob (New York, NO rotaConfig, manual day shift 10:00–17:00 EDT on Sun 2026-03-29 -> 14:00–21:00 UTC = 15:00–22:00 BST, with 0 buffers)
+    const aliceManual = [
+      {
+        id: 'alice_dst_night',
+        ownerId: 'u_me',
+        date: '2026-03-28',
+        title: 'Night',
+        code: 'N',
+        startTime: '22:00',
+        endTime: '06:00',
+        unpaidBreakMinutes: 0,
+        color: 'indigo' as const,
+      },
+    ];
+    const bobManual = [
+      {
+        id: 'bob_ny_day',
+        ownerId: 'u_partner',
+        date: '2026-03-29',
+        title: 'NY Shift',
+        code: 'D',
+        startTime: '10:00',
+        endTime: '17:00',
+        unpaidBreakMinutes: 0,
+        color: 'sky' as const,
+      },
+    ];
+
+    const insights = computeTogetherInsights({
+      nowMs: Date.parse('2026-03-28T23:00:00.000Z'),
+      homeTimeZone: 'Europe/London',
+      mySchedule: {
+        rotaConfig: null,
+        shiftTypes: [],
+        manualShifts: aliceManual,
+        partnerShifts: [],
+        buffers: { travelBeforeMinutes: 0, travelAfterMinutes: 30, nightShiftSleepMinutes: 420 },
+        homeTimeZone: 'Europe/London',
+      },
+      partnerSchedule: {
+        rotaConfig: null,
+        shiftTypes: [],
+        manualShifts: bobManual,
+        partnerShifts: [],
+        buffers: { travelBeforeMinutes: 0, travelAfterMinutes: 0, nightShiftSleepMinutes: 0 },
+        homeTimeZone: 'America/New_York',
+      },
+    });
+
+    // Alice finishes sleep at 05:00 UTC + 30m + 7h = 12:30 UTC (13:30 BST).
+    // Bob starts NY shift at 10:00 EDT = 14:00 UTC (15:00 BST).
+    // That 90-minute gap (12:30–14:00 UTC) is the exact first Together window on Sunday!
+    // (If Bob's NY manual shift had wrongly resolved in Europe/London, Bob would have been busy 09:00–16:00 UTC instead!)
+    expect(insights.nextTogetherWindow).not.toBeNull();
+    expect(insights.nextTogetherWindow?.startUtcMs).toBe(Date.parse('2026-03-29T12:30:00.000Z'));
+    expect(insights.nextTogetherWindow?.endUtcMs).toBe(Date.parse('2026-03-29T14:00:00.000Z'));
+    expect(insights.nextTogetherWindow?.durationMinutes).toBe(90);
+  });
 });

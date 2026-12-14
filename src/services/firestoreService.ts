@@ -17,6 +17,7 @@ import {
 import { auth, db, googleProvider, handleFirestoreError, OperationType } from '../firebase';
 import type {
   AvailabilityStatus,
+  BillSplitMode,
   Budget,
   CoupleIdea,
   CoupleIdeaCategory,
@@ -35,6 +36,7 @@ import type {
   HouseholdNoteKind,
   LeaveAllowanceConfig,
   LeaveAllowanceUnit,
+  LifeProject,
   LifeTask,
   ManualShift,
   MoneyEntry,
@@ -45,14 +47,21 @@ import type {
   PartnerInvite,
   PartnerShift,
   Partnership,
+  PayMode,
+  PaySettings,
   PrivateEvent,
   PrivateNote,
   PrivateShiftDetail,
+  PrivateShoppingItem,
+  ProjectStatus,
   Recurrence,
   RosterCode,
   RotaConfig,
   RotaPattern,
+  SavingsGoal,
+  SharedBill,
   SharedEvent,
+  SharedSavingsGoal,
   ShiftCategory,
   ShiftColor,
   ShiftKind,
@@ -1233,11 +1242,580 @@ export async function createBudget(
   }
 }
 
+export async function updateBudgetLimit(
+  uid: string,
+  id: string,
+  monthlyLimit: number
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'users', uid, 'budgets', id), {
+      monthlyLimit: clampNum(monthlyLimit, 1, 10000000),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}/budgets/${id}`);
+  }
+}
+
 export async function deleteBudget(uid: string, id: string): Promise<void> {
   try {
     await deleteDoc(doc(db, 'users', uid, 'budgets', id));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `users/${uid}/budgets/${id}`);
+  }
+}
+
+// --- V5 Pay Settings (strictly owner-only singleton) ---
+
+export async function savePaySettings(
+  uid: string,
+  input: {
+    payMode: PayMode;
+    hourlyRate: number;
+    annualSalary: number;
+    isNetPayEntered: boolean;
+    monthlyNetPay: number;
+    overtimeMultiplier: number;
+    nightPremiumRate: number;
+    weekendPremiumRate: number;
+    bankHolidayMultiplier: number;
+    currency: CurrencyCode;
+  }
+): Promise<void> {
+  try {
+    await setDoc(doc(db, 'users', uid, 'paySettings', 'current'), {
+      ownerId: uid,
+      payMode: input.payMode,
+      hourlyRate: clampNum(input.hourlyRate, 0, 10000),
+      annualSalary: clampNum(input.annualSalary, 0, 10000000),
+      isNetPayEntered: Boolean(input.isNetPayEntered),
+      monthlyNetPay: clampNum(input.monthlyNetPay, 0, 1000000),
+      overtimeMultiplier: clampNum(input.overtimeMultiplier, 1, 5),
+      nightPremiumRate: clampNum(input.nightPremiumRate, 0, 500),
+      weekendPremiumRate: clampNum(input.weekendPremiumRate, 0, 500),
+      bankHolidayMultiplier: clampNum(input.bankHolidayMultiplier, 1, 5),
+      currency: input.currency,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${uid}/paySettings/current`);
+  }
+}
+
+// --- V5 Savings Goals (private by default) ---
+
+export async function createSavingsGoal(
+  uid: string,
+  input: {
+    title: string;
+    targetAmount: number;
+    currentAmount: number;
+    monthlyContribution: number;
+    targetDate: string;
+    notes: string;
+  }
+): Promise<void> {
+  const id = makeSafeId('sav');
+  try {
+    await setDoc(doc(db, 'users', uid, 'savingsGoals', id), {
+      ownerId: uid,
+      title: clampStr(input.title, 120) || 'Savings goal',
+      targetAmount: clampNum(input.targetAmount, 1, 100000000),
+      currentAmount: clampNum(input.currentAmount, 0, 100000000),
+      monthlyContribution: clampNum(input.monthlyContribution, 0, 1000000),
+      targetDate: clampStr(input.targetDate, 10),
+      notes: clampStr(input.notes, 600),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `users/${uid}/savingsGoals/${id}`);
+  }
+}
+
+export async function updateSavingsGoalAmount(
+  uid: string,
+  goalId: string,
+  currentAmount: number
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'users', uid, 'savingsGoals', goalId), {
+      currentAmount: clampNum(currentAmount, 0, 100000000),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}/savingsGoals/${goalId}`);
+  }
+}
+
+export async function deleteSavingsGoal(uid: string, goalId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'savingsGoals', goalId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `users/${uid}/savingsGoals/${goalId}`);
+  }
+}
+
+// --- V5 Opt-In Shared Bills & Shared Savings Goals (Active Partnership Only) ---
+
+export async function createSharedBill(
+  pairId: string,
+  uid: string,
+  addedByName: string,
+  input: {
+    title: string;
+    category: string;
+    amount: number;
+    dueDate: string;
+    recurring: Recurrence;
+    splitMode: BillSplitMode;
+    isPaid?: boolean;
+    notes: string;
+  }
+): Promise<void> {
+  const id = makeSafeId('sbill');
+  try {
+    await setDoc(doc(db, 'partnerships', pairId, 'sharedBills', id), {
+      pairId,
+      addedByUid: uid,
+      addedByName: clampStr(addedByName, 80) || 'Partner',
+      title: clampStr(input.title, 120) || 'Shared bill',
+      category: clampStr(input.category, 50) || 'Household',
+      amount: clampNum(input.amount, 0, 10000000),
+      dueDate: clampStr(input.dueDate, 10),
+      recurring: input.recurring,
+      splitMode: input.splitMode,
+      isPaid: Boolean(input.isPaid),
+      notes: clampStr(input.notes, 400),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `partnerships/${pairId}/sharedBills/${id}`);
+  }
+}
+
+export async function toggleSharedBillPaid(
+  pairId: string,
+  billId: string,
+  isPaid: boolean
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'partnerships', pairId, 'sharedBills', billId), {
+      isPaid,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `partnerships/${pairId}/sharedBills/${billId}`);
+  }
+}
+
+export async function deleteSharedBill(pairId: string, billId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'partnerships', pairId, 'sharedBills', billId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `partnerships/${pairId}/sharedBills/${billId}`);
+  }
+}
+
+export async function shareBillWithPartner(
+  uid: string,
+  pairId: string,
+  addedByName: string,
+  bill: MoneyEntry,
+  splitMode: BillSplitMode = '50_50'
+): Promise<void> {
+  const newId = makeSafeId('sbill');
+  try {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'users', uid, 'moneyEntries', bill.id));
+    batch.set(doc(db, 'partnerships', pairId, 'sharedBills', newId), {
+      pairId,
+      addedByUid: uid,
+      addedByName: clampStr(addedByName, 80) || 'Partner',
+      title: clampStr(bill.title, 120) || 'Shared bill',
+      category: clampStr(bill.category, 50) || 'Household',
+      amount: clampNum(bill.amount, 0, 10000000),
+      dueDate: clampStr(bill.dueDate, 10),
+      recurring: bill.recurring,
+      splitMode,
+      isPaid: Boolean(bill.isPaid),
+      notes: clampStr(bill.notes, 400),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `partnerships/${pairId}/sharedBills/${newId}`);
+  }
+}
+
+export async function unshareBillToPrivate(
+  uid: string,
+  pairId: string,
+  sharedBill: SharedBill,
+  fallbackDateIso: string
+): Promise<void> {
+  const newId = makeSafeId('mon');
+  try {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'partnerships', pairId, 'sharedBills', sharedBill.id));
+    batch.set(doc(db, 'users', uid, 'moneyEntries', newId), {
+      ownerId: uid,
+      type: 'bill',
+      title: clampStr(sharedBill.title, 120) || 'Bill',
+      category: clampStr(sharedBill.category, 50) || 'Household',
+      amount: clampNum(sharedBill.amount, 0, 10000000),
+      date: sharedBill.dueDate || fallbackDateIso,
+      dueDate: clampStr(sharedBill.dueDate, 10),
+      isPaid: Boolean(sharedBill.isPaid),
+      recurring: sharedBill.recurring,
+      notes: clampStr(sharedBill.notes, 600),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${uid}/moneyEntries/${newId}`);
+  }
+}
+
+export async function createSharedSavingsGoal(
+  pairId: string,
+  uid: string,
+  addedByName: string,
+  input: {
+    title: string;
+    targetAmount: number;
+    currentAmount: number;
+    monthlyContribution: number;
+    targetDate: string;
+    notes: string;
+  }
+): Promise<void> {
+  const id = makeSafeId('ssav');
+  try {
+    await setDoc(doc(db, 'partnerships', pairId, 'sharedSavingsGoals', id), {
+      pairId,
+      addedByUid: uid,
+      addedByName: clampStr(addedByName, 80) || 'Partner',
+      title: clampStr(input.title, 120) || 'Shared savings goal',
+      targetAmount: clampNum(input.targetAmount, 1, 100000000),
+      currentAmount: clampNum(input.currentAmount, 0, 100000000),
+      monthlyContribution: clampNum(input.monthlyContribution, 0, 1000000),
+      targetDate: clampStr(input.targetDate, 10),
+      notes: clampStr(input.notes, 400),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      OperationType.CREATE,
+      `partnerships/${pairId}/sharedSavingsGoals/${id}`
+    );
+  }
+}
+
+export async function updateSharedSavingsGoalAmount(
+  pairId: string,
+  goalId: string,
+  currentAmount: number
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'partnerships', pairId, 'sharedSavingsGoals', goalId), {
+      currentAmount: clampNum(currentAmount, 0, 100000000),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      OperationType.UPDATE,
+      `partnerships/${pairId}/sharedSavingsGoals/${goalId}`
+    );
+  }
+}
+
+export async function deleteSharedSavingsGoal(pairId: string, goalId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'partnerships', pairId, 'sharedSavingsGoals', goalId));
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      OperationType.DELETE,
+      `partnerships/${pairId}/sharedSavingsGoals/${goalId}`
+    );
+  }
+}
+
+export async function shareSavingsGoalWithPartner(
+  uid: string,
+  pairId: string,
+  addedByName: string,
+  goal: SavingsGoal
+): Promise<void> {
+  const newId = makeSafeId('ssav');
+  try {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'users', uid, 'savingsGoals', goal.id));
+    batch.set(doc(db, 'partnerships', pairId, 'sharedSavingsGoals', newId), {
+      pairId,
+      addedByUid: uid,
+      addedByName: clampStr(addedByName, 80) || 'Partner',
+      title: clampStr(goal.title, 120) || 'Shared savings goal',
+      targetAmount: clampNum(goal.targetAmount, 1, 100000000),
+      currentAmount: clampNum(goal.currentAmount, 0, 100000000),
+      monthlyContribution: clampNum(goal.monthlyContribution, 0, 1000000),
+      targetDate: clampStr(goal.targetDate, 10),
+      notes: clampStr(goal.notes, 400),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      OperationType.WRITE,
+      `partnerships/${pairId}/sharedSavingsGoals/${newId}`
+    );
+  }
+}
+
+export async function unshareSavingsGoalToPrivate(
+  uid: string,
+  pairId: string,
+  sharedGoal: SharedSavingsGoal
+): Promise<void> {
+  const newId = makeSafeId('sav');
+  try {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'partnerships', pairId, 'sharedSavingsGoals', sharedGoal.id));
+    batch.set(doc(db, 'users', uid, 'savingsGoals', newId), {
+      ownerId: uid,
+      title: clampStr(sharedGoal.title, 120) || 'Savings goal',
+      targetAmount: clampNum(sharedGoal.targetAmount, 1, 100000000),
+      currentAmount: clampNum(sharedGoal.currentAmount, 0, 100000000),
+      monthlyContribution: clampNum(sharedGoal.monthlyContribution, 0, 1000000),
+      targetDate: clampStr(sharedGoal.targetDate, 10),
+      notes: clampStr(sharedGoal.notes, 600),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${uid}/savingsGoals/${newId}`);
+  }
+}
+
+// --- V5 Private Shopping Lists (private by default, opt-in per-item share) ---
+
+export async function createPrivateShoppingItem(
+  uid: string,
+  input: {
+    listName: string;
+    name: string;
+    quantity: string;
+    category: GroceryCategory;
+  }
+): Promise<void> {
+  const id = makeSafeId('pshp');
+  try {
+    await setDoc(doc(db, 'users', uid, 'privateShoppingItems', id), {
+      ownerId: uid,
+      listName: clampStr(input.listName, 50) || 'Groceries',
+      name: clampStr(input.name, 100) || 'Item',
+      quantity: clampStr(input.quantity, 30),
+      category: input.category,
+      checked: false,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `users/${uid}/privateShoppingItems/${id}`);
+  }
+}
+
+export async function togglePrivateShoppingItem(
+  uid: string,
+  itemId: string,
+  checked: boolean
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'users', uid, 'privateShoppingItems', itemId), {
+      checked,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      OperationType.UPDATE,
+      `users/${uid}/privateShoppingItems/${itemId}`
+    );
+  }
+}
+
+export async function deletePrivateShoppingItem(uid: string, itemId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'privateShoppingItems', itemId));
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      OperationType.DELETE,
+      `users/${uid}/privateShoppingItems/${itemId}`
+    );
+  }
+}
+
+export async function clearCheckedPrivateShoppingItems(
+  uid: string,
+  itemIds: string[]
+): Promise<void> {
+  if (itemIds.length === 0) return;
+  try {
+    const batch = writeBatch(db);
+    itemIds.slice(0, 400).forEach((id) => {
+      batch.delete(doc(db, 'users', uid, 'privateShoppingItems', id));
+    });
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      OperationType.DELETE,
+      `users/${uid}/privateShoppingItems/clearChecked`
+    );
+  }
+}
+
+export async function shareShoppingItemWithPartner(
+  uid: string,
+  pairId: string,
+  addedByName: string,
+  item: PrivateShoppingItem
+): Promise<void> {
+  const newId = makeSafeId('shop');
+  try {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'users', uid, 'privateShoppingItems', item.id));
+    batch.set(doc(db, 'partnerships', pairId, 'shoppingItems', newId), {
+      pairId,
+      addedByUid: uid,
+      addedByName: clampStr(addedByName, 80) || 'Partner',
+      name: clampStr(item.name, 100) || 'Item',
+      quantity: clampStr(item.quantity, 30),
+      category: item.category,
+      checked: false,
+      checkedByName: '',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      OperationType.WRITE,
+      `partnerships/${pairId}/shoppingItems/${newId}`
+    );
+  }
+}
+
+export async function unshareShoppingItemToPrivate(
+  uid: string,
+  pairId: string,
+  sharedItem: ShoppingItem,
+  listName = 'Groceries'
+): Promise<void> {
+  const newId = makeSafeId('pshp');
+  try {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'partnerships', pairId, 'shoppingItems', sharedItem.id));
+    batch.set(doc(db, 'users', uid, 'privateShoppingItems', newId), {
+      ownerId: uid,
+      listName: clampStr(listName, 50) || 'Groceries',
+      name: clampStr(sharedItem.name, 100) || 'Item',
+      quantity: clampStr(sharedItem.quantity, 30),
+      category: sharedItem.category,
+      checked: Boolean(sharedItem.checked),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${uid}/privateShoppingItems/${newId}`);
+  }
+}
+
+// --- V5 Personal Projects (strictly private, owner-only) ---
+
+export async function createLifeProject(
+  uid: string,
+  input: {
+    title: string;
+    status: ProjectStatus;
+    targetDate: string;
+    notes: string;
+    checklist: string[];
+  }
+): Promise<void> {
+  const id = makeSafeId('prj');
+  const sanitizedChecklist = input.checklist
+    .map((raw) => clampStr(raw, 140))
+    .filter((raw) => raw.length >= 3)
+    .slice(0, 25);
+  try {
+    await setDoc(doc(db, 'users', uid, 'projects', id), {
+      ownerId: uid,
+      title: clampStr(input.title, 120) || 'Project',
+      status: input.status,
+      targetDate: clampStr(input.targetDate, 10),
+      notes: clampStr(input.notes, 800),
+      checklist: sanitizedChecklist,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `users/${uid}/projects/${id}`);
+  }
+}
+
+export async function updateLifeProjectStatus(
+  uid: string,
+  projectId: string,
+  status: ProjectStatus
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'users', uid, 'projects', projectId), {
+      status,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}/projects/${projectId}`);
+  }
+}
+
+export async function updateLifeProjectChecklist(
+  uid: string,
+  projectId: string,
+  checklist: string[]
+): Promise<void> {
+  const sanitized = checklist
+    .map((raw) => clampStr(raw, 140))
+    .filter((raw) => raw.length >= 3)
+    .slice(0, 25);
+  try {
+    await updateDoc(doc(db, 'users', uid, 'projects', projectId), {
+      checklist: sanitized,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}/projects/${projectId}`);
+  }
+}
+
+export async function deleteLifeProject(uid: string, projectId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'projects', projectId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `users/${uid}/projects/${projectId}`);
   }
 }
 
@@ -1309,13 +1887,14 @@ export async function createHabit(
 export async function toggleHabitForDate(
   uid: string,
   habit: Habit,
-  dateStr: string
+  dateStr: string,
+  referenceTodayIso?: string
 ): Promise<void> {
   const exists = habit.completedDates.includes(dateStr);
   const nextDates = exists
     ? habit.completedDates.filter((d) => d !== dateStr)
     : [dateStr, ...habit.completedDates].sort().reverse().slice(0, 60);
-  const streakCount = calculateHabitStreak(nextDates);
+  const streakCount = calculateHabitStreak(nextDates, referenceTodayIso);
 
   try {
     await updateDoc(doc(db, 'users', uid, 'habits', habit.id), {
@@ -1562,16 +2141,56 @@ export async function confirmPartnerInviteAtomically(
   }
 }
 
-const PARTNERSHIP_SUBCOLLECTIONS = ['shoppingItems', 'coupleIdeas', 'householdNotes'] as const;
+const PARTNERSHIP_SUBCOLLECTIONS = [
+  'shoppingItems',
+  'coupleIdeas',
+  'householdNotes',
+  'sharedBills',
+  'sharedSavingsGoals',
+] as const;
 
-export async function unlinkPartnershipImmediately(pairId: string): Promise<void> {
+const CREATOR_ONLY_DELETE_PARTNERSHIP_SUBS = new Set<string>([
+  'sharedBills',
+  'sharedSavingsGoals',
+]);
+
+export async function unlinkPartnershipImmediately(
+  pairId: string,
+  currentUid?: string
+): Promise<void> {
   try {
+    const actorUid = currentUid || auth.currentUser?.uid || '';
+    // Best-effort cleanup of shared hub items while partnership membership is still active;
+    // for creator-owned sharedBills and sharedSavingsGoals, delete only items created by
+    // the current user so batch commits never fail on the partner's items.
+    // Isolate errors so partnership deletion (instant access revocation) ALWAYS runs.
     for (const sub of PARTNERSHIP_SUBCOLLECTIONS) {
-      await deleteQueryInChunks(() =>
-        query(collection(db, 'partnerships', pairId, sub), where('pairId', '==', pairId), limit(400))
-      );
+      try {
+        const filterFn =
+          actorUid && CREATOR_ONLY_DELETE_PARTNERSHIP_SUBS.has(sub)
+            ? (data: Record<string, unknown>) => data.addedByUid === actorUid
+            : undefined;
+        await deleteQueryInChunks(
+          () =>
+            query(
+              collection(db, 'partnerships', pairId, sub),
+              where('pairId', '==', pairId),
+              limit(400)
+            ),
+          filterFn
+        );
+      } catch {
+        // Proceed unconditionally to revoke partnership access
+      }
     }
-    await deleteDoc(doc(db, 'partnerships', pairId));
+    try {
+      await deleteDoc(doc(db, 'partnerships', pairId));
+    } catch (delErr: unknown) {
+      const code = (delErr as { code?: string })?.code;
+      if (code !== 'not-found') {
+        throw delErr;
+      }
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `partnerships/${pairId}`);
   }
@@ -2316,9 +2935,12 @@ const USER_SUBCOLLECTIONS = [
   'exercisePlans',
   'moneyEntries',
   'budgets',
+  'savingsGoals',
   'lifeTasks',
   'habits',
   'goals',
+  'privateShoppingItems',
+  'projects',
   'notes',
 ] as const;
 
@@ -2328,6 +2950,7 @@ export async function exportAllUserData(uid: string): Promise<Record<string, unk
     const availSnap = await getDoc(doc(db, 'users', uid, 'partnerAvailability', 'current'));
     const rotaSnap = await getDoc(doc(db, 'users', uid, 'rotaConfig', 'active'));
     const leaveSnap = await getDoc(doc(db, 'users', uid, 'leaveAllowance', 'current'));
+    const paySnap = await getDoc(doc(db, 'users', uid, 'paySettings', 'current'));
 
     const exported: Record<string, unknown> = {
       exportedAt: new Date().toISOString(),
@@ -2336,6 +2959,7 @@ export async function exportAllUserData(uid: string): Promise<Record<string, unk
       availability: availSnap.exists() ? availSnap.data() : null,
       rotaConfig: rotaSnap.exists() ? rotaSnap.data() : null,
       leaveAllowance: leaveSnap.exists() ? leaveSnap.data() : null,
+      paySettings: paySnap.exists() ? paySnap.data() : null,
     };
 
     for (const sub of USER_SUBCOLLECTIONS) {
@@ -2363,16 +2987,21 @@ export async function exportAllUserData(uid: string): Promise<Record<string, unk
 }
 
 async function deleteQueryInChunks(
-  buildQuery: () => ReturnType<typeof query>
+  buildQuery: () => ReturnType<typeof query>,
+  docFilter?: (data: Record<string, unknown>) => boolean
 ): Promise<void> {
   const MAX_ITERATIONS = 50; // Safety ceiling (20,000 docs per collection)
   for (let i = 0; i < MAX_ITERATIONS; i++) {
     const snap = await getDocs(buildQuery());
     if (snap.empty) return;
+    const docsToDelete = docFilter
+      ? snap.docs.filter((d) => docFilter(d.data() as Record<string, unknown>))
+      : snap.docs;
+    if (docsToDelete.length === 0) return;
     const batch = writeBatch(db);
-    snap.docs.forEach((d) => batch.delete(d.ref));
+    docsToDelete.forEach((d) => batch.delete(d.ref));
     await batch.commit();
-    if (snap.docs.length < 400) return;
+    if (snap.docs.length < 400 || docFilter) return;
   }
 }
 
@@ -2406,17 +3035,53 @@ export async function deleteAccountAndAllData(uid: string): Promise<void> {
     );
     for (const pDoc of activePSnap.docs) {
       for (const sub of PARTNERSHIP_SUBCOLLECTIONS) {
-        await deleteQueryInChunks(() =>
-          query(collection(db, 'partnerships', pDoc.id, sub), where('pairId', '==', pDoc.id), limit(400))
-        );
+        try {
+          const filterFn = CREATOR_ONLY_DELETE_PARTNERSHIP_SUBS.has(sub)
+            ? (data: Record<string, unknown>) => data.addedByUid === uid
+            : undefined;
+          await deleteQueryInChunks(
+            () =>
+              query(
+                collection(db, 'partnerships', pDoc.id, sub),
+                where('pairId', '==', pDoc.id),
+                limit(400)
+              ),
+            filterFn
+          );
+        } catch {
+          // Ensure partnership deletion still proceeds immediately
+        }
       }
-      await deleteDoc(pDoc.ref);
+      try {
+        await deleteDoc(pDoc.ref);
+      } catch (delErr: unknown) {
+        const code = (delErr as { code?: string })?.code;
+        if (code !== 'not-found') {
+          throw delErr;
+        }
+      }
     }
 
-    // 2. Delete ALL invites created by this user
+    // 2. Delete ALL invites created by this user AND revoke any awaiting_confirmation invites they accepted
     await deleteQueryInChunks(() =>
       query(collection(db, 'partnerInvites'), where('inviterUid', '==', uid), limit(400))
     );
+    const acceptedInvSnap = await getDocs(
+      query(collection(db, 'partnerInvites'), where('acceptedByUid', '==', uid), limit(400))
+    );
+    for (const invDoc of acceptedInvSnap.docs) {
+      const data = invDoc.data();
+      if (data.status === 'awaiting_confirmation') {
+        try {
+          await updateDoc(invDoc.ref, {
+            status: 'revoked',
+            updatedAt: serverTimestamp(),
+          });
+        } catch {
+          // Ignore if inviter already revoked or deleted the invite concurrently
+        }
+      }
+    }
 
     // 3. Delete ALL user subcollections in safe 400-doc chunks (handles >500 docs)
     for (const sub of USER_SUBCOLLECTIONS) {
@@ -2440,6 +3105,11 @@ export async function deleteAccountAndAllData(uid: string): Promise<void> {
     const leaveSnap = await getDoc(leaveRef);
     if (leaveSnap.exists()) {
       await deleteDoc(leaveRef);
+    }
+    const payRef = doc(db, 'users', uid, 'paySettings', 'current');
+    const paySnap = await getDoc(payRef);
+    if (paySnap.exists()) {
+      await deleteDoc(payRef);
     }
     await deleteDoc(doc(db, 'users', uid));
     clearOfflineRotaCache();
@@ -2471,6 +3141,7 @@ export type {
   Habit,
   HouseholdNote,
   LeaveAllowanceConfig,
+  LifeProject,
   LifeTask,
   ManualShift,
   MoneyEntry,
@@ -2479,13 +3150,18 @@ export type {
   PartnerInvite,
   PartnerShift,
   Partnership,
+  PaySettings,
   PrivateEvent,
   PrivateNote,
   PrivateShiftDetail,
+  PrivateShoppingItem,
   RosterCode,
   RotaConfig,
   RotaPattern,
+  SavingsGoal,
+  SharedBill,
   SharedEvent,
+  SharedSavingsGoal,
   ShiftType,
   ShoppingItem,
   SleepLog,

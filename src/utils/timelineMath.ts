@@ -135,9 +135,16 @@ function collectSpansForSchedule(
   dayOverrides: DayOverride[],
   manualShifts: ManualShift[],
   partnerShifts: PartnerShift[],
-  rotaPatterns: RotaPattern[] = []
+  rotaPatterns: RotaPattern[] = [],
+  fallbackScheduleTz?: string,
+  displayTimeZone?: string
 ): RawSpan[] {
-  const scheduleTz = rotaConfig?.timeZone || rotaPatterns[0]?.timeZone || DEFAULT_TIME_ZONE;
+  const scheduleTz =
+    rotaConfig?.timeZone ||
+    rotaPatterns[0]?.timeZone ||
+    fallbackScheduleTz ||
+    DEFAULT_TIME_ZONE;
+  const labelTz = displayTimeZone || scheduleTz;
   const scheduleToday = getIsoDateInTimeZone(nowMs, scheduleTz);
   // Generate -2 to +9 days in the schedule's own timezone so overnight spillover & cross-TZ shifts are captured
   const startDate = addDays(scheduleToday, -2);
@@ -148,22 +155,25 @@ function collectSpansForSchedule(
     shiftTypes,
     dayOverrides,
     manualShifts,
-    rotaPatterns
+    rotaPatterns,
+    scheduleTz
   );
 
   const spans: RawSpan[] = [];
   for (const d of days) {
     for (const sh of d.shifts) {
+      const dispStartDate = getIsoDateInTimeZone(sh.startUtcMs, labelTz);
+      const dispEndDate = getIsoDateInTimeZone(sh.endUtcMs, labelTz);
       spans.push({
         id: sh.id,
         label: sh.label,
         code: sh.code,
         color: sh.color,
-        startTime: sh.startTime,
-        endTime: sh.endTime,
-        startDate: sh.date,
-        endDate: sh.endDate,
-        crossesMidnight: sh.crossesMidnight,
+        startTime: formatUtcInTzHHMM(sh.startUtcMs, labelTz),
+        endTime: formatUtcInTzHHMM(sh.endUtcMs, labelTz),
+        startDate: dispStartDate,
+        endDate: dispEndDate,
+        crossesMidnight: dispEndDate !== dispStartDate,
         startUtcMs: sh.startUtcMs,
         endUtcMs: sh.endUtcMs,
         paidMinutes: sh.paidMinutes,
@@ -174,19 +184,20 @@ function collectSpansForSchedule(
   }
 
   for (const ps of partnerShifts) {
+    if (ps.shiftCategory === 'off') continue;
     const s = parsePartnerShiftUtc(ps.startAt, scheduleTz);
     const e = parsePartnerShiftUtc(ps.endAt, scheduleTz);
     if (!Number.isNaN(s) && !Number.isNaN(e) && e > s) {
-      const startDate = getIsoDateInTimeZone(s, scheduleTz);
-      const endDate = getIsoDateInTimeZone(e, scheduleTz);
+      const startDate = getIsoDateInTimeZone(s, labelTz);
+      const endDate = getIsoDateInTimeZone(e, labelTz);
       const gross = Math.round((e - s) / MS_PER_MINUTE);
       spans.push({
         id: `ps_${ps.id}`,
         label: ps.title,
         code: ps.title.slice(0, 3),
         color: ps.shiftCategory === 'night' ? 'indigo' : 'sky',
-        startTime: formatUtcInTzHHMM(s, scheduleTz),
-        endTime: formatUtcInTzHHMM(e, scheduleTz),
+        startTime: formatUtcInTzHHMM(s, labelTz),
+        endTime: formatUtcInTzHHMM(e, labelTz),
         startDate,
         endDate,
         crossesMidnight: endDate !== startDate,
@@ -281,6 +292,7 @@ export function buildSevenDayTimeline(params: {
   myPartnerShifts: PartnerShift[];
   highlightShift: { date: string; startUtcMs: number; endUtcMs: number } | null;
   hasPartner: boolean;
+  partnerTimeZone?: string;
   partnerRotaConfig: RotaConfig | null;
   partnerRotaPatterns?: RotaPattern[];
   partnerShiftTypes: ShiftType[];
@@ -290,6 +302,11 @@ export function buildSevenDayTimeline(params: {
   partnerBuffers?: AvailabilityBuffers;
 }): TimelineDayRow[] {
   const tz = params.timeZone || DEFAULT_TIME_ZONE;
+  const partnerTz =
+    params.partnerTimeZone ||
+    params.partnerRotaConfig?.timeZone ||
+    params.partnerRotaPatterns?.[0]?.timeZone ||
+    tz;
   const todayIso = getIsoDateInTimeZone(params.nowMs, tz);
   const myPatterns = params.myRotaPatterns ?? [];
   const partnerPatterns = params.partnerRotaPatterns ?? [];
@@ -301,7 +318,8 @@ export function buildSevenDayTimeline(params: {
     params.myShiftTypes,
     params.myDayOverrides,
     params.myManualShifts,
-    myPatterns
+    myPatterns,
+    tz
   );
 
   const mySpans = collectSpansForSchedule(
@@ -311,7 +329,9 @@ export function buildSevenDayTimeline(params: {
     params.myDayOverrides,
     params.myManualShifts,
     params.myPartnerShifts,
-    myPatterns
+    myPatterns,
+    tz,
+    tz
   );
 
   const partnerSpans = params.hasPartner
@@ -322,7 +342,9 @@ export function buildSevenDayTimeline(params: {
         [],
         params.partnerManualShifts,
         params.partnerShifts,
-        partnerPatterns
+        partnerPatterns,
+        partnerTz,
+        tz
       )
     : [];
 
@@ -355,8 +377,7 @@ export function buildSevenDayTimeline(params: {
               manualShifts: params.partnerManualShifts,
               partnerShifts: params.partnerShifts,
               buffers: params.partnerBuffers ?? DEFAULT_AVAILABILITY_BUFFERS,
-              homeTimeZone:
-                params.partnerRotaConfig?.timeZone || partnerPatterns[0]?.timeZone || tz,
+              homeTimeZone: partnerTz,
             },
             todayIso,
             7
@@ -449,9 +470,12 @@ export function findUpcomingDaysOffRuns(
   manualShifts: ManualShift[],
   maxRuns: number = 3,
   lookaheadDays: number = 60,
-  rotaPatterns: RotaPattern[] = []
+  rotaPatterns: RotaPattern[] = [],
+  partnerShifts: PartnerShift[] = [],
+  fallbackTimeZone?: string
 ): DaysOffRunSummary[] {
-  const tz = rotaConfig?.timeZone || rotaPatterns[0]?.timeZone || DEFAULT_TIME_ZONE;
+  const tz =
+    rotaConfig?.timeZone || rotaPatterns[0]?.timeZone || fallbackTimeZone || DEFAULT_TIME_ZONE;
   const todayIso = getIsoDateInTimeZone(nowMs, tz);
   const days = generateRotaRange(
     todayIso,
@@ -460,19 +484,43 @@ export function findUpcomingDaysOffRuns(
     shiftTypes,
     dayOverrides,
     manualShifts,
-    rotaPatterns
+    rotaPatterns,
+    tz
   );
+
+  // Mark calendar dates occupied by imported/crew partnerShifts (including multi-day trips)
+  const partnerBusyDates = new Set<string>();
+  for (const ps of partnerShifts) {
+    if (ps.shiftCategory === 'off') continue;
+    const s = parsePartnerShiftUtc(ps.startAt, tz);
+    const e = parsePartnerShiftUtc(ps.endAt, tz);
+    if (Number.isNaN(s) || Number.isNaN(e) || e <= s) continue;
+    const startIso = getIsoDateInTimeZone(s, tz);
+    partnerBusyDates.add(startIso);
+    if (ps.kind === 'trip' || ps.isAwayFromHome || ps.shiftCategory === 'travel') {
+      const endIso = getIsoDateInTimeZone(e - 60_000, tz);
+      let cursor = startIso;
+      let guard = 0;
+      while (cursor < endIso && guard < 62) {
+        cursor = addDays(cursor, 1);
+        partnerBusyDates.add(cursor);
+        guard++;
+      }
+    }
+  }
+
+  const isDayOff = (idx: number) => days[idx].isOff && !partnerBusyDates.has(days[idx].date);
 
   const runs: DaysOffRunSummary[] = [];
   let i = 0;
 
   while (i < days.length && runs.length < maxRuns) {
-    if (!days[i].isOff) {
+    if (!isDayOff(i)) {
       i++;
       continue;
     }
     const startIdx = i;
-    while (i + 1 < days.length && days[i + 1].isOff) {
+    while (i + 1 < days.length && isDayOff(i + 1)) {
       i++;
     }
     const endIdx = i;

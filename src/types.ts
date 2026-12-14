@@ -29,7 +29,7 @@ export type DayOverrideType = 'swap' | 'sickness' | 'annual_leave' | 'overtime';
 export type DstTransitionType = 'none' | 'spring_forward' | 'autumn_fall_back';
 export type LiveShiftStatus = 'on_shift' | 'on_leave' | 'off';
 
-export type NavSection = 'dashboard' | 'calendar' | 'wellbeing' | 'hours' | 'setup' | 'together';
+export type NavSection = 'dashboard' | 'calendar' | 'wellbeing' | 'hours' | 'money' | 'life' | 'setup' | 'together';
 export type LeaveAllowanceUnit = 'days' | 'hours';
 export type OvertimeCompensation = 'paid' | 'toil';
 export type ExerciseActivityType = 'walk' | 'run' | 'gym' | 'yoga' | 'cycle' | 'swim' | 'home' | 'other';
@@ -38,6 +38,9 @@ export type GroceryCategory = 'produce' | 'dairy' | 'pantry' | 'household' | 'ph
 export type CoupleIdeaCategory = 'food' | 'outdoors' | 'at_home' | 'day_trip' | 'treat';
 export type CoupleIdeaDuration = 'quick' | 'half_day' | 'full_day';
 export type HouseholdNoteKind = 'note' | 'chore' | 'countdown';
+export type PayMode = 'hourly' | 'salaried';
+export type BillSplitMode = '50_50' | 'custom' | 'info';
+export type ProjectStatus = 'active' | 'on_hold' | 'done';
 
 export interface ShiftType {
   id: string;
@@ -519,3 +522,88 @@ export interface RosterCode {
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
+
+export interface PaySettings {
+  ownerId: string;
+  payMode: PayMode;
+  hourlyRate: number;
+  annualSalary: number;
+  isNetPayEntered: boolean;
+  monthlyNetPay: number;
+  overtimeMultiplier: number;
+  nightPremiumRate: number;       // Extra amount per hour for night shift hours
+  weekendPremiumRate: number;     // Extra amount per hour for Saturday/Sunday hours
+  bankHolidayMultiplier: number;  // Multiplier for bank holiday shifts
+  currency: CurrencyCode;
+  updatedAt?: Timestamp;
+}
+
+export interface SavingsGoal {
+  id: string;
+  ownerId: string;
+  title: string;
+  targetAmount: number;
+  currentAmount: number;
+  monthlyContribution: number;
+  targetDate: string; // YYYY-MM-DD or ''
+  notes: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface PrivateShoppingItem {
+  id: string;
+  ownerId: string;
+  listName: string; // e.g. 'Groceries', 'Pharmacy', or custom list
+  name: string;
+  quantity: string;
+  category: GroceryCategory;
+  checked: boolean;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface LifeProject {
+  id: string;
+  ownerId: string;
+  title: string;
+  status: ProjectStatus;
+  targetDate: string; // YYYY-MM-DD or ''
+  notes: string;
+  checklist: string[]; // Encoded items: '0:Step text' (unchecked) or '1:Step text' (checked)
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface SharedBill {
+  id: string;
+  pairId: string;
+  addedByUid: string;
+  addedByName: string;
+  title: string;
+  category: string;
+  amount: number;
+  dueDate: string; // YYYY-MM-DD or ''
+  recurring: Recurrence;
+  splitMode: BillSplitMode;
+  isPaid: boolean;
+  notes: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface SharedSavingsGoal {
+  id: string;
+  pairId: string;
+  addedByUid: string;
+  addedByName: string;
+  title: string;
+  targetAmount: number;
+  currentAmount: number;
+  monthlyContribution: number;
+  targetDate: string; // YYYY-MM-DD or ''
+  notes: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+

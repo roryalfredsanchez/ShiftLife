@@ -10,14 +10,18 @@ import {
   Sparkles,
   StickyNote,
   Trash2,
+  Wallet,
 } from 'lucide-react';
 import type {
   CoupleIdea,
   CoupleIdeaCategory,
   CoupleIdeaDuration,
+  CurrencyCode,
   GroceryCategory,
   HouseholdNote,
   HouseholdNoteKind,
+  SharedBill,
+  SharedSavingsGoal,
   ShoppingItem,
 } from '../types';
 import {
@@ -29,9 +33,12 @@ import {
   deleteHouseholdNote,
   deleteShoppingItem,
   toggleCoupleIdeaDone,
+  toggleSharedBillPaid,
   toggleShoppingItemChecked,
   updateHouseholdNote,
+  updateSharedSavingsGoalAmount,
 } from '../services/firestoreService';
+import { formatCurrencyAmount, getCurrencySymbol, getMyBillShareAmount } from '../utils/moneyEngine';
 import { diffDays, getIsoDateInTimeZone } from '../utils/rotaEngine';
 
 interface Props {
@@ -44,6 +51,9 @@ interface Props {
   shoppingItems: ShoppingItem[];
   coupleIdeas: CoupleIdea[];
   householdNotes: HouseholdNote[];
+  sharedBills?: SharedBill[];
+  sharedSavingsGoals?: SharedSavingsGoal[];
+  currency?: CurrencyCode;
 }
 
 const GROCERY_CATEGORIES: Array<{ value: GroceryCategory; label: string }> = [
@@ -94,8 +104,12 @@ export const TogetherHubPanel: React.FC<Props> = ({
   shoppingItems,
   coupleIdeas,
   householdNotes,
+  sharedBills = [],
+  sharedSavingsGoals = [],
+  currency = 'GBP',
 }) => {
-  const [activeTab, setActiveTab] = useState<'shopping' | 'ideas' | 'board'>('shopping');
+  const [activeTab, setActiveTab] = useState<'shopping' | 'ideas' | 'board' | 'money'>('shopping');
+  const currencySym = getCurrencySymbol(currency);
   const todayIso = useMemo(() => getIsoDateInTimeZone(Date.now(), homeTimeZone), [homeTimeZone]);
 
   // Shopping state
@@ -117,6 +131,7 @@ export const TogetherHubPanel: React.FC<Props> = ({
   const [noteKind, setNoteKind] = useState<HouseholdNoteKind>('note');
   const [noteDate, setNoteDate] = useState('');
   const [addingNote, setAddingNote] = useState(false);
+  const [hubError, setHubError] = useState<string | null>(null);
 
   const myFirstName = myDisplayName.trim().split(/\s+/)[0] || 'Me';
 
@@ -158,6 +173,7 @@ export const TogetherHubPanel: React.FC<Props> = ({
     e.preventDefault();
     if (!itemName.trim()) return;
     setAddingItem(true);
+    setHubError(null);
     try {
       await addShoppingItem(pairId, uid, myFirstName, {
         name: itemName.trim(),
@@ -166,23 +182,31 @@ export const TogetherHubPanel: React.FC<Props> = ({
       });
       setItemName('');
       setItemQty('');
+    } catch {
+      setHubError('Could not add item. Your partnership may have been unlinked.');
     } finally {
       setAddingItem(false);
     }
   };
 
   const handleQuickAddStaple = async (staple: { name: string; category: GroceryCategory }) => {
-    await addShoppingItem(pairId, uid, myFirstName, {
-      name: staple.name,
-      quantity: '',
-      category: staple.category,
-    });
+    setHubError(null);
+    try {
+      await addShoppingItem(pairId, uid, myFirstName, {
+        name: staple.name,
+        quantity: '',
+        category: staple.category,
+      });
+    } catch {
+      setHubError('Could not add item right now.');
+    }
   };
 
   const handleAddIdea = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!ideaTitle.trim()) return;
     setAddingIdea(true);
+    setHubError(null);
     try {
       await addCoupleIdea(pairId, uid, myFirstName, {
         title: ideaTitle.trim(),
@@ -192,6 +216,8 @@ export const TogetherHubPanel: React.FC<Props> = ({
       });
       setIdeaTitle('');
       setIdeaNotes('');
+    } catch {
+      setHubError('Could not save idea right now.');
     } finally {
       setAddingIdea(false);
     }
@@ -218,6 +244,7 @@ export const TogetherHubPanel: React.FC<Props> = ({
     e.preventDefault();
     if (!noteText.trim()) return;
     setAddingNote(true);
+    setHubError(null);
     try {
       await addHouseholdNote(pairId, uid, myFirstName, {
         text: noteText.trim(),
@@ -227,6 +254,8 @@ export const TogetherHubPanel: React.FC<Props> = ({
       });
       setNoteText('');
       setNoteDate('');
+    } catch {
+      setHubError('Could not save note right now.');
     } finally {
       setAddingNote(false);
     }
@@ -239,6 +268,14 @@ export const TogetherHubPanel: React.FC<Props> = ({
       aria-label="Shared couple hub"
       className="rounded-3xl border border-teal-200/70 dark:border-teal-400/20 bg-white/95 dark:bg-[#0F1A2E]/95 p-5 sm:p-6 shadow-sm space-y-5"
     >
+      {hubError && (
+        <div
+          role="alert"
+          className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs font-medium text-rose-700 dark:text-rose-300"
+        >
+          {hubError}
+        </div>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 className="font-display text-lg sm:text-xl font-bold tracking-tight text-slate-900 dark:text-white">
@@ -251,7 +288,7 @@ export const TogetherHubPanel: React.FC<Props> = ({
       </div>
 
       {/* Sub-navigation Tabs */}
-      <div className="grid grid-cols-3 gap-1.5 rounded-2xl bg-slate-100 p-1 dark:bg-[#081020]">
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 rounded-2xl bg-slate-100 p-1 dark:bg-[#081020]">
         <button
           type="button"
           onClick={() => setActiveTab('shopping')}
@@ -263,6 +300,18 @@ export const TogetherHubPanel: React.FC<Props> = ({
         >
           <ShoppingBasket className="h-4 w-4 text-teal-500 shrink-0" />
           <span>Shopping ({uncheckedShopping.length})</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('money')}
+          className={`tap-press flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl px-2 text-xs font-semibold transition sm:text-sm cursor-pointer ${
+            activeTab === 'money'
+              ? 'bg-white text-slate-900 shadow-xs dark:bg-[#172642] dark:text-white'
+              : 'text-slate-600 dark:text-slate-400'
+          }`}
+        >
+          <Wallet className="h-4 w-4 text-emerald-500 shrink-0" />
+          <span>Shared money ({sharedBills.length + sharedSavingsGoals.length})</span>
         </button>
         <button
           type="button"
@@ -726,6 +775,127 @@ export const TogetherHubPanel: React.FC<Props> = ({
               })}
             </div>
           )}
+        </div>
+      )}
+
+      {/* TAB 4: OPT-IN SHARED BILLS & SHARED SAVINGS GOALS */}
+      {activeTab === 'money' && (
+        <div className="space-y-5">
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Only bills and savings goals you or {partnerFirstName} explicitly chose to share from My Money appear here. Everything else in My Money stays private.
+          </p>
+
+          {/* Shared Bills */}
+          <div className="space-y-2">
+            <h3 className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+              Shared bills ({sharedBills.length})
+            </h3>
+            {sharedBills.length === 0 ? (
+              <p className="text-sm text-slate-500 dark:text-slate-400 py-2">
+                No bills shared yet. Share an individual bill from My Money → Bills.
+              </p>
+            ) : (
+              <div className="divide-y divide-slate-900/[0.06] dark:divide-white/[0.06]">
+                {sharedBills.map((sb) => (
+                  <div key={sb.id} className="py-2.5 flex items-center justify-between gap-3">
+                    <button
+                      type="button"
+                      onClick={() => toggleSharedBillPaid(pairId, sb.id, !sb.isPaid)}
+                      className="tap-press flex items-center gap-2.5 text-left min-w-0 flex-1 cursor-pointer"
+                    >
+                      {sb.isPaid ? (
+                        <CheckCircle2 className="h-5 w-5 text-teal-500 shrink-0" />
+                      ) : (
+                        <Circle className="h-5 w-5 text-slate-400 shrink-0" />
+                      )}
+                      <div className="min-w-0">
+                        <p
+                          className={`text-sm font-medium truncate ${
+                            sb.isPaid
+                              ? 'line-through text-slate-400 dark:text-slate-500'
+                              : 'text-slate-900 dark:text-slate-100'
+                          }`}
+                        >
+                          {sb.title}
+                        </p>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                          {sb.category} · Added by {sb.addedByName}
+                          {sb.splitMode === '50_50'
+                            ? ` · Each: ${formatCurrencyAmount(getMyBillShareAmount(sb), currency)}`
+                            : ''}
+                        </p>
+                      </div>
+                    </button>
+                    <span className="text-sm font-semibold text-slate-900 dark:text-white tabular-nums shrink-0">
+                      {formatCurrencyAmount(sb.amount, currency)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Shared Savings Goals */}
+          <div className="space-y-2.5 pt-3 border-t border-slate-900/[0.06] dark:border-white/[0.06]">
+            <h3 className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+              Shared savings goals ({sharedSavingsGoals.length})
+            </h3>
+            {sharedSavingsGoals.length === 0 ? (
+              <p className="text-sm text-slate-500 dark:text-slate-400 py-2">
+                No savings goals shared yet. Share an individual goal from My Money → Savings.
+              </p>
+            ) : (
+              <div className="space-y-3">
+                {sharedSavingsGoals.map((goal) => {
+                  const pct =
+                    goal.targetAmount > 0
+                      ? Math.min(100, Math.round((goal.currentAmount / goal.targetAmount) * 100))
+                      : 0;
+                  return (
+                    <div
+                      key={goal.id}
+                      className="rounded-2xl bg-slate-50 dark:bg-[#081020] border border-slate-200/70 dark:border-white/[0.06] p-3.5 space-y-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-semibold text-slate-900 dark:text-white">
+                          {goal.title}
+                        </span>
+                        <span className="text-xs font-semibold text-teal-600 dark:text-teal-300 tabular-nums">
+                          {formatCurrencyAmount(goal.currentAmount, currency)} /{' '}
+                          {formatCurrencyAmount(goal.targetAmount, currency)} ({pct}%)
+                        </span>
+                      </div>
+                      <div className="h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-teal-500 transition-all duration-300"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {[25, 50].map((amt) => (
+                          <button
+                            key={amt}
+                            type="button"
+                            onClick={() =>
+                              updateSharedSavingsGoalAmount(
+                                pairId,
+                                goal.id,
+                                goal.currentAmount + amt
+                              )
+                            }
+                            className="tap-press min-h-[36px] px-3 rounded-xl bg-teal-500/15 hover:bg-teal-500/25 text-xs font-semibold text-teal-700 dark:text-teal-300 tabular-nums cursor-pointer"
+                          >
+                            +{currencySym}
+                            {amt}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
       )}
     </section>

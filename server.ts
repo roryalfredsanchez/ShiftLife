@@ -76,6 +76,7 @@ async function verifyFirebaseAuthHeader(authHeader: string | undefined): Promise
     sub?: string;
     exp?: number;
     iat?: number;
+    email_verified?: boolean;
   }>(parts[1]);
 
   if (header.alg !== 'RS256' || !header.kid) {
@@ -104,13 +105,17 @@ async function verifyFirebaseAuthHeader(authHeader: string | undefined): Promise
   if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) {
     throw new Error('Invalid sign-in token issue time.');
   }
-  if (FIREBASE_PROJECT_ID) {
-    if (payload.aud !== FIREBASE_PROJECT_ID) {
-      throw new Error('Sign-in token audience mismatch.');
-    }
-    if (payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`) {
-      throw new Error('Sign-in token issuer mismatch.');
-    }
+  if (!FIREBASE_PROJECT_ID) {
+    throw new Error('Server sign-in verification is not configured.');
+  }
+  if (payload.aud !== FIREBASE_PROJECT_ID) {
+    throw new Error('Sign-in token audience mismatch.');
+  }
+  if (payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`) {
+    throw new Error('Sign-in token issuer mismatch.');
+  }
+  if (payload.email_verified !== true) {
+    throw new Error('Please verify your email address before using this feature.');
   }
   if (!payload.sub || typeof payload.sub !== 'string' || payload.sub.length > 128) {
     throw new Error('Sign-in token missing user identifier.');
@@ -124,6 +129,11 @@ const rateLimitMap = new Map<string, { count: number; resetAt: number }>();
 
 function checkRateLimit(bucketKey: string, maxPerMinute: number): boolean {
   const now = Date.now();
+  if (rateLimitMap.size > 5000) {
+    for (const [k, v] of rateLimitMap.entries()) {
+      if (now > v.resetAt) rateLimitMap.delete(k);
+    }
+  }
   const entry = rateLimitMap.get(bucketKey);
   if (!entry || now > entry.resetAt) {
     rateLimitMap.set(bucketKey, { count: 1, resetAt: now + 60_000 });
@@ -139,7 +149,7 @@ function isPrivateOrReservedIpv4(ip: string): boolean {
   if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
     return true;
   }
-  const [a, b] = parts;
+  const [a, b, c] = parts;
   if (a === 0) return true;
   if (a === 10) return true;
   if (a === 127) return true;
@@ -148,6 +158,9 @@ function isPrivateOrReservedIpv4(ip: string): boolean {
   if (a === 192 && b === 168) return true;
   if (a === 100 && b >= 64 && b <= 127) return true;
   if (a === 192 && b === 0) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
   if (a >= 224) return true;
   return false;
 }
@@ -199,7 +212,7 @@ async function parseAndValidatePublicFeedUrl(rawInput: string): Promise<URL> {
     throw new Error('Feed URLs must not contain usernames or passwords.');
   }
 
-  const host = parsed.hostname.toLowerCase();
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
   if (
     !host ||
     host === 'localhost' ||
@@ -560,8 +573,9 @@ async function parseRosterScreenshotWithGemini(params: {
     },
   });
 
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
   const timeoutPromise = new Promise<never>((_, reject) => {
-    setTimeout(() => {
+    timeoutId = setTimeout(() => {
       reject(
         new Error(
           'Scanning took longer than expected. Try cropping closer to the roster table and scanning again.'
@@ -570,7 +584,14 @@ async function parseRosterScreenshotWithGemini(params: {
     }, GEMINI_SCAN_TIMEOUT_MS);
   });
 
-  const response = await Promise.race([geminiPromise, timeoutPromise]);
+  let response;
+  try {
+    response = await Promise.race([geminiPromise, timeoutPromise]);
+  } finally {
+    if (timeoutId !== undefined) {
+      clearTimeout(timeoutId);
+    }
+  }
 
   const rawJson = (response.text ?? '').trim();
   if (!rawJson) {

@@ -27,9 +27,9 @@ export function todayIsoDate(): string {
 
 export function addDaysIsoDate(baseDate: string, deltaDays: number): string {
   const [y, m, d] = baseDate.split('-').map(Number);
-  const dt = new Date(y, m - 1, d + deltaDays);
-  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(
-    dt.getDate()
+  const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(
+    dt.getUTCDate()
   ).padStart(2, '0')}`;
 }
 
@@ -126,10 +126,10 @@ export function formatRelativeCountdown(startAt: string, endAt: string): string 
   return 'Completed';
 }
 
-export function calculateHabitStreak(dates: string[]): number {
+export function calculateHabitStreak(dates: string[], referenceTodayIso?: string): number {
   if (dates.length === 0) return 0;
   const uniqueSorted = Array.from(new Set(dates)).sort().reverse();
-  const today = todayIsoDate();
+  const today = referenceTodayIso || todayIsoDate();
   const yesterday = addDaysIsoDate(today, -1);
   if (uniqueSorted[0] !== today && uniqueSorted[0] !== yesterday) return 0;
 

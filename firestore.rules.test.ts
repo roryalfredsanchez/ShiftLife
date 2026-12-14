@@ -1820,4 +1820,760 @@ describe('ShiftLife Firestore Security Rules — Privacy & Isolation Suite', () 
     expect(engine.canGet(`partnerships/${pid}/coupleIdeas/ida_01`, BOB)).toBe(false);
     expect(engine.canGet(`partnerships/${pid}/householdNotes/hnt_01`, ALICE)).toBe(false);
   });
+
+  it('24. Hardened validation: rejects malformed sleep times, non-ISO shift/event timestamps, and forged pre-checked shopping items', () => {
+    const pid = linkAliceAndBob('SHFT-VALD-9901');
+
+    // Reject garbage bedtime/wakeTime on sleepLogs
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/sleepLogs/slp_bad1`, ALICE, {
+        ownerId: ALICE.uid,
+        date: '2026-12-15',
+        bedtime: 'late-ish',
+        wakeTime: '07:00',
+        durationHours: 7,
+        quality: 3,
+        sleepType: 'night',
+        notes: '',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // Reject impossible hour (25:00) on sleepLogs
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/sleepLogs/slp_bad2`, ALICE, {
+        ownerId: ALICE.uid,
+        date: '2026-12-15',
+        bedtime: '25:00',
+        wakeTime: '07:00',
+        durationHours: 7,
+        quality: 3,
+        sleepType: 'night',
+        notes: '',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // Accept strict HH:MM on sleepLogs
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/sleepLogs/slp_ok`, ALICE, {
+        ownerId: ALICE.uid,
+        date: '2026-12-15',
+        bedtime: '23:15',
+        wakeTime: '06:45',
+        durationHours: 7.5,
+        quality: 4,
+        sleepType: 'night',
+        notes: '',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Reject non-ISO timestamps on partnerShifts & sharedEvents & privateEvents
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/partnerShifts/sh_bad`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'Bad Shift',
+        kind: 'shift',
+        shiftCategory: 'day',
+        startAt: 'tomorrow morning',
+        endAt: '2026-12-16T18:00:00Z',
+        location: '',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/partnerShifts/sh_ok`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'Valid Shift',
+        kind: 'shift',
+        shiftCategory: 'day',
+        startAt: '2026-12-16T08:00:00.000Z',
+        endAt: '2026-12-16T18:00:00.000Z',
+        location: 'Base',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/sharedEvents/se_bad`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'Bad Event',
+        kind: 'event',
+        startAt: '2026-12-16T29:99:00Z',
+        endAt: '',
+        location: '',
+        sharedNote: '',
+        completed: false,
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/privateEvents/pe_bad`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'Bad Private Event',
+        kind: 'reminder',
+        startAt: 'not-a-timestamp',
+        endAt: '',
+        location: '',
+        notes: '',
+        completed: false,
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // Accept valid ISO-8601 timestamps (with Z, offset, or local YYYY-MM-DDTHH:MM)
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/sharedEvents/se_ok`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'Dinner',
+        kind: 'date_plan',
+        startAt: '2026-12-16T19:30:00.000Z',
+        endAt: '',
+        location: 'Home',
+        sharedNote: 'Pasta night',
+        completed: false,
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Reject forged pre-checked shopping item on create
+    expect(
+      engine.canCreate(`partnerships/${pid}/shoppingItems/shp_forged`, BOB, {
+        pairId: pid,
+        addedByUid: BOB.uid,
+        addedByName: 'Bob Lin',
+        name: 'Coffee beans',
+        quantity: '1 bag',
+        category: 'pantry',
+        checked: true,
+        checkedByName: 'Alice Mercer',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(false);
+  });
+
+  it('25. Account deletion revokes awaiting_confirmation accepted invites so inviter cannot confirm a deleted account', () => {
+    const code = 'SHFT-DELA-9901';
+    const pid = makePairId(ALICE.uid, BOB.uid);
+
+    // Alice creates an invite and Bob accepts it (awaiting_confirmation)
+    expect(
+      engine.canCreate(`partnerInvites/${code}`, ALICE, {
+        inviteCode: code,
+        inviterUid: ALICE.uid,
+        inviterDisplayName: 'Alice Mercer',
+        status: 'pending',
+        acceptedByUid: '',
+        acceptedByDisplayName: '',
+        createdAt: now,
+        expiresAt: future,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    expect(
+      engine.canUpdate(`partnerInvites/${code}`, BOB, {
+        status: 'awaiting_confirmation',
+        acceptedByUid: BOB.uid,
+        acceptedByDisplayName: 'Bob Lin',
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Bob deletes his account: step 2 revokes his awaiting_confirmation invite
+    expect(
+      engine.canUpdate(`partnerInvites/${code}`, BOB, {
+        status: 'revoked',
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Charlie (unrelated) still cannot read or tamper with the revoked invite
+    expect(engine.canGet(`partnerInvites/${code}`, CHARLIE)).toBe(false);
+
+    // Alice can NO LONGER confirm the revoked invite or create a broken partnership with deleted Bob
+    expect(
+      engine.canCommitBatch(ALICE, [
+        {
+          type: 'update',
+          path: `partnerInvites/${code}`,
+          data: { status: 'confirmed', updatedAt: now },
+        },
+        {
+          type: 'create',
+          path: `partnerships/${pid}`,
+          data: {
+            pairId: pid,
+            userA: ALICE.uid < BOB.uid ? ALICE.uid : BOB.uid,
+            userB: ALICE.uid < BOB.uid ? BOB.uid : ALICE.uid,
+            members: ALICE.uid < BOB.uid ? [ALICE.uid, BOB.uid] : [BOB.uid, ALICE.uid],
+            userADisplayName: 'Alice Mercer',
+            userBDisplayName: 'Bob Lin',
+            inviteCode: code,
+            status: 'active',
+            linkedAt: now,
+          },
+        },
+      ])
+    ).toBe(false);
+  });
+
+  it('26. V5 My Money & My Life are strictly owner-only by default; opt-in sharedBills & sharedSavingsGoals are limited to active linked partners and revoked on unlink', () => {
+    const pid = linkAliceAndBob('SHFT-V5PR-5001');
+
+    // 1. Alice creates private paySettings, savingsGoals, privateShoppingItems, and projects
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/paySettings/current`, ALICE, {
+        ownerId: ALICE.uid,
+        payMode: 'hourly',
+        hourlyRate: 22.5,
+        annualSalary: 0,
+        isNetPayEntered: false,
+        monthlyNetPay: 0,
+        overtimeMultiplier: 1.5,
+        nightPremiumRate: 3,
+        weekendPremiumRate: 2,
+        bankHolidayMultiplier: 2,
+        currency: 'GBP',
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/savingsGoals/sav_01`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'Private Emergency Fund',
+        targetAmount: 5000,
+        currentAmount: 1200,
+        monthlyContribution: 250,
+        targetDate: '2027-06-01',
+        notes: 'High interest account',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/privateShoppingItems/pshp_01`, ALICE, {
+        ownerId: ALICE.uid,
+        listName: 'Pharmacy',
+        name: 'Private prescription',
+        quantity: '1',
+        category: 'pharmacy',
+        checked: false,
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/projects/prj_01`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'Career certification',
+        status: 'active',
+        targetDate: '2027-03-01',
+        notes: 'Study on off-days',
+        checklist: ['0:Book exam', '1:Order textbook'],
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Linked partner Bob AND unrelated Charlie MUST be blocked from reading or modifying ANY private V5 doc
+    for (const actor of [BOB, CHARLIE]) {
+      expect(engine.canGet(`users/${ALICE.uid}/paySettings/current`, actor)).toBe(false);
+      expect(engine.canGet(`users/${ALICE.uid}/savingsGoals/sav_01`, actor)).toBe(false);
+      expect(engine.canList(`users/${ALICE.uid}/savingsGoals`, actor)).toBe(false);
+      expect(engine.canGet(`users/${ALICE.uid}/privateShoppingItems/pshp_01`, actor)).toBe(false);
+      expect(engine.canList(`users/${ALICE.uid}/privateShoppingItems`, actor)).toBe(false);
+      expect(engine.canGet(`users/${ALICE.uid}/projects/prj_01`, actor)).toBe(false);
+      expect(engine.canList(`users/${ALICE.uid}/projects`, actor)).toBe(false);
+      expect(
+        engine.canUpdate(`users/${ALICE.uid}/savingsGoals/sav_01`, actor, {
+          currentAmount: 9999,
+          updatedAt: now,
+        })
+      ).toBe(false);
+      expect(engine.canDelete(`users/${ALICE.uid}/projects/prj_01`, actor)).toBe(false);
+    }
+
+    // 2. Alice explicitly opts in to share ONE bill & ONE savings goal in active partnership
+    expect(
+      engine.canCreate(`partnerships/${pid}/sharedBills/sbill_01`, ALICE, {
+        pairId: pid,
+        addedByUid: ALICE.uid,
+        addedByName: 'Alice Mercer',
+        title: 'Flat Rent',
+        category: 'Housing',
+        amount: 1400,
+        dueDate: '2026-12-01',
+        recurring: 'monthly',
+        splitMode: '50_50',
+        isPaid: false,
+        notes: 'Due 1st of month',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    expect(
+      engine.canCreate(`partnerships/${pid}/sharedSavingsGoals/ssav_01`, ALICE, {
+        pairId: pid,
+        addedByUid: ALICE.uid,
+        addedByName: 'Alice Mercer',
+        title: 'Japan Trip',
+        targetAmount: 4000,
+        currentAmount: 800,
+        monthlyContribution: 300,
+        targetDate: '2027-10-01',
+        notes: 'Flights & rail pass',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Spoofing addedByUid must fail
+    expect(
+      engine.canCreate(`partnerships/${pid}/sharedBills/sbill_spoof`, BOB, {
+        pairId: pid,
+        addedByUid: ALICE.uid, // Spoofed!
+        addedByName: 'Alice Mercer',
+        title: 'Fake Bill',
+        category: 'Other',
+        amount: 50,
+        dueDate: '',
+        recurring: 'none',
+        splitMode: '50_50',
+        isPaid: false,
+        notes: '',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // Linked partner Bob CAN read & collaborate on opt-in sharedBills & sharedSavingsGoals
+    expect(engine.canGet(`partnerships/${pid}/sharedBills/sbill_01`, BOB)).toBe(true);
+    expect(engine.canList(`partnerships/${pid}/sharedBills`, BOB)).toBe(true);
+    expect(
+      engine.canUpdate(`partnerships/${pid}/sharedBills/sbill_01`, BOB, {
+        isPaid: true,
+        updatedAt: now,
+      })
+    ).toBe(true);
+    expect(engine.canGet(`partnerships/${pid}/sharedSavingsGoals/ssav_01`, BOB)).toBe(true);
+    expect(
+      engine.canUpdate(`partnerships/${pid}/sharedSavingsGoals/ssav_01`, BOB, {
+        currentAmount: 950,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Unrelated Charlie is completely blocked
+    expect(engine.canGet(`partnerships/${pid}/sharedBills/sbill_01`, CHARLIE)).toBe(false);
+    expect(engine.canList(`partnerships/${pid}/sharedBills`, CHARLIE)).toBe(false);
+    expect(engine.canGet(`partnerships/${pid}/sharedSavingsGoals/ssav_01`, CHARLIE)).toBe(false);
+    expect(
+      engine.canUpdate(`partnerships/${pid}/sharedSavingsGoals/ssav_01`, CHARLIE, {
+        currentAmount: 0,
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // 3. Unlinking immediately revokes Bob's access to sharedBills & sharedSavingsGoals
+    expect(engine.canDelete(`partnerships/${pid}`, ALICE)).toBe(true);
+    expect(engine.canGet(`partnerships/${pid}/sharedBills/sbill_01`, BOB)).toBe(false);
+    expect(engine.canGet(`partnerships/${pid}/sharedSavingsGoals/ssav_01`, BOB)).toBe(false);
+    expect(
+      engine.canUpdate(`partnerships/${pid}/sharedBills/sbill_01`, BOB, {
+        isPaid: false,
+        updatedAt: now,
+      })
+    ).toBe(false);
+  });
+
+  it('27. V5 adversarial hardening: blocks paySettings listing, contradictory net pay, malformed checklists, unverified writes, and partner hijacking/tampering of sharedBills & sharedSavingsGoals', () => {
+    const pid = linkAliceAndBob('SHFT-V5AD-7701');
+
+    // 1. paySettings: owner cannot list (singleton), contradictory isNetPayEntered=true & monthlyNetPay=0 rejected
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/paySettings/current`, ALICE, {
+        ownerId: ALICE.uid,
+        payMode: 'hourly',
+        hourlyRate: 21,
+        annualSalary: 0,
+        isNetPayEntered: true,
+        monthlyNetPay: 0, // Contradictory!
+        overtimeMultiplier: 1.5,
+        nightPremiumRate: 2.5,
+        weekendPremiumRate: 1.5,
+        bankHolidayMultiplier: 2,
+        currency: 'GBP',
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/paySettings/current`, ALICE, {
+        ownerId: ALICE.uid,
+        payMode: 'hourly',
+        hourlyRate: 21,
+        annualSalary: 0,
+        isNetPayEntered: true,
+        monthlyNetPay: 2800,
+        overtimeMultiplier: 1.5,
+        nightPremiumRate: 2.5,
+        weekendPremiumRate: 1.5,
+        bankHolidayMultiplier: 2,
+        currency: 'GBP',
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    expect(engine.canGet(`users/${ALICE.uid}/paySettings/current`, ALICE)).toBe(true);
+    expect(engine.canList(`users/${ALICE.uid}/paySettings`, ALICE)).toBe(false);
+    expect(engine.canList(`users/${ALICE.uid}/paySettings`, BOB)).toBe(false);
+    expect(engine.canList(`users/${ALICE.uid}/paySettings`, CHARLIE)).toBe(false);
+
+    // 2. projects: reject malformed checklist strings without '0:' or '1:' prefix
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/projects/prj_bad1`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'Bad checklist',
+        status: 'active',
+        targetDate: '',
+        notes: '',
+        checklist: ['Missing prefix'],
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/projects/prj_bad2`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'Bad end prefix',
+        status: 'active',
+        targetDate: '',
+        notes: '',
+        checklist: ['0:Valid first step', '2:Invalid prefix'],
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/projects/prj_ok`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'Kitchen refresh',
+        status: 'active',
+        targetDate: '2027-02-01',
+        notes: '',
+        checklist: ['0:Pick tiles', '1:Measure counter'],
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // 3. Unverified account is blocked from writing V5 private and shared collections
+    expect(
+      engine.canCreate(`users/${UNVERIFIED_ALICE.uid}/savingsGoals/sav_unv`, UNVERIFIED_ALICE, {
+        ownerId: UNVERIFIED_ALICE.uid,
+        title: 'Unverified pot',
+        targetAmount: 500,
+        currentAmount: 0,
+        monthlyContribution: 50,
+        targetDate: '',
+        notes: '',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(false);
+    expect(
+      engine.canCreate(`partnerships/${pid}/sharedBills/sb_unv`, UNVERIFIED_ALICE, {
+        pairId: pid,
+        addedByUid: UNVERIFIED_ALICE.uid,
+        addedByName: 'Alice',
+        title: 'Unverified bill',
+        category: 'Utilities',
+        amount: 90,
+        dueDate: '2026-12-20',
+        recurring: 'monthly',
+        splitMode: '50_50',
+        isPaid: false,
+        notes: '',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // 4. Shared bill & shared savings goal anti-hijacking & field-level ownership
+    expect(
+      engine.canCreate(`partnerships/${pid}/sharedBills/sb_alice`, ALICE, {
+        pairId: pid,
+        addedByUid: ALICE.uid,
+        addedByName: 'Alice Mercer',
+        title: 'Electricity',
+        category: 'Utilities',
+        amount: 160,
+        dueDate: '2026-12-28',
+        recurring: 'monthly',
+        splitMode: '50_50',
+        isPaid: false,
+        notes: 'Octopus direct debit',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    expect(
+      engine.canCreate(`partnerships/${pid}/sharedSavingsGoals/ss_alice`, ALICE, {
+        pairId: pid,
+        addedByUid: ALICE.uid,
+        addedByName: 'Alice Mercer',
+        title: 'House Deposit',
+        targetAmount: 20000,
+        currentAmount: 4500,
+        monthlyContribution: 600,
+        targetDate: '2028-06-01',
+        notes: 'Joint ISA target',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Bob CAN toggle isPaid on Alice's shared bill and CAN top up currentAmount on Alice's shared savings goal
+    expect(
+      engine.canUpdate(`partnerships/${pid}/sharedBills/sb_alice`, BOB, {
+        isPaid: true,
+        updatedAt: now,
+      })
+    ).toBe(true);
+    expect(
+      engine.canUpdate(`partnerships/${pid}/sharedSavingsGoals/ss_alice`, BOB, {
+        currentAmount: 4750,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Bob CANNOT tamper with Alice's shared bill terms (amount, title, splitMode, recurring)
+    expect(
+      engine.canUpdate(`partnerships/${pid}/sharedBills/sb_alice`, BOB, {
+        amount: 10,
+        updatedAt: now,
+      })
+    ).toBe(false);
+    expect(
+      engine.canUpdate(`partnerships/${pid}/sharedBills/sb_alice`, BOB, {
+        title: 'Tampered',
+        splitMode: 'info',
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // Bob CANNOT tamper with Alice's shared savings goal terms (title, targetAmount, monthlyContribution)
+    expect(
+      engine.canUpdate(`partnerships/${pid}/sharedSavingsGoals/ss_alice`, BOB, {
+        targetAmount: 100,
+        updatedAt: now,
+      })
+    ).toBe(false);
+    expect(
+      engine.canUpdate(`partnerships/${pid}/sharedSavingsGoals/ss_alice`, BOB, {
+        title: 'My Motorcycle',
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // Bob CANNOT delete Alice's shared bill or shared savings goal, nor hijack them into Bob's private account!
+    expect(engine.canDelete(`partnerships/${pid}/sharedBills/sb_alice`, BOB)).toBe(false);
+    expect(engine.canDelete(`partnerships/${pid}/sharedSavingsGoals/ss_alice`, BOB)).toBe(false);
+    expect(
+      engine.canCommitBatch(BOB, [
+        {
+          type: 'create',
+          path: `users/${BOB.uid}/savingsGoals/sav_stolen`,
+          data: {
+            ownerId: BOB.uid,
+            title: 'House Deposit',
+            targetAmount: 20000,
+            currentAmount: 4750,
+            monthlyContribution: 600,
+            targetDate: '2028-06-01',
+            notes: 'Stolen',
+            createdAt: now,
+            updatedAt: now,
+          },
+        },
+        {
+          type: 'delete',
+          path: `partnerships/${pid}/sharedSavingsGoals/ss_alice`,
+        },
+      ])
+    ).toBe(false);
+
+    // Creator Alice CAN edit terms and CAN delete/unshare her own shared bill & savings goal
+    expect(
+      engine.canUpdate(`partnerships/${pid}/sharedBills/sb_alice`, ALICE, {
+        amount: 175,
+        updatedAt: now,
+      })
+    ).toBe(true);
+    expect(
+      engine.canUpdate(`partnerships/${pid}/sharedSavingsGoals/ss_alice`, ALICE, {
+        targetAmount: 22000,
+        updatedAt: now,
+      })
+    ).toBe(true);
+    expect(engine.canDelete(`partnerships/${pid}/sharedBills/sb_alice`, ALICE)).toBe(true);
+    expect(engine.canDelete(`partnerships/${pid}/sharedSavingsGoals/ss_alice`, ALICE)).toBe(true);
+  });
+
+  it('28. V5 unlink cleanup by non-creator partner & full V5 account deletion leave zero residual access or orphaned docs', () => {
+    const pid = linkAliceAndBob('SHFT-V5DL-8802');
+
+    // Both partners create private V5 docs and share one bill & one savings goal each
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/paySettings/current`, ALICE, {
+        ownerId: ALICE.uid,
+        payMode: 'salaried',
+        hourlyRate: 0,
+        annualSalary: 42000,
+        isNetPayEntered: false,
+        monthlyNetPay: 0,
+        overtimeMultiplier: 1.5,
+        nightPremiumRate: 0,
+        weekendPremiumRate: 0,
+        bankHolidayMultiplier: 2,
+        currency: 'GBP',
+        updatedAt: now,
+      })
+    ).toBe(true);
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/savingsGoals/sav_a`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'Alice Savings',
+        targetAmount: 3000,
+        currentAmount: 500,
+        monthlyContribution: 200,
+        targetDate: '',
+        notes: '',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/privateShoppingItems/pshp_a`, ALICE, {
+        ownerId: ALICE.uid,
+        listName: 'Personal',
+        name: 'Running socks',
+        quantity: '2',
+        category: 'other',
+        checked: false,
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/projects/prj_a`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'Garden shed',
+        status: 'active',
+        targetDate: '',
+        notes: '',
+        checklist: ['0:Clear patio'],
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Alice shares a bill; Bob shares a bill
+    expect(
+      engine.canCreate(`partnerships/${pid}/sharedBills/sb_alice`, ALICE, {
+        pairId: pid,
+        addedByUid: ALICE.uid,
+        addedByName: 'Alice Mercer',
+        title: 'Rent',
+        category: 'Housing',
+        amount: 1200,
+        dueDate: '2026-12-01',
+        recurring: 'monthly',
+        splitMode: '50_50',
+        isPaid: false,
+        notes: '',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+    expect(
+      engine.canCreate(`partnerships/${pid}/sharedBills/sb_bob`, BOB, {
+        pairId: pid,
+        addedByUid: BOB.uid,
+        addedByName: 'Bob Lin',
+        title: 'Internet',
+        category: 'Utilities',
+        amount: 45,
+        dueDate: '2026-12-10',
+        recurring: 'monthly',
+        splitMode: '50_50',
+        isPaid: false,
+        notes: '',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Bob unlinks: deletes his own shared bill first, then deletes partnership Master Gate
+    expect(engine.canDelete(`partnerships/${pid}/sharedBills/sb_bob`, BOB)).toBe(true);
+    expect(engine.canDelete(`partnerships/${pid}/sharedBills/sb_alice`, BOB)).toBe(false);
+    expect(engine.canDelete(`partnerships/${pid}`, BOB)).toBe(true);
+
+    // Immediately after unlink, NEITHER partner can read or modify anything under partnerships/{pid}/**
+    expect(engine.canGet(`partnerships/${pid}/sharedBills/sb_alice`, BOB)).toBe(false);
+    expect(engine.canGet(`partnerships/${pid}/sharedBills/sb_alice`, ALICE)).toBe(false);
+    expect(engine.canList(`partnerships/${pid}/sharedBills`, BOB)).toBe(false);
+    expect(engine.canGet(`users/${ALICE.uid}/partnerAvailability/current`, BOB)).toBe(false);
+
+    // Alice deletes her entire account including all V1–V5 private & partner-visible docs
+    const aliceAllPaths = [
+      `users/${ALICE.uid}/partnerShifts/shift_01`,
+      `users/${ALICE.uid}/privateShiftDetails/shift_01`,
+      `users/${ALICE.uid}/privateEvents/pe_01`,
+      `users/${ALICE.uid}/sharedEvents/se_01`,
+      `users/${ALICE.uid}/sleepLogs/sleep_01`,
+      `users/${ALICE.uid}/wellbeingCheckins/wb_01`,
+      `users/${ALICE.uid}/moneyEntries/mon_01`,
+      `users/${ALICE.uid}/budgets/bud_01`,
+      `users/${ALICE.uid}/lifeTasks/task_01`,
+      `users/${ALICE.uid}/habits/hab_01`,
+      `users/${ALICE.uid}/goals/goal_01`,
+      `users/${ALICE.uid}/notes/note_01`,
+      `users/${ALICE.uid}/paySettings/current`,
+      `users/${ALICE.uid}/savingsGoals/sav_a`,
+      `users/${ALICE.uid}/privateShoppingItems/pshp_a`,
+      `users/${ALICE.uid}/projects/prj_a`,
+      `users/${ALICE.uid}/partnerAvailability/current`,
+      `users/${ALICE.uid}`,
+    ];
+    for (const p of aliceAllPaths) {
+      expect(engine.canDelete(p, ALICE), `Alice must be able to delete ${p}`).toBe(true);
+    }
+    const leftovers = Array.from(engine.db.keys()).filter(
+      (k) => k === `users/${ALICE.uid}` || k.startsWith(`users/${ALICE.uid}/`)
+    );
+    expect(leftovers).toEqual([]);
+  });
 });
+
+

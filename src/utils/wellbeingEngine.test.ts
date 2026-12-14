@@ -3,6 +3,7 @@ import type { RotaConfig, ShiftType, SleepLog, WellbeingCheckin } from '../types
 import {
   buildCautiousRecoveryIdeas,
   calculateSleepDurationHours,
+  classifyShiftBucketForDate,
   computeSleepTrendsByShiftType,
   suggestExerciseWindowsAroundShifts,
   WELLBEING_SAFETY_DISCLAIMER,
@@ -198,5 +199,78 @@ describe('wellbeingEngine', () => {
         expect(combined).not.toContain(phrase);
       }
     }
+  });
+
+  it('classifies imported overnight shifts on their start date only so recovery morning gets gentle afternoon movement and real shift times', () => {
+    const crewSchedule: WellbeingScheduleInput = {
+      rotaConfig: null,
+      rotaPatterns: [],
+      shiftTypes: [],
+      dayOverrides: {},
+      manualShifts: [],
+      partnerShifts: [
+        {
+          id: 'imp_night',
+          ownerId: 'u1',
+          title: 'Night Ops',
+          kind: 'shift',
+          shiftCategory: 'night',
+          // Mon 2026-06-15 22:00 BST -> Tue 2026-06-16 06:00 BST
+          startAt: '2026-06-15T21:00:00.000Z',
+          endAt: '2026-06-16T05:00:00.000Z',
+          location: 'Base',
+        },
+        {
+          id: 'imp_trip',
+          ownerId: 'u1',
+          title: 'LHR–JFK Layover',
+          kind: 'trip',
+          shiftCategory: 'travel',
+          startAt: '2026-06-18T10:00:00.000Z',
+          endAt: '2026-06-19T18:00:00.000Z',
+          location: 'JFK',
+          isAwayFromHome: true,
+        },
+      ],
+    };
+
+    const monClass = classifyShiftBucketForDate('2026-06-15', crewSchedule, 'Europe/London');
+    const tueClass = classifyShiftBucketForDate('2026-06-16', crewSchedule, 'Europe/London');
+    expect(monClass).toEqual({
+      bucket: 'night',
+      label: 'Night Ops',
+      startTime: '22:00',
+      endTime: '06:00',
+    });
+    expect(tueClass.bucket).toBe('off');
+
+    const nowMs = Date.parse('2026-06-15T10:00:00.000Z');
+    const suggestions = suggestExerciseWindowsAroundShifts(nowMs, 'Europe/London', crewSchedule, 2);
+
+    // Day 0 (Mon Jun 15): Night Ops -> gentle before night
+    expect(suggestions[0].intensity).toBe('gentle');
+    expect(suggestions[0].shiftContext).toBe('Before Night shift');
+    // Day 1 (Tue Jun 16): Recovery day off after Mon Night Ops -> gentle 16:30 recovery walk (NOT a second night shift!)
+    expect(suggestions[1].intensity).toBe('gentle');
+    expect(suggestions[1].startTime).toBe('16:30');
+    expect(suggestions[1].shiftContext).toBe('After Night shift');
+
+    // Post-trip daytime recovery sleep on Sat Jun 20 (right after Fri Jun 19 trip return) stays attributed to 'trip'
+    const tripSleepLogs: SleepLog[] = [
+      {
+        id: 'slp_trip_rec',
+        ownerId: 'u1',
+        date: '2026-06-20',
+        bedtime: '10:00',
+        wakeTime: '14:00',
+        durationHours: 4,
+        quality: 3,
+        sleepType: 'day_recovery',
+        notes: '',
+      },
+    ];
+    const trends = computeSleepTrendsByShiftType(tripSleepLogs, crewSchedule, 'Europe/London');
+    expect(trends.find((t) => t.bucket === 'trip')?.count).toBe(1);
+    expect(trends.find((t) => t.bucket === 'night')).toBeUndefined();
   });
 });

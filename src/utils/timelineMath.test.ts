@@ -161,4 +161,115 @@ describe('SevenDayTimeline math — overnight shifts, DST spans & dual partner l
     expect(runs[1].startDate).toBe('2026-03-07');
     expect(runs[2].startDate).toBe('2026-03-11');
   });
+
+  it('displays an irregular partner in America/New_York in the viewer home time (Europe/London) on the 7-day timeline', () => {
+    // Summer DST: London is UTC+1 (BST), New York is UTC-4 (EDT) -> 5-hour difference.
+    // Alice (London): 07:00–13:00 BST (06:00–12:00 UTC)
+    // Bob (New York, NO rotaConfig — manual shift only): 09:00–17:00 EDT (13:00–21:00 UTC = 14:00–22:00 BST)
+    const aliceManual: ManualShift[] = [
+      {
+        id: 'a1',
+        ownerId: 'alice',
+        date: '2026-06-10',
+        title: 'Early',
+        code: 'E',
+        startTime: '07:00',
+        endTime: '13:00',
+        unpaidBreakMinutes: 0,
+        color: 'amber',
+      },
+    ];
+    const bobManual: ManualShift[] = [
+      {
+        id: 'b1',
+        ownerId: 'bob',
+        date: '2026-06-10',
+        title: 'NY Day',
+        code: 'NY',
+        startTime: '09:00',
+        endTime: '17:00',
+        unpaidBreakMinutes: 0,
+        color: 'sky',
+      },
+    ];
+
+    const nowMs = resolveWallClockToUtcMs('2026-06-10', '08:00', 'Europe/London');
+    const rows = buildSevenDayTimeline({
+      nowMs,
+      timeZone: 'Europe/London',
+      myRotaConfig: null,
+      myShiftTypes: [],
+      myDayOverrides: [],
+      myManualShifts: aliceManual,
+      myPartnerShifts: [],
+      highlightShift: null,
+      hasPartner: true,
+      partnerTimeZone: 'America/New_York',
+      partnerRotaConfig: null,
+      partnerShiftTypes: [],
+      partnerManualShifts: bobManual,
+      partnerShifts: [],
+    });
+
+    // Bob's 09:00–17:00 EDT shift MUST render as 14:00–22:00 BST in Alice's London timeline!
+    expect(rows[0].partnerBlocks).toHaveLength(1);
+    expect(rows[0].partnerBlocks[0].startTime).toBe('14:00');
+    expect(rows[0].partnerBlocks[0].endTime).toBe('22:00');
+    expect(rows[0].partnerBlocks[0].leftPct).toBeCloseTo((14 / 24) * 100, 1);
+
+    // Mutual free window between Alice's end (13:00 BST) and Bob's start (14:00 BST) = 1h (60m)
+    expect(rows[0].mutualFreeBands).toHaveLength(1);
+    expect(rows[0].mutualFreeBands[0].startLabel).toBe('13:00');
+    expect(rows[0].mutualFreeBands[0].endLabel).toBe('14:00');
+    expect(rows[0].mutualFreeBands[0].durationMinutes).toBe(60);
+  });
+
+  it('respects imported crew partnerShifts and non-UK fallbackTimeZone in findUpcomingDaysOffRuns', () => {
+    const nowMs = resolveWallClockToUtcMs('2026-06-10', '10:00', 'America/New_York');
+    const crewTrips = [
+      {
+        id: 'trip_1',
+        ownerId: 'u1',
+        title: 'JFK–LHR',
+        kind: 'trip' as const,
+        shiftCategory: 'travel' as const,
+        startAt: '2026-06-10T18:00:00.000Z', // Jun 10 14:00 EDT
+        endAt: '2026-06-12T16:00:00.000Z', // Jun 12 12:00 EDT (occupies Jun 10, 11, 12)
+        location: 'LHR',
+        isAwayFromHome: true,
+      },
+      {
+        id: 'duty_2',
+        ownerId: 'u1',
+        title: 'Standby',
+        kind: 'shift' as const,
+        shiftCategory: 'day' as const,
+        startAt: '2026-06-15T13:00:00.000Z', // Jun 15 09:00 EDT
+        endAt: '2026-06-15T21:00:00.000Z',
+        location: 'JFK',
+      },
+    ];
+
+    const runs = findUpcomingDaysOffRuns(
+      nowMs,
+      null,
+      [],
+      [],
+      [],
+      2,
+      14,
+      [],
+      crewTrips,
+      'America/New_York'
+    );
+
+    // Jun 10–12 are occupied by the multi-day trip -> first off run is Jun 13–14 (2 days)
+    expect(runs[0]).toEqual({
+      startDate: '2026-06-13',
+      endDate: '2026-06-14',
+      lengthDays: 2,
+      startsInDays: 3,
+      isCurrent: false,
+    });
+  });
 });

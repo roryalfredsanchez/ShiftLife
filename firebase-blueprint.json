@@ -1653,6 +1653,407 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "PaySettings": {
+      "title": "PaySettings",
+      "description": "Strictly private hourly or salaried pay settings, overtime multiplier, shift premium rates, and optional entered monthly net pay. Owner only.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "payMode": {
+          "type": "string",
+          "enum": ["hourly", "salaried"]
+        },
+        "hourlyRate": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 10000
+        },
+        "annualSalary": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 10000000
+        },
+        "isNetPayEntered": {
+          "type": "boolean"
+        },
+        "monthlyNetPay": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000000
+        },
+        "overtimeMultiplier": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 5
+        },
+        "nightPremiumRate": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 500
+        },
+        "weekendPremiumRate": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 500
+        },
+        "bankHolidayMultiplier": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 5
+        },
+        "currency": {
+          "type": "string",
+          "enum": ["USD", "GBP", "EUR", "AUD", "CAD"]
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "payMode",
+        "hourlyRate",
+        "annualSalary",
+        "isNetPayEntered",
+        "monthlyNetPay",
+        "overtimeMultiplier",
+        "nightPremiumRate",
+        "weekendPremiumRate",
+        "bankHolidayMultiplier",
+        "currency",
+        "updatedAt"
+      ]
+    },
+    "SavingsGoal": {
+      "title": "SavingsGoal",
+      "description": "Strictly private personal savings goal. Owner only unless explicitly shared as a SharedSavingsGoal.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "targetAmount": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 100000000
+        },
+        "currentAmount": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100000000
+        },
+        "monthlyContribution": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000000
+        },
+        "targetDate": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "targetAmount",
+        "currentAmount",
+        "monthlyContribution",
+        "targetDate",
+        "notes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PrivateShoppingItem": {
+      "title": "PrivateShoppingItem",
+      "description": "Strictly private personal shopping list item. Owner only unless explicitly shared to the active partnership shoppingItems collection.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "listName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 50
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "quantity": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "category": {
+          "type": "string",
+          "enum": ["produce", "dairy", "pantry", "household", "pharmacy", "other"]
+        },
+        "checked": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "listName",
+        "name",
+        "quantity",
+        "category",
+        "checked",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LifeProject": {
+      "title": "LifeProject",
+      "description": "Strictly private multi-step personal project with checklist steps. Owner only.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "on_hold", "done"]
+        },
+        "targetDate": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 800
+        },
+        "checklist": {
+          "type": "array",
+          "maxItems": 25,
+          "items": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 140,
+            "pattern": "^[01]:.{1,138}$"
+          }
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "status",
+        "targetDate",
+        "notes",
+        "checklist",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SharedBill": {
+      "title": "SharedBill",
+      "description": "Opt-in shared bill accessible collaboratively by both active members of a partnership.",
+      "type": "object",
+      "properties": {
+        "pairId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 257,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "addedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "addedByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 50
+        },
+        "amount": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 10000000
+        },
+        "dueDate": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "recurring": {
+          "type": "string",
+          "enum": ["none", "weekly", "fortnightly", "monthly"]
+        },
+        "splitMode": {
+          "type": "string",
+          "enum": ["50_50", "custom", "info"]
+        },
+        "isPaid": {
+          "type": "boolean"
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "pairId",
+        "addedByUid",
+        "addedByName",
+        "title",
+        "category",
+        "amount",
+        "dueDate",
+        "recurring",
+        "splitMode",
+        "isPaid",
+        "notes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SharedSavingsGoal": {
+      "title": "SharedSavingsGoal",
+      "description": "Opt-in shared savings goal accessible collaboratively by both active members of a partnership.",
+      "type": "object",
+      "properties": {
+        "pairId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 257,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "addedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "addedByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "targetAmount": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 100000000
+        },
+        "currentAmount": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100000000
+        },
+        "monthlyContribution": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000000
+        },
+        "targetDate": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "pairId",
+        "addedByUid",
+        "addedByName",
+        "title",
+        "targetAmount",
+        "currentAmount",
+        "monthlyContribution",
+        "targetDate",
+        "notes",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -1748,6 +2149,22 @@
       "schema": { "$ref": "#/entities/ExercisePlan" },
       "description": "Strictly private exercise and movement plans scheduled around shifts. Owner only."
     },
+    "/users/{uid}/paySettings/{docId}": {
+      "schema": { "$ref": "#/entities/PaySettings" },
+      "description": "Strictly private pay configuration (docId == 'current'): hourly/salaried mode, overtime multiplier, shift premium rates, and optional entered monthly net pay. Owner only."
+    },
+    "/users/{uid}/savingsGoals/{goalId}": {
+      "schema": { "$ref": "#/entities/SavingsGoal" },
+      "description": "Strictly private personal savings goals. Owner only."
+    },
+    "/users/{uid}/privateShoppingItems/{itemId}": {
+      "schema": { "$ref": "#/entities/PrivateShoppingItem" },
+      "description": "Strictly private personal shopping list items. Owner only."
+    },
+    "/users/{uid}/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/LifeProject" },
+      "description": "Strictly private personal multi-step projects. Owner only."
+    },
     "/partnerInvites/{inviteCode}": {
       "schema": { "$ref": "#/entities/PartnerInvite" },
       "description": "One-time partner invitation records."
@@ -1767,6 +2184,14 @@
     "/partnerships/{pairId}/householdNotes/{noteId}": {
       "schema": { "$ref": "#/entities/HouseholdNote" },
       "description": "Shared household pinboard notes, chores, and couple countdowns editable by both active linked partners. Access revoked immediately upon unlinking."
+    },
+    "/partnerships/{pairId}/sharedBills/{billId}": {
+      "schema": { "$ref": "#/entities/SharedBill" },
+      "description": "Opt-in shared bills visible to both active linked partners. Partner can mark paid; only the creator can edit bill terms or delete/unshare. Access revoked immediately upon unlinking."
+    },
+    "/partnerships/{pairId}/sharedSavingsGoals/{goalId}": {
+      "schema": { "$ref": "#/entities/SharedSavingsGoal" },
+      "description": "Opt-in shared savings goals visible to both active linked partners. Partner can add progress contributions; only the creator can edit goal terms or delete/unshare. Access revoked immediately upon unlinking."
     }
   }
 }

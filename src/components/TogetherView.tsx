@@ -27,6 +27,7 @@ import {
 import type {
   AvailabilityStatus,
   CoupleIdea,
+  CurrencyCode,
   DayOverride,
   EventKind,
   HouseholdNote,
@@ -37,7 +38,9 @@ import type {
   Partnership,
   RotaConfig,
   RotaPattern,
+  SharedBill,
   SharedEvent,
+  SharedSavingsGoal,
   ShiftType,
   ShoppingItem,
   UserAccount,
@@ -111,9 +114,14 @@ interface Props {
   privateEventsCount: number;
   overtimeLogsCount?: number;
   wellbeingLogsCount?: number;
+  privateMoneyCount?: number;
+  privateLifeCount?: number;
   shoppingItems: ShoppingItem[];
   coupleIdeas: CoupleIdea[];
   householdNotes: HouseholdNote[];
+  sharedBills?: SharedBill[];
+  sharedSavingsGoals?: SharedSavingsGoal[];
+  currency?: CurrencyCode;
   initialInviteCode: string | null;
   onClearInitialInvite: () => void;
   onOpenRosterImport: (tab?: 'screenshot' | 'ics' | 'codes') => void;
@@ -202,9 +210,14 @@ export const TogetherView: React.FC<Props> = ({
   privateEventsCount,
   overtimeLogsCount = 0,
   wellbeingLogsCount = 0,
+  privateMoneyCount = 0,
+  privateLifeCount = 0,
   shoppingItems,
   coupleIdeas,
   householdNotes,
+  sharedBills = [],
+  sharedSavingsGoals = [],
+  currency = 'GBP',
   initialInviteCode,
   onClearInitialInvite,
   onOpenRosterImport,
@@ -811,9 +824,9 @@ export const TogetherView: React.FC<Props> = ({
     if (!partnership) return;
     setUnlinking(true);
     try {
-      await unlinkPartnershipImmediately(partnership.pairId);
+      await unlinkPartnershipImmediately(partnership.pairId, uid);
       for (const extra of extraPartnerships) {
-        await unlinkPartnershipImmediately(extra.pairId);
+        await unlinkPartnershipImmediately(extra.pairId, uid);
       }
       setConfirmUnlink(false);
       setNotice('Unlinked. Partner access stopped immediately.');
@@ -909,6 +922,10 @@ export const TogetherView: React.FC<Props> = ({
         overtimeLogsCount={overtimeLogsCount}
         wellbeingLogsCount={wellbeingLogsCount}
         sharedShoppingCount={shoppingItems.length}
+        sharedBillsCount={sharedBills.length}
+        sharedSavingsCount={sharedSavingsGoals.length}
+        privateMoneyCount={privateMoneyCount}
+        privateLifeCount={privateLifeCount}
         onBack={() => setShowPrivacyPreview(false)}
       />
     );
@@ -1959,6 +1976,9 @@ export const TogetherView: React.FC<Props> = ({
               shoppingItems={shoppingItems}
               coupleIdeas={coupleIdeas}
               householdNotes={householdNotes}
+              sharedBills={sharedBills}
+              sharedSavingsGoals={sharedSavingsGoals}
+              currency={currency}
             />
           </div>
         </>

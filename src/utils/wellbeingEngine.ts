@@ -19,6 +19,7 @@ import {
   parseTimeHHMM,
   resolveRotaDay,
 } from './rotaEngine';
+import { formatUtcInHomeTimeHHMM, parseUtcOrLocalTimestamp } from './togetherEngine';
 
 function parseTimeToMinutes(time: string): number | null {
   const parsed = parseTimeHHMM(time);
@@ -143,22 +144,39 @@ export function classifyShiftBucketForDate(
   // 1. Check imported / crew partnerShifts covering this date
   for (const ps of schedule.partnerShifts) {
     if (ps.shiftCategory === 'off') continue;
-    const startMs = Date.parse(ps.startAt);
-    const endMs = Date.parse(ps.endAt);
+    const startMs = parseUtcOrLocalTimestamp(ps.startAt, tz);
+    const endMs = parseUtcOrLocalTimestamp(ps.endAt, tz);
     if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs <= startMs) continue;
     const startDate = getIsoDateInTimeZone(startMs, tz);
     const endDate = getIsoDateInTimeZone(endMs - 60_000, tz);
-    if (dateKey >= startDate && dateKey <= endDate) {
-      if (ps.kind === 'trip' || ps.isAwayFromHome || ps.shiftCategory === 'travel') {
+    const isMultiDayTrip =
+      ps.kind === 'trip' || ps.isAwayFromHome || ps.shiftCategory === 'travel';
+    const matchesDate = isMultiDayTrip
+      ? dateKey >= startDate && dateKey <= endDate
+      : dateKey === startDate;
+
+    if (matchesDate) {
+      if (isMultiDayTrip) {
         return { bucket: 'trip', label: ps.title || 'Away trip', startTime: '', endTime: '' };
       }
+      const startTime = formatUtcInHomeTimeHHMM(startMs, tz);
+      const endTime = formatUtcInHomeTimeHHMM(endMs, tz);
       if (ps.shiftCategory === 'night') {
-        return { bucket: 'night', label: ps.title || 'Night shift', startTime: '22:00', endTime: '06:00' };
+        return { bucket: 'night', label: ps.title || 'Night shift', startTime, endTime };
       }
       if (ps.shiftCategory === 'swing') {
-        return { bucket: 'late_swing', label: ps.title || 'Late shift', startTime: '14:00', endTime: '22:00' };
+        return { bucket: 'late_swing', label: ps.title || 'Late shift', startTime, endTime };
       }
-      return { bucket: 'early_day', label: ps.title || 'Day shift', startTime: '07:00', endTime: '15:00' };
+      const sMin = parseTimeToMinutes(startTime);
+      const eMin = parseTimeToMinutes(endTime);
+      const derivedBucket =
+        sMin !== null && eMin !== null ? classifyStartEndMinutes(sMin, eMin) : 'early_day';
+      return {
+        bucket: derivedBucket,
+        label: ps.title || (derivedBucket === 'night' ? 'Night shift' : 'Day shift'),
+        startTime,
+        endTime,
+      };
     }
   }
 
@@ -187,7 +205,8 @@ export function classifyShiftBucketForDate(
     shiftTypesById,
     schedule.dayOverrides,
     manualByDate,
-    schedule.rotaPatterns
+    schedule.rotaPatterns,
+    tz
   );
 
   if (resolved && !resolved.isOff && resolved.startTime && resolved.endTime) {
@@ -226,13 +245,9 @@ export function computeSleepTrendsByShiftType(
 
   for (const log of sleepLogs) {
     let { bucket } = classifyShiftBucketForDate(log.date, schedule, homeTimeZone);
-    if (log.sleepType === 'day_recovery' && bucket !== 'night') {
+    if (log.sleepType === 'day_recovery' && bucket !== 'night' && bucket !== 'trip') {
       const prev = classifyShiftBucketForDate(addDays(log.date, -1), schedule, homeTimeZone);
-      if (prev.bucket === 'night') {
-        bucket = 'night';
-      } else {
-        bucket = 'night';
-      }
+      bucket = prev.bucket === 'trip' ? 'trip' : 'night';
     }
     grouped[bucket].push(log);
   }

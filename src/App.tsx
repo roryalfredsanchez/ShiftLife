@@ -13,32 +13,46 @@ import {
   Clock,
   HeartPulse,
   Home,
+  ListTodo,
   LogOut,
   Moon,
   SlidersHorizontal,
   Sun,
   UserCog,
   Users,
+  Wallet,
 } from 'lucide-react';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
 import { ensureUserInitialized } from './services/firestoreService';
 import type {
+  Budget,
   CoupleIdea,
   DayOverride,
   ExercisePlan,
+  Goal,
+  Habit,
   HouseholdNote,
   LeaveAllowanceConfig,
+  LifeProject,
+  LifeTask,
   ManualShift,
+  MoneyEntry,
   NavSection,
   OvertimeLog,
   PartnerAvailability,
   PartnerInvite,
   PartnerShift,
   Partnership,
+  PaySettings,
+  PrivateEvent,
+  PrivateShoppingItem,
   RosterCode,
   RotaConfig,
   RotaPattern,
+  SavingsGoal,
+  SharedBill,
   SharedEvent,
+  SharedSavingsGoal,
   ShiftType,
   ShoppingItem,
   SleepLog,
@@ -53,6 +67,8 @@ import { HoursAndLeaveView } from './components/HoursAndLeaveView';
 import { ShiftSetupView } from './components/ShiftSetupView';
 import { TogetherView } from './components/TogetherView';
 import { WellbeingView } from './components/WellbeingView';
+import { MoneyView } from './components/MoneyView';
+import { LifeView } from './components/LifeView';
 import { AccountModal } from './components/AccountModal';
 import { QuickAddIrregularModal } from './components/QuickAddIrregularModal';
 import { RepeatingPatternModal } from './components/RepeatingPatternModal';
@@ -75,10 +91,12 @@ const DESKTOP_NAV_ITEMS: Array<{
 }> = [
   { id: 'dashboard', label: 'Home', shortLabel: 'Home', icon: Home },
   { id: 'calendar', label: 'Calendar', shortLabel: 'Calendar', icon: CalendarDays },
+  { id: 'money', label: 'My Money', shortLabel: 'Money', icon: Wallet },
+  { id: 'life', label: 'My Life', shortLabel: 'Life', icon: ListTodo },
   { id: 'wellbeing', label: 'Wellbeing', shortLabel: 'Wellbeing', icon: HeartPulse },
   { id: 'hours', label: 'Hours', shortLabel: 'Hours', icon: Clock },
-  { id: 'setup', label: 'Setup', shortLabel: 'Setup', icon: SlidersHorizontal },
   { id: 'together', label: 'Together', shortLabel: 'Together', icon: Users },
+  { id: 'setup', label: 'Setup', shortLabel: 'Setup', icon: SlidersHorizontal },
 ];
 
 const MOBILE_NAV_ITEMS: Array<{
@@ -89,8 +107,8 @@ const MOBILE_NAV_ITEMS: Array<{
 }> = [
   { id: 'dashboard', label: 'Home', shortLabel: 'Home', icon: Home },
   { id: 'calendar', label: 'Calendar', shortLabel: 'Calendar', icon: CalendarDays },
-  { id: 'wellbeing', label: 'Wellbeing', shortLabel: 'Wellbeing', icon: HeartPulse },
-  { id: 'hours', label: 'Hours', shortLabel: 'Hours', icon: Clock },
+  { id: 'money', label: 'My Money', shortLabel: 'Money', icon: Wallet },
+  { id: 'life', label: 'My Life', shortLabel: 'Life', icon: ListTodo },
   { id: 'together', label: 'Together', shortLabel: 'Together', icon: Users },
 ];
 
@@ -165,7 +183,7 @@ export default function App() {
   const [shifts, setShifts] = useState<PartnerShift[]>([]);
   const [rosterCodes, setRosterCodes] = useState<RosterCode[]>([]);
   const [sharedEvents, setSharedEvents] = useState<SharedEvent[]>([]);
-  const [privateEventsCount, setPrivateEventsCount] = useState(0);
+  const [privateEvents, setPrivateEvents] = useState<PrivateEvent[]>([]);
   const [myInvites, setMyInvites] = useState<PartnerInvite[]>([]);
   const [acceptedInvites, setAcceptedInvites] = useState<PartnerInvite[]>([]);
   const [partnerships, setPartnerships] = useState<Partnership[]>([]);
@@ -183,10 +201,23 @@ export default function App() {
   const [wellbeingCheckins, setWellbeingCheckins] = useState<WellbeingCheckin[]>([]);
   const [exercisePlans, setExercisePlans] = useState<ExercisePlan[]>([]);
 
-  // V4 Collaborative Shared Home Hub state (scoped to active partnership)
+  // V5 Private My Money & My Life state (Tier A — owner-only by default)
+  const [paySettings, setPaySettings] = useState<PaySettings | null>(null);
+  const [moneyEntries, setMoneyEntries] = useState<MoneyEntry[]>([]);
+  const [budgets, setBudgets] = useState<Budget[]>([]);
+  const [savingsGoals, setSavingsGoals] = useState<SavingsGoal[]>([]);
+  const [lifeTasks, setLifeTasks] = useState<LifeTask[]>([]);
+  const [habits, setHabits] = useState<Habit[]>([]);
+  const [goals, setGoals] = useState<Goal[]>([]);
+  const [privateShoppingItems, setPrivateShoppingItems] = useState<PrivateShoppingItem[]>([]);
+  const [projects, setProjects] = useState<LifeProject[]>([]);
+
+  // V4 & V5 Collaborative Opt-In Shared Hub state (scoped strictly to active partnership)
   const [shoppingItems, setShoppingItems] = useState<ShoppingItem[]>([]);
   const [coupleIdeas, setCoupleIdeas] = useState<CoupleIdea[]>([]);
   const [householdNotes, setHouseholdNotes] = useState<HouseholdNote[]>([]);
+  const [sharedBills, setSharedBills] = useState<SharedBill[]>([]);
+  const [sharedSavingsGoals, setSharedSavingsGoals] = useState<SharedSavingsGoal[]>([]);
 
   useEffect(() => {
     const apply = () => {
@@ -220,15 +251,26 @@ export default function App() {
     setSleepLogs([]);
     setWellbeingCheckins([]);
     setExercisePlans([]);
+    setPaySettings(null);
+    setMoneyEntries([]);
+    setBudgets([]);
+    setSavingsGoals([]);
+    setLifeTasks([]);
+    setHabits([]);
+    setGoals([]);
+    setPrivateShoppingItems([]);
+    setProjects([]);
     setShoppingItems([]);
     setCoupleIdeas([]);
     setHouseholdNotes([]);
+    setSharedBills([]);
+    setSharedSavingsGoals([]);
     setShifts([]);
     setRosterCodes([]);
     setLeaveAllowance(null);
     setOvertimeLogs([]);
     setSharedEvents([]);
-    setPrivateEventsCount(0);
+    setPrivateEvents([]);
     setMyInvites([]);
     setAcceptedInvites([]);
     setShowAccountModal(false);
@@ -478,12 +520,110 @@ export default function App() {
         query(
           collection(db, `users/${uid}/privateEvents`),
           where('ownerId', '==', uid),
-          limit(100)
+          limit(150)
         ),
         (snap) => {
-          setPrivateEventsCount(snap.docs.length);
+          setPrivateEvents(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as PrivateEvent));
         },
         (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/privateEvents`)
+      )
+    );
+
+    // V5 Strictly Private My Money subscriptions
+    unsubs.push(
+      onSnapshot(
+        doc(db, 'users', uid, 'paySettings', 'current'),
+        (snap) => {
+          setPaySettings(snap.exists() ? (snap.data() as PaySettings) : null);
+        },
+        (err) => handleFirestoreError(err, OperationType.GET, `users/${uid}/paySettings/current`)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, `users/${uid}/moneyEntries`), where('ownerId', '==', uid), limit(400)),
+        (snap) => {
+          setMoneyEntries(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as MoneyEntry));
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/moneyEntries`)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, `users/${uid}/budgets`), where('ownerId', '==', uid), limit(100)),
+        (snap) => {
+          setBudgets(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Budget));
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/budgets`)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, `users/${uid}/savingsGoals`), where('ownerId', '==', uid), limit(100)),
+        (snap) => {
+          setSavingsGoals(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as SavingsGoal));
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/savingsGoals`)
+      )
+    );
+
+    // V5 Strictly Private My Life subscriptions
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, `users/${uid}/lifeTasks`), where('ownerId', '==', uid), limit(300)),
+        (snap) => {
+          setLifeTasks(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as LifeTask));
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/lifeTasks`)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, `users/${uid}/habits`), where('ownerId', '==', uid), limit(100)),
+        (snap) => {
+          setHabits(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Habit));
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/habits`)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, `users/${uid}/goals`), where('ownerId', '==', uid), limit(100)),
+        (snap) => {
+          setGoals(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Goal));
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/goals`)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(
+          collection(db, `users/${uid}/privateShoppingItems`),
+          where('ownerId', '==', uid),
+          limit(300)
+        ),
+        (snap) => {
+          setPrivateShoppingItems(
+            snap.docs.map((d) => ({ id: d.id, ...d.data() }) as PrivateShoppingItem)
+          );
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/privateShoppingItems`)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, `users/${uid}/projects`), where('ownerId', '==', uid), limit(100)),
+        (snap) => {
+          setProjects(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as LifeProject));
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/projects`)
       )
     );
 
@@ -727,6 +867,8 @@ export default function App() {
       setShoppingItems([]);
       setCoupleIdeas([]);
       setHouseholdNotes([]);
+      setSharedBills([]);
+      setSharedSavingsGoals([]);
       return;
     }
 
@@ -771,6 +913,36 @@ export default function App() {
           setHouseholdNotes(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as HouseholdNote));
         },
         () => setHouseholdNotes([])
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(
+          collection(db, `partnerships/${activePairId}/sharedBills`),
+          where('pairId', '==', activePairId),
+          limit(150)
+        ),
+        (snap) => {
+          setSharedBills(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as SharedBill));
+        },
+        () => setSharedBills([])
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(
+          collection(db, `partnerships/${activePairId}/sharedSavingsGoals`),
+          where('pairId', '==', activePairId),
+          limit(100)
+        ),
+        (snap) => {
+          setSharedSavingsGoals(
+            snap.docs.map((d) => ({ id: d.id, ...d.data() }) as SharedSavingsGoal)
+          );
+        },
+        () => setSharedSavingsGoals([])
       )
     );
 
@@ -964,6 +1136,30 @@ export default function App() {
               <PWAInstallButton compact />
               <button
                 type="button"
+                onClick={() => setSection('wellbeing')}
+                aria-label="My Wellbeing"
+                className={`tap-press min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl cursor-pointer ${
+                  section === 'wellbeing'
+                    ? 'bg-indigo-500/18 text-indigo-600 dark:text-indigo-400'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-900/[0.05] dark:hover:bg-white/[0.06]'
+                }`}
+              >
+                <HeartPulse className="w-[19px] h-[19px]" strokeWidth={1.75} />
+              </button>
+              <button
+                type="button"
+                onClick={() => setSection('hours')}
+                aria-label="Hours and leave"
+                className={`tap-press min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl cursor-pointer ${
+                  section === 'hours'
+                    ? 'bg-amber-500/18 text-amber-600 dark:text-amber-400'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-900/[0.05] dark:hover:bg-white/[0.06]'
+                }`}
+              >
+                <Clock className="w-[19px] h-[19px]" strokeWidth={1.75} />
+              </button>
+              <button
+                type="button"
                 onClick={() => setSection('setup')}
                 aria-label="Rota setup and patterns"
                 className={`tap-press min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl cursor-pointer ${
@@ -1034,6 +1230,13 @@ export default function App() {
               exercisePlans={exercisePlans}
               shoppingItems={shoppingItems}
               householdNotes={householdNotes}
+              paySettings={paySettings}
+              moneyEntries={moneyEntries}
+              sharedBills={sharedBills}
+              lifeTasks={lifeTasks}
+              habits={habits}
+              privateShoppingItems={privateShoppingItems}
+              projects={projects}
               partnership={partnership}
               partnerDisplayName={partnerDisplayName}
               partnerAvailability={partnerAvailability}
@@ -1080,6 +1283,60 @@ export default function App() {
               onOpenQuickAdd={handleOpenQuickAdd}
               onOpenRosterImport={handleOpenRosterImport}
             />
+          )}
+
+          {section === 'money' && account && (
+            <MoneyView
+              uid={effectiveUid}
+              account={account}
+              homeTimeZone={homeTimeZone}
+              paySettings={paySettings}
+              moneyEntries={moneyEntries}
+              budgets={budgets}
+              savingsGoals={savingsGoals}
+              sharedBills={sharedBills}
+              sharedSavingsGoals={sharedSavingsGoals}
+              partnership={partnership}
+              partnerDisplayName={partnerDisplayName || 'Partner'}
+              rotaConfig={rotaConfig}
+              rotaPatterns={rotaPatterns}
+              shiftTypes={shiftTypes}
+              dayOverrides={overridesByDate}
+              manualShifts={manualShifts}
+              partnerShifts={shifts}
+              overtimeLogs={overtimeLogs}
+              onToast={(msg) => setImportToast(msg)}
+            />
+          )}
+
+          {section === 'money' && !account && (
+            <div className="rounded-3xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#111726] p-6 text-sm text-slate-600 dark:text-slate-300">
+              My Money requires an active internet connection so your private financial records stay securely synced.
+            </div>
+          )}
+
+          {section === 'life' && account && (
+            <LifeView
+              uid={effectiveUid}
+              account={account}
+              homeTimeZone={homeTimeZone}
+              tasks={lifeTasks}
+              habits={habits}
+              goals={goals}
+              privateShoppingItems={privateShoppingItems}
+              sharedShoppingItems={shoppingItems}
+              privateEvents={privateEvents}
+              projects={projects}
+              partnership={partnership}
+              partnerDisplayName={partnerDisplayName || 'Partner'}
+              onToast={(msg) => setImportToast(msg)}
+            />
+          )}
+
+          {section === 'life' && !account && (
+            <div className="rounded-3xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#111726] p-6 text-sm text-slate-600 dark:text-slate-300">
+              My Life requires an active internet connection so your tasks, habits, lists, and projects stay securely synced.
+            </div>
           )}
 
           {section === 'wellbeing' && (
@@ -1161,14 +1418,30 @@ export default function App() {
               partnerSharedEvents={partnerSharedEvents}
               myInvites={myInvites}
               acceptedInvites={acceptedInvites}
-              privateEventsCount={privateEventsCount}
+              privateEventsCount={privateEvents.length}
               overtimeLogsCount={overtimeLogs.length}
               wellbeingLogsCount={
                 sleepLogs.length + wellbeingCheckins.length + exercisePlans.length
               }
+              privateMoneyCount={
+                (paySettings ? 1 : 0) +
+                moneyEntries.length +
+                budgets.length +
+                savingsGoals.length
+              }
+              privateLifeCount={
+                lifeTasks.length +
+                habits.length +
+                goals.length +
+                privateShoppingItems.length +
+                projects.length
+              }
               shoppingItems={shoppingItems}
               coupleIdeas={coupleIdeas}
               householdNotes={householdNotes}
+              sharedBills={sharedBills}
+              sharedSavingsGoals={sharedSavingsGoals}
+              currency={paySettings?.currency || account.currency || 'GBP'}
               initialInviteCode={pendingInviteCode}
               onClearInitialInvite={handleClearInitialInvite}
               onOpenRosterImport={handleOpenRosterImport}

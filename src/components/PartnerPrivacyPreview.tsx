@@ -32,6 +32,10 @@ interface Props {
   overtimeLogsCount?: number;
   wellbeingLogsCount?: number;
   sharedShoppingCount?: number;
+  sharedBillsCount?: number;
+  sharedSavingsCount?: number;
+  privateMoneyCount?: number;
+  privateLifeCount?: number;
   onBack: () => void;
 }
 
@@ -57,6 +61,10 @@ export const PartnerPrivacyPreview: React.FC<Props> = ({
   overtimeLogsCount = 0,
   wellbeingLogsCount = 0,
   sharedShoppingCount = 0,
+  sharedBillsCount = 0,
+  sharedSavingsCount = 0,
+  privateMoneyCount = 0,
+  privateLifeCount = 0,
   onBack,
 }) => {
   const homeTz = myAvailability?.homeTimeZone || myRotaConfig?.timeZone || DEFAULT_TIME_ZONE;
@@ -286,14 +294,17 @@ export const PartnerPrivacyPreview: React.FC<Props> = ({
             </ul>
           )}
         </div>
-        {/* 5. Collaborative shared shopping list, ideas & home board */}
+        {/* 5. Collaborative shared shopping list, ideas, home board & opt-in shared money */}
         <div className="p-4 rounded-2xl bg-white dark:bg-[#111B2E] border border-slate-900/[0.07] dark:border-white/[0.07] space-y-1.5">
           <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            Shared home hub (collaborative while linked)
+            Opt-in shared items (collaborative while linked)
           </p>
-          <p className="text-sm text-slate-700 dark:text-slate-200">
-            Your shared shopping list ({sharedShoppingCount} items), date ideas, and home board notes
-            can be added to and ticked off by both of you. Unlinking removes access immediately.
+          <p className="text-sm text-slate-700 dark:text-slate-200 tabular-nums">
+            Only items you explicitly choose to share appear here: {sharedShoppingCount} shared
+            shopping {sharedShoppingCount === 1 ? 'item' : 'items'}, {sharedBillsCount} shared{' '}
+            {sharedBillsCount === 1 ? 'bill' : 'bills'}, {sharedSavingsCount} shared savings{' '}
+            {sharedSavingsCount === 1 ? 'goal' : 'goals'}, plus date ideas and home board notes.
+            Unlinking removes access immediately.
           </p>
         </div>
       </section>
@@ -312,7 +323,10 @@ export const PartnerPrivacyPreview: React.FC<Props> = ({
           <ul className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-sm text-slate-600 dark:text-slate-300">
             <li className="flex items-center gap-2">
               <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-              <span>Pay rates, overtime pay, budgets &amp; bills</span>
+              <span>
+                My Money: pay settings, salary, private bills, expenses, budgets &amp; private savings
+                {privateMoneyCount > 0 ? ` (${privateMoneyCount} hidden)` : ''}
+              </span>
             </li>
             <li className="flex items-center gap-2">
               <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
@@ -323,7 +337,10 @@ export const PartnerPrivacyPreview: React.FC<Props> = ({
             </li>
             <li className="flex items-center gap-2">
               <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-              <span>Private tasks, habits, goals &amp; notes</span>
+              <span>
+                My Life: tasks, habits, goals, private shopping lists &amp; projects
+                {privateLifeCount > 0 ? ` (${privateLifeCount} hidden)` : ''}
+              </span>
             </li>
             <li className="flex items-center gap-2">
               <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
