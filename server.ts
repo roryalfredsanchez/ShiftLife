@@ -61,7 +61,7 @@ function decodeBase64UrlJson<T>(segment: string): T {
 
 async function verifyFirebaseAuthHeader(authHeader: string | undefined): Promise<string> {
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    throw new Error('Please sign in before importing a roster.');
+    throw new Error('Please sign in before continuing.');
   }
   const token = authHeader.slice(7).trim();
   const parts = token.split('.');
@@ -343,14 +343,42 @@ function verifyImageMagicBytes(buf: Buffer, mimeType: string): boolean {
   return false;
 }
 
-function sanitizeSimpleServerLabel(raw: string): string {
+function sanitizePlainText(raw: string, maxLen: number, fallback = ''): string {
   const cleaned = String(raw || '')
     .replace(/https?:\/\/\S+/gi, '')
     .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, '')
-    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[\x00-\x1F\x7F]+/g, ' ')
     .replace(/\s{2,}/g, ' ')
     .trim();
-  return cleaned.slice(0, 80) || 'Duty';
+  return cleaned.slice(0, maxLen) || fallback;
+}
+
+function sanitizeSimpleServerLabel(raw: string): string {
+  return sanitizePlainText(raw, 80, 'Duty');
+}
+
+function resolveValidIanaTimeZone(raw: unknown, fallback = 'Europe/London'): string {
+  if (typeof raw !== 'string' || !/^[A-Za-z0-9_/+-]{1,60}$/.test(raw)) {
+    return fallback;
+  }
+  try {
+    new Intl.DateTimeFormat('en-GB', { timeZone: raw }).format(0);
+    return raw;
+  } catch {
+    return fallback;
+  }
+}
+
+function hhmmToMinutes(hhmm: string): number {
+  const [h, m] = hhmm.split(':').map(Number);
+  return h * 60 + m;
+}
+
+function minutesToHHMM(totalMinutes: number): string {
+  const clamped = Math.max(0, Math.min(23 * 60 + 55, Math.round(totalMinutes)));
+  const h = Math.floor(clamped / 60);
+  const m = clamped % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
 }
 
 interface KnownCodePayload {
@@ -407,7 +435,7 @@ function createGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     throw new Error(
-      'Screenshot reading is not configured yet. Please check GEMINI_API_KEY in Settings > Secrets.'
+      'AI features are not configured yet. Please check GEMINI_API_KEY in Settings > Secrets.'
     );
   }
   return new GoogleGenAI({
@@ -805,6 +833,522 @@ async function startServer() {
     }
   });
 
+  // =========================================================================
+  // V6 OPTIONAL AI DAY-OFF ASSISTANT (PER-USER USAGE LIMITS + SERVER GEMINI)
+  // =========================================================================
+  const DAY_OFF_ASSISTANT_DAILY_LIMIT = 15;
+  const dayOffDailyUsageMap = new Map<string, number>();
+
+  function getUtcDayKeyAndReset(now = new Date()): { dayKey: string; resetsAtUtc: string } {
+    const dayKey = now.toISOString().slice(0, 10);
+    const tomorrow = new Date(
+      Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 0)
+    );
+    return { dayKey, resetsAtUtc: tomorrow.toISOString() };
+  }
+
+  function pruneOldDailyUsage(currentDayKey: string): void {
+    if (dayOffDailyUsageMap.size <= 500) return;
+    for (const key of dayOffDailyUsageMap.keys()) {
+      if (!key.endsWith(`:${currentDayKey}`)) {
+        dayOffDailyUsageMap.delete(key);
+      }
+    }
+  }
+
+  function getUserDayOffUsage(uid: string) {
+    const { dayKey, resetsAtUtc } = getUtcDayKeyAndReset();
+    pruneOldDailyUsage(dayKey);
+    const usedToday = dayOffDailyUsageMap.get(`${uid}:${dayKey}`) ?? 0;
+    return {
+      usedToday,
+      dailyLimit: DAY_OFF_ASSISTANT_DAILY_LIMIT,
+      remainingToday: Math.max(0, DAY_OFF_ASSISTANT_DAILY_LIMIT - usedToday),
+      resetsAtUtc,
+    };
+  }
+
+  function incrementUserDayOffUsage(uid: string): {
+    allowed: boolean;
+    usage: ReturnType<typeof getUserDayOffUsage>;
+  } {
+    const { dayKey, resetsAtUtc } = getUtcDayKeyAndReset();
+    pruneOldDailyUsage(dayKey);
+    const mapKey = `${uid}:${dayKey}`;
+    const current = dayOffDailyUsageMap.get(mapKey) ?? 0;
+    if (current >= DAY_OFF_ASSISTANT_DAILY_LIMIT) {
+      return {
+        allowed: false,
+        usage: {
+          usedToday: current,
+          dailyLimit: DAY_OFF_ASSISTANT_DAILY_LIMIT,
+          remainingToday: 0,
+          resetsAtUtc,
+        },
+      };
+    }
+    const next = current + 1;
+    dayOffDailyUsageMap.set(mapKey, next);
+    return {
+      allowed: true,
+      usage: {
+        usedToday: next,
+        dailyLimit: DAY_OFF_ASSISTANT_DAILY_LIMIT,
+        remainingToday: Math.max(0, DAY_OFF_ASSISTANT_DAILY_LIMIT - next),
+        resetsAtUtc,
+      },
+    };
+  }
+
+  function refundUserDayOffUsage(uid: string): void {
+    const { dayKey } = getUtcDayKeyAndReset();
+    const mapKey = `${uid}:${dayKey}`;
+    const current = dayOffDailyUsageMap.get(mapKey) ?? 0;
+    if (current > 0) {
+      dayOffDailyUsageMap.set(mapKey, current - 1);
+    }
+  }
+
+  function isValidIsoDateStr(val: unknown): val is string {
+    return typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val);
+  }
+
+  function isValidHHMMStr(val: unknown): val is string {
+    return typeof val === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(val);
+  }
+
+  app.get('/api/day-off-assistant/usage', async (req, res) => {
+    if (req.get('X-Requested-With') !== 'ShiftLife-DayOff-Assistant') {
+      res.status(403).json({ error: 'Forbidden request.' });
+      return;
+    }
+
+    let uid: string;
+    try {
+      uid = await verifyFirebaseAuthHeader(req.get('Authorization'));
+    } catch (authErr) {
+      res.status(401).json({
+        error: authErr instanceof Error ? authErr.message : 'Sign-in required.',
+      });
+      return;
+    }
+
+    res.status(200).json({ usage: getUserDayOffUsage(uid) });
+  });
+
+  app.post('/api/day-off-assistant', async (req, res) => {
+    if (req.get('X-Requested-With') !== 'ShiftLife-DayOff-Assistant') {
+      res.status(403).json({ error: 'Forbidden request.' });
+      return;
+    }
+
+    let uid: string;
+    try {
+      uid = await verifyFirebaseAuthHeader(req.get('Authorization'));
+    } catch (authErr) {
+      res.status(401).json({
+        error: authErr instanceof Error ? authErr.message : 'Sign-in required.',
+      });
+      return;
+    }
+
+    if (!checkRateLimit(`assistant:${uid}`, 4)) {
+      res.status(429).json({
+        error: 'Please wait a moment before asking for another day-off plan.',
+        usage: getUserDayOffUsage(uid),
+      });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    if (body.assistantOptInConfirmed !== true) {
+      res.status(403).json({
+        error: 'The optional day-off assistant is turned off. Enable it first to request suggestions.',
+        usage: getUserDayOffUsage(uid),
+      });
+      return;
+    }
+
+    const homeTimeZone = resolveValidIanaTimeZone(body.homeTimeZone, 'Europe/London');
+    const validFocuses = new Set(['balanced', 'rest_recovery', 'errands_life', 'together']);
+    const focus =
+      typeof body.focus === 'string' && validFocuses.has(body.focus) ? body.focus : 'balanced';
+    const userNote = sanitizePlainText(String(body.userNote || ''), 200);
+    const partnerLinked = Boolean(body.partnerLinked);
+    const partnerFirstName = partnerLinked
+      ? sanitizePlainText(String(body.partnerFirstName || ''), 30, 'Partner')
+      : '';
+
+    const rawDaysOff = Array.isArray(body.daysOff) ? body.daysOff.slice(0, 3) : [];
+    const cleanDaysOff = rawDaysOff
+      .map((item) => {
+        if (!item || typeof item !== 'object') return null;
+        const d = item as Record<string, unknown>;
+        if (!isValidIsoDateStr(d.date)) return null;
+        const existingOwnEvents = Array.isArray(d.existingOwnEvents)
+          ? d.existingOwnEvents
+              .slice(0, 5)
+              .map((ev) => {
+                const o = (ev ?? {}) as Record<string, unknown>;
+                return {
+                  title: sanitizePlainText(String(o.title || ''), 60),
+                  startTime: isValidHHMMStr(o.startTime) ? o.startTime : '',
+                  endTime: isValidHHMMStr(o.endTime) ? o.endTime : '',
+                };
+              })
+              .filter((ev) => ev.title.length > 0)
+          : [];
+        const partnerTogetherWindows =
+          partnerLinked && Array.isArray(d.partnerTogetherWindows)
+            ? d.partnerTogetherWindows
+                .slice(0, 4)
+                .map((w) => {
+                  const o = (w ?? {}) as Record<string, unknown>;
+                  return {
+                    startTime: isValidHHMMStr(o.startTime) ? o.startTime : '',
+                    endTime: isValidHHMMStr(o.endTime) ? o.endTime : '',
+                    durationMinutes: Math.max(0, Math.min(1440, Math.round(Number(o.durationMinutes) || 0))),
+                  };
+                })
+                .filter((w) => w.startTime && w.endTime && w.durationMinutes >= 30)
+            : [];
+        const partnerSharedEvents =
+          partnerLinked && Array.isArray(d.partnerSharedEvents)
+            ? d.partnerSharedEvents
+                .slice(0, 4)
+                .map((ev) => {
+                  const o = (ev ?? {}) as Record<string, unknown>;
+                  return {
+                    title: sanitizePlainText(String(o.title || ''), 60),
+                    startTime: isValidHHMMStr(o.startTime) ? o.startTime : '',
+                    endTime: isValidHHMMStr(o.endTime) ? o.endTime : '',
+                  };
+                })
+                .filter((ev) => ev.title.length > 0)
+            : [];
+        return {
+          date: d.date,
+          weekday: sanitizePlainText(String(d.weekday || ''), 12),
+          prevDayShift: sanitizePlainText(String(d.prevDayShift || ''), 40, 'Day off'),
+          nextDayShift: sanitizePlainText(String(d.nextDayShift || ''), 40, 'Day off'),
+          isPostNightRecovery: Boolean(d.isPostNightRecovery),
+          existingOwnEvents,
+          partnerTogetherWindows,
+          partnerSharedEvents,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+
+    if (cleanDaysOff.length === 0) {
+      res.status(400).json({
+        error: 'Please choose at least one upcoming day off to plan.',
+        usage: getUserDayOffUsage(uid),
+      });
+      return;
+    }
+
+    const rawSleep = (body.sleepAndEnergySummary ?? {}) as Record<string, unknown>;
+    const clampNullableNum = (v: unknown, min: number, max: number): number | null => {
+      if (typeof v !== 'number' || !Number.isFinite(v)) return null;
+      return Math.round(Math.max(min, Math.min(max, v)) * 10) / 10;
+    };
+    const sleepSummary = {
+      avgSleepHoursRecent: clampNullableNum(rawSleep.avgSleepHoursRecent, 0.5, 20),
+      postNightAvgSleepHours: clampNullableNum(rawSleep.postNightAvgSleepHours, 0.5, 20),
+      avgEnergyOutOf5: clampNullableNum(rawSleep.avgEnergyOutOf5, 1, 5),
+      avgFatigueOutOf5: clampNullableNum(rawSleep.avgFatigueOutOf5, 1, 5),
+    };
+
+    const cleanTasks = Array.isArray(body.openTasks)
+      ? body.openTasks
+          .slice(0, 8)
+          .map((t) => {
+            const o = (t ?? {}) as Record<string, unknown>;
+            return {
+              title: sanitizePlainText(String(o.title || ''), 70),
+              priority: ['low', 'medium', 'high'].includes(String(o.priority))
+                ? String(o.priority)
+                : 'medium',
+              dueDate: isValidIsoDateStr(o.dueDate) ? o.dueDate : '',
+            };
+          })
+          .filter((t) => t.title.length > 0)
+      : [];
+
+    const cleanGoals = Array.isArray(body.activeGoals)
+      ? body.activeGoals
+          .slice(0, 5)
+          .map((g) => {
+            const o = (g ?? {}) as Record<string, unknown>;
+            return {
+              title: sanitizePlainText(String(o.title || ''), 70),
+              progressPct: Math.max(0, Math.min(100, Math.round(Number(o.progressPct) || 0))),
+            };
+          })
+          .filter((g) => g.title.length > 0)
+      : [];
+
+    const cleanCoupleIdeas =
+      partnerLinked && Array.isArray(body.coupleIdeas)
+        ? body.coupleIdeas
+            .slice(0, 6)
+            .map((i) => {
+              const o = (i ?? {}) as Record<string, unknown>;
+              return {
+                title: sanitizePlainText(String(o.title || ''), 70),
+                category: sanitizePlainText(String(o.category || ''), 20, 'treat'),
+                durationBucket: sanitizePlainText(String(o.durationBucket || ''), 20, 'half_day'),
+              };
+            })
+            .filter((i) => i.title.length > 0)
+        : [];
+
+    const quota = incrementUserDayOffUsage(uid);
+    if (!quota.allowed) {
+      res.status(429).json({
+        error: `Daily suggestion limit reached (${DAY_OFF_ASSISTANT_DAILY_LIMIT} per day). Your allowance resets at midnight UTC.`,
+        usage: quota.usage,
+      });
+      return;
+    }
+
+    const dayOffByDate = new Map(cleanDaysOff.map((d) => [d.date, d]));
+
+    const systemInstruction = [
+      'You are an optional, practical day-off planner for shift workers.',
+      'Use ONLY the schedule, aggregate sleep/energy summary, open tasks, active goals, and (if partnerLinked is true) partner-shared free windows and couple ideas provided in the prompt.',
+      'Safety rules (non-negotiable):',
+      '- Never give medical advice, diagnose sleep or health conditions, or claim someone is fit or unfit to work or drive.',
+      '- Keep recovery tips general, calm, and cautious.',
+      '- On any day with isPostNightRecovery=true, protect the morning and early afternoon for daytime rest — NEVER suggest early-morning errands or strenuous workouts before 15:30.',
+      '- Avoid overlapping with existingOwnEvents or partnerSharedEvents.',
+      '- Only suggest partner plans (includesPartner=true, suggestedTarget="shared_date_plan") when partnerLinked=true AND the suggested time fits inside one of that date\'s partnerTogetherWindows.',
+      '- Return 3 to 5 clear, realistic, unhurried suggestions. Remember you only suggest; nothing is changed until the user confirms.',
+    ].join('\n');
+
+    const promptText = JSON.stringify(
+      {
+        homeTimeZone,
+        focus,
+        userNote: userNote || undefined,
+        partnerLinked,
+        partnerFirstName: partnerLinked ? partnerFirstName : undefined,
+        daysOff: cleanDaysOff,
+        sleepAndEnergySummary: sleepSummary,
+        openTasks: cleanTasks,
+        activeGoals: cleanGoals,
+        coupleIdeas: partnerLinked ? cleanCoupleIdeas : [],
+      },
+      null,
+      2
+    );
+
+    try {
+      const ai = createGeminiClient();
+      const GEMINI_PLAN_TIMEOUT_MS = 35_000;
+      const geminiPromise = ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: `Create a calm, practical day-off plan from this shift context:\n${promptText}`,
+        config: {
+          systemInstruction,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              summary: {
+                type: Type.STRING,
+                description: 'Concise 1-2 sentence plain-English overview of the suggested plan.',
+              },
+              cautionNote: {
+                type: Type.STRING,
+                description:
+                  'Short general, non-medical recovery note when coming off nights or low sleep, or empty string.',
+              },
+              suggestions: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    date: {
+                      type: Type.STRING,
+                      description: 'Must be one of the provided daysOff dates in YYYY-MM-DD format.',
+                    },
+                    startTime: {
+                      type: Type.STRING,
+                      description: 'Start time in 24-hour HH:MM format.',
+                    },
+                    endTime: {
+                      type: Type.STRING,
+                      description: 'End time in 24-hour HH:MM format.',
+                    },
+                    durationMinutes: {
+                      type: Type.INTEGER,
+                      description: 'Duration in minutes (15 to 360).',
+                    },
+                    title: {
+                      type: Type.STRING,
+                      description: 'Short clear action title (max 80 chars).',
+                    },
+                    category: {
+                      type: Type.STRING,
+                      description: 'One of: "rest", "errand", "exercise", "together", "personal".',
+                    },
+                    reason: {
+                      type: Type.STRING,
+                      description: 'Brief reason why this fits the user\'s rota (max 160 chars).',
+                    },
+                    suggestedTarget: {
+                      type: Type.STRING,
+                      description: 'One of: "task", "reminder", "exercise", "shared_date_plan".',
+                    },
+                    includesPartner: {
+                      type: Type.BOOLEAN,
+                    },
+                  },
+                  required: [
+                    'date',
+                    'startTime',
+                    'endTime',
+                    'durationMinutes',
+                    'title',
+                    'category',
+                    'reason',
+                    'suggestedTarget',
+                    'includesPartner',
+                  ],
+                },
+              },
+            },
+            required: ['summary', 'cautionNote', 'suggestions'],
+          },
+        },
+      });
+
+      const response = await Promise.race([
+        geminiPromise,
+        new Promise<never>((_, reject) =>
+          setTimeout(
+            () => reject(new Error('Planning took too long. Please try again in a moment.')),
+            GEMINI_PLAN_TIMEOUT_MS
+          )
+        ),
+      ]);
+
+      const rawText = response.text;
+      if (!rawText) {
+        throw new Error('Assistant returned an empty response. Please try again.');
+      }
+
+      const parsed = JSON.parse(rawText) as {
+        summary?: string;
+        cautionNote?: string;
+        suggestions?: Array<Record<string, unknown>>;
+      };
+
+      const validCategories = new Set(['rest', 'errand', 'exercise', 'together', 'personal']);
+      const validTargets = new Set(['task', 'reminder', 'exercise', 'shared_date_plan']);
+      const fallbackDate = cleanDaysOff[0].date;
+
+      const sanitizedSuggestions = (Array.isArray(parsed.suggestions) ? parsed.suggestions : [])
+        .slice(0, 6)
+        .map((s, idx) => {
+          const date =
+            isValidIsoDateStr(s.date) && dayOffByDate.has(s.date) ? s.date : fallbackDate;
+          const dayCtx = dayOffByDate.get(date) ?? cleanDaysOff[0];
+          const durationMinutes = Math.max(
+            15,
+            Math.min(360, Math.round(Number(s.durationMinutes) || 45))
+          );
+
+          let category =
+            typeof s.category === 'string' && validCategories.has(s.category)
+              ? s.category
+              : 'personal';
+
+          let startMin = isValidHHMMStr(s.startTime) ? hhmmToMinutes(s.startTime) : 10 * 60 + 30;
+          // Enforce post-night recovery protection server-side: never place non-rest activity before 15:30
+          if (dayCtx.isPostNightRecovery && category !== 'rest' && startMin < 15 * 60 + 30) {
+            startMin = 16 * 60;
+          }
+          let endMin = isValidHHMMStr(s.endTime)
+            ? hhmmToMinutes(s.endTime)
+            : startMin + durationMinutes;
+          if (endMin <= startMin || endMin - startMin > 480) {
+            endMin = Math.min(23 * 60 + 55, startMin + durationMinutes);
+          }
+          const startTime = minutesToHHMM(startMin);
+          const endTime = minutesToHHMM(Math.max(startMin + 15, endMin));
+
+          // Only permit partner inclusion when the suggested interval ACTUALLY overlaps a shared free window
+          const fitsPartnerWindow =
+            partnerLinked &&
+            dayCtx.partnerTogetherWindows.some((w) => {
+              const ws = hhmmToMinutes(w.startTime);
+              const we = w.endTime <= w.startTime ? 24 * 60 : hhmmToMinutes(w.endTime);
+              const overlapStart = Math.max(startMin, ws);
+              const overlapEnd = Math.min(endMin, we);
+              return overlapEnd - overlapStart >= 15;
+            });
+
+          const includesPartner = fitsPartnerWindow && Boolean(s.includesPartner);
+          if (category === 'together' && !fitsPartnerWindow) category = 'personal';
+
+          let suggestedTarget =
+            typeof s.suggestedTarget === 'string' && validTargets.has(s.suggestedTarget)
+              ? s.suggestedTarget
+              : category === 'exercise'
+                ? 'exercise'
+                : includesPartner
+                  ? 'shared_date_plan'
+                  : 'reminder';
+          if (suggestedTarget === 'shared_date_plan' && !fitsPartnerWindow) {
+            suggestedTarget = 'reminder';
+          }
+
+          return {
+            id: `sug_${Date.now()}_${idx}`,
+            date,
+            startTime,
+            endTime,
+            durationMinutes,
+            title: sanitizePlainText(String(s.title || ''), 80, 'Day-off plan'),
+            category,
+            reason: sanitizePlainText(String(s.reason || ''), 180),
+            suggestedTarget,
+            includesPartner,
+          };
+        });
+
+      res.status(200).json({
+        summary: sanitizePlainText(
+          String(parsed.summary || ''),
+          260,
+          'Here are a few optional ideas that fit around your shifts.'
+        ),
+        cautionNote: sanitizePlainText(String(parsed.cautionNote || ''), 220),
+        suggestions: sanitizedSuggestions,
+        usage: quota.usage,
+      });
+    } catch (err) {
+      refundUserDayOffUsage(uid);
+      const msg = err instanceof Error ? err.message : 'Could not generate day-off suggestions right now.';
+      const status =
+        /PERMISSION_DENIED|API_KEY_INVALID/i.test(msg)
+          ? 502
+          : /RESOURCE_EXHAUSTED|429/i.test(msg)
+            ? 429
+            : 500;
+      res.status(status).json({
+        error:
+          status === 429
+            ? 'AI service is busy right now. Please wait a moment and try again.'
+            : msg,
+        usage: getUserDayOffUsage(uid),
+      });
+    }
+  });
+
   const httpServer = http.createServer(app);
 
   if (process.env.NODE_ENV !== 'production') {
@@ -824,10 +1368,19 @@ async function startServer() {
             next();
             return;
           }
-          const patched = transformed.code.replace(
-            'transport.connect(createHMRHandler(handleMessage));',
-            '/* HMR WebSocket disabled via DISABLE_HMR=true */'
-          );
+          const patched = transformed.code
+            .replace(
+              'transport.connect(createHMRHandler(handleMessage));',
+              '/* HMR WebSocket disabled via DISABLE_HMR=true */'
+            )
+            .replace(
+              'else throw new SendBeforeConnectError("send was called before connect");',
+              'else return; /* HMR disabled via DISABLE_HMR=true */'
+            )
+            .replace(
+              'else throw new SendBeforeConnectError("invoke was called before connect");',
+              'else return; /* HMR disabled via DISABLE_HMR=true */'
+            );
           res.type('application/javascript').send(patched);
         } catch (err) {
           next(err);

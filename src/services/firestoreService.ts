@@ -210,6 +210,21 @@ export async function updateUserAccount(
   }
 }
 
+export async function updateAiAssistantPreference(
+  uid: string,
+  enabled: boolean
+): Promise<void> {
+  const path = `users/${uid}`;
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      aiAssistantEnabled: Boolean(enabled),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
 export async function updatePartnerAvailability(
   uid: string,
   displayName: string,

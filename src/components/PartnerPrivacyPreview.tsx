@@ -375,6 +375,10 @@ export const PartnerPrivacyPreview: React.FC<Props> = ({
               <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
               <span>Learned roster codes (and screenshots are never stored)</span>
             </li>
+            <li className="flex items-center gap-2">
+              <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              <span>Insights &amp; optional day-off AI assistant preference</span>
+            </li>
           </ul>
         </div>
       </section>

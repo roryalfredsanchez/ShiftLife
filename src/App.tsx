@@ -9,6 +9,7 @@ import {
   where,
 } from 'firebase/firestore';
 import {
+  BarChart3,
   CalendarDays,
   Clock,
   HeartPulse,
@@ -69,6 +70,7 @@ import { TogetherView } from './components/TogetherView';
 import { WellbeingView } from './components/WellbeingView';
 import { MoneyView } from './components/MoneyView';
 import { LifeView } from './components/LifeView';
+import { InsightsView } from './components/InsightsView';
 import { AccountModal } from './components/AccountModal';
 import { QuickAddIrregularModal } from './components/QuickAddIrregularModal';
 import { RepeatingPatternModal } from './components/RepeatingPatternModal';
@@ -95,6 +97,7 @@ const DESKTOP_NAV_ITEMS: Array<{
   { id: 'life', label: 'My Life', shortLabel: 'Life', icon: ListTodo },
   { id: 'wellbeing', label: 'Wellbeing', shortLabel: 'Wellbeing', icon: HeartPulse },
   { id: 'hours', label: 'Hours', shortLabel: 'Hours', icon: Clock },
+  { id: 'insights', label: 'Insights', shortLabel: 'Insights', icon: BarChart3 },
   { id: 'together', label: 'Together', shortLabel: 'Together', icon: Users },
   { id: 'setup', label: 'Setup', shortLabel: 'Setup', icon: SlidersHorizontal },
 ];
@@ -1120,20 +1123,32 @@ export default function App() {
       <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
         {/* Crisp iPhone Top App Bar — solid safe-area cushion below Dynamic Island, ZERO blur clipping */}
         <header className="lg:hidden sticky top-0 z-30 pt-safe bg-[#F3F6FB] dark:bg-[#070D19] border-b border-slate-900/[0.08] dark:border-white/[0.08]">
-          <div className="h-[52px] px-4 flex items-center justify-between gap-2">
+          <div className="h-[52px] px-3 flex items-center justify-between gap-1">
             <button
               type="button"
               onClick={() => setSection('dashboard')}
-              className="tap-press flex items-center gap-2 min-h-[44px] cursor-pointer"
+              className="tap-press flex items-center gap-2 min-h-[44px] cursor-pointer shrink-0"
             >
               <img src="/icon.svg" alt="ShiftLife" className="w-6 h-6 rounded-lg shadow-xs" />
-              <span className="font-display text-[16px] font-bold tracking-tight whitespace-nowrap text-[#0F172A] dark:text-[#F1F4F8]">
+              <span className="hidden min-[380px]:inline font-display text-[15px] font-bold tracking-tight whitespace-nowrap text-[#0F172A] dark:text-[#F1F4F8]">
                 ShiftLife
               </span>
             </button>
 
-            <div className="flex items-center gap-0.5">
+            <div className="flex items-center gap-0">
               <PWAInstallButton compact />
+              <button
+                type="button"
+                onClick={() => setSection('insights')}
+                aria-label="Insights and day-off assistant"
+                className={`tap-press min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl cursor-pointer ${
+                  section === 'insights'
+                    ? 'bg-teal-500/18 text-teal-600 dark:text-teal-400'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-900/[0.05] dark:hover:bg-white/[0.06]'
+                }`}
+              >
+                <BarChart3 className="w-[19px] h-[19px]" strokeWidth={1.75} />
+              </button>
               <button
                 type="button"
                 onClick={() => setSection('wellbeing')}
@@ -1368,6 +1383,46 @@ export default function App() {
               leaveAllowance={leaveAllowance}
               overtimeLogs={overtimeLogs}
               isOnline={isOnline && !offlineFallbackActive}
+              onInspectDate={handleInspectDate}
+            />
+          )}
+
+          {section === 'insights' && (
+            <InsightsView
+              uid={effectiveUid}
+              isOnline={isOnline && !offlineFallbackActive}
+              aiAssistantEnabled={Boolean(account?.aiAssistantEnabled)}
+              homeTimeZone={homeTimeZone}
+              myAvailability={myAvailability}
+              shiftTypes={shiftTypes}
+              rotaConfig={rotaConfig}
+              rotaPatterns={rotaPatterns}
+              dayOverrides={dayOverrides}
+              manualShifts={manualShifts}
+              myPartnerShifts={shifts}
+              overtimeLogs={overtimeLogs}
+              sleepLogs={sleepLogs}
+              wellbeingCheckins={wellbeingCheckins}
+              exercisePlans={exercisePlans}
+              privateEvents={privateEvents}
+              sharedEvents={sharedEvents}
+              lifeTasks={lifeTasks}
+              habits={habits}
+              goals={goals}
+              projects={projects}
+              savingsGoals={savingsGoals}
+              partnership={partnership}
+              partnerDisplayName={partnerDisplayName}
+              partnerAvailability={partnerAvailability}
+              partnerShiftTypes={partnerShiftTypes}
+              partnerRotaConfig={partnerRotaConfig}
+              partnerRotaPatterns={partnerRotaPatterns}
+              partnerManualShifts={partnerManualShifts}
+              partnerShifts={partnerShifts}
+              partnerSharedEvents={partnerSharedEvents}
+              coupleIdeas={coupleIdeas}
+              sharedSavingsGoals={sharedSavingsGoals}
+              onNavigate={setSection}
               onInspectDate={handleInspectDate}
             />
           )}

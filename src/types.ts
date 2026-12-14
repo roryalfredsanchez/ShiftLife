@@ -29,7 +29,16 @@ export type DayOverrideType = 'swap' | 'sickness' | 'annual_leave' | 'overtime';
 export type DstTransitionType = 'none' | 'spring_forward' | 'autumn_fall_back';
 export type LiveShiftStatus = 'on_shift' | 'on_leave' | 'off';
 
-export type NavSection = 'dashboard' | 'calendar' | 'wellbeing' | 'hours' | 'money' | 'life' | 'setup' | 'together';
+export type NavSection =
+  | 'dashboard'
+  | 'calendar'
+  | 'wellbeing'
+  | 'hours'
+  | 'money'
+  | 'life'
+  | 'insights'
+  | 'setup'
+  | 'together';
 export type LeaveAllowanceUnit = 'days' | 'hours';
 export type OvertimeCompensation = 'paid' | 'toil';
 export type ExerciseActivityType = 'walk' | 'run' | 'gym' | 'yoga' | 'cycle' | 'swim' | 'home' | 'other';
@@ -247,6 +256,7 @@ export interface UserAccount {
   defaultHourlyRate: number;
   overtimeMultiplier: number;
   workPattern: string;
+  aiAssistantEnabled?: boolean;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -607,3 +617,33 @@ export interface SharedSavingsGoal {
   updatedAt?: Timestamp;
 }
 
+export type DayOffAssistantFocus = 'balanced' | 'rest_recovery' | 'errands_life' | 'together';
+export type DayOffSuggestionCategory = 'rest' | 'errand' | 'exercise' | 'together' | 'personal';
+export type DayOffSuggestionTarget = 'task' | 'reminder' | 'exercise' | 'shared_date_plan';
+
+export interface DayOffSuggestion {
+  id: string;
+  date: string;
+  startTime: string;
+  endTime: string;
+  durationMinutes: number;
+  title: string;
+  category: DayOffSuggestionCategory;
+  reason: string;
+  suggestedTarget: DayOffSuggestionTarget;
+  includesPartner: boolean;
+}
+
+export interface DayOffAssistantUsage {
+  usedToday: number;
+  dailyLimit: number;
+  remainingToday: number;
+  resetsAtUtc: string;
+}
+
+export interface DayOffAssistantResponse {
+  summary: string;
+  cautionNote: string;
+  suggestions: DayOffSuggestion[];
+  usage: DayOffAssistantUsage;
+}

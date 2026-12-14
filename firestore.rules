@@ -127,7 +127,8 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'uid', 'displayName', 'email', 'themePreference', 'currency',
-          'defaultHourlyRate', 'overtimeMultiplier', 'workPattern', 'createdAt', 'updatedAt'
+          'defaultHourlyRate', 'overtimeMultiplier', 'workPattern', 'aiAssistantEnabled',
+          'createdAt', 'updatedAt'
         ])
         && data.uid == uid
         && isValidId(data.uid)
@@ -138,6 +139,7 @@ service cloud.firestore {
         && data.defaultHourlyRate is number && data.defaultHourlyRate >= 0 && data.defaultHourlyRate <= 10000
         && data.overtimeMultiplier is number && data.overtimeMultiplier >= 1 && data.overtimeMultiplier <= 5
         && data.workPattern is string && data.workPattern.size() >= 1 && data.workPattern.size() <= 60
+        && (!('aiAssistantEnabled' in data) || data.aiAssistantEnabled is bool)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -921,7 +923,8 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'displayName', 'themePreference', 'currency',
-          'defaultHourlyRate', 'overtimeMultiplier', 'workPattern', 'updatedAt'
+          'defaultHourlyRate', 'overtimeMultiplier', 'workPattern',
+          'aiAssistantEnabled', 'updatedAt'
         ]);
       allow delete: if isVerifiedOwner(uid) && isValidId(uid);
 

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  BarChart3,
   CalendarPlus,
   Check,
   ChevronRight,
@@ -1229,6 +1230,33 @@ export const DashboardView: React.FC<Props> = ({
                   </div>
                   <div className="text-right text-xs font-medium text-violet-700 dark:text-violet-300">
                     Open hub
+                  </div>
+                </div>
+              </button>
+
+              {/* Card 7: Insights & Optional Day-Off Planner */}
+              <button
+                type="button"
+                onClick={() => onNavigate('insights')}
+                className="tap-press group sm:col-span-2 rounded-3xl border border-cyan-200/70 dark:border-cyan-400/20 bg-white/95 dark:bg-[#0F1A2E]/95 p-4.5 text-left transition hover:border-cyan-400/60 shadow-sm cursor-pointer"
+              >
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 shrink-0">
+                      <BarChart3 className="h-5 w-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                        Insights &amp; trends
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                        Hours, days off, sleep trends, overtime, time together &amp; optional day-off planner
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 text-xs font-medium text-cyan-700 dark:text-cyan-300 shrink-0">
+                    <span>Open</span>
+                    <ChevronRight className="h-4 w-4 text-slate-400 transition group-hover:translate-x-0.5" />
                   </div>
                 </div>
               </button>

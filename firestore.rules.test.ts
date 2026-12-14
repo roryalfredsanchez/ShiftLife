@@ -2574,6 +2574,79 @@ describe('ShiftLife Firestore Security Rules — Privacy & Isolation Suite', () 
     );
     expect(leftovers).toEqual([]);
   });
+
+  it('keeps optional aiAssistantEnabled strictly owner-only and type-checked on users/{uid}', () => {
+    linkAliceAndBob();
+
+    // Owner can toggle aiAssistantEnabled on/off
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}`, ALICE, {
+        aiAssistantEnabled: true,
+        updatedAt: now,
+      })
+    ).toBe(true);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}`, ALICE, {
+        aiAssistantEnabled: false,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Non-boolean value and shadow-field injection rejected
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}`, ALICE, {
+        aiAssistantEnabled: 'yes',
+        updatedAt: now,
+      })
+    ).toBe(false);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}`, ALICE, {
+        aiAssistantEnabled: true,
+        isAdmin: true,
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // Unverified email user cannot toggle aiAssistantEnabled
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}`, UNVERIFIED_ALICE, {
+        aiAssistantEnabled: true,
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // Linked partner and outsider CANNOT read, list, or toggle Alice's aiAssistantEnabled
+    expect(engine.canGet(`users/${ALICE.uid}`, BOB)).toBe(false);
+    expect(engine.canGet(`users/${ALICE.uid}`, CHARLIE)).toBe(false);
+    expect(engine.canList('users', ALICE)).toBe(false);
+    expect(engine.canList('users', BOB)).toBe(false);
+    expect(engine.canList('users', CHARLIE)).toBe(false);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}`, BOB, {
+        aiAssistantEnabled: true,
+        updatedAt: now,
+      })
+    ).toBe(false);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}`, CHARLIE, {
+        aiAssistantEnabled: true,
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // Unlinking immediately revokes Bob's partner-visible reads while Alice keeps her account
+    const pid = makePairId(ALICE.uid, BOB.uid);
+    expect(engine.canDelete(`partnerships/${pid}`, ALICE)).toBe(true);
+    expect(engine.canGet(`users/${ALICE.uid}/partnerAvailability/current`, BOB)).toBe(false);
+    expect(engine.canGet(`users/${ALICE.uid}/partnerShifts/shift_01`, BOB)).toBe(false);
+    expect(engine.canGet(`users/${ALICE.uid}/sharedEvents/se_01`, BOB)).toBe(false);
+
+    // Owner deleting account removes users/{uid} cleanly (including aiAssistantEnabled)
+    expect(engine.canDelete(`users/${ALICE.uid}`, ALICE)).toBe(true);
+    expect(engine.db.has(`users/${ALICE.uid}`)).toBe(false);
+  });
 });
+
+
 
 

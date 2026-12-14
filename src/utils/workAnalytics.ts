@@ -197,7 +197,8 @@ export function computeHoursSummaryForRange(params: {
     params.shiftTypes,
     params.dayOverrides,
     params.manualShifts,
-    params.rotaPatterns ?? []
+    params.rotaPatterns ?? [],
+    tz
   );
 
   // Index overtime logs by date inside the range
@@ -209,14 +210,29 @@ export function computeHoursSummaryForRange(params: {
     otLogsByDate.set(log.date, list);
   }
 
-  // Index non-off imported/crew partnerShifts by home start date inside the range
+  // Index non-off imported/crew partnerShifts by home start date inside the range,
+  // AND mark every calendar day covered by multi-day trips so away days are never counted as offDays.
   const importedMinutesByDate = new Map<string, { minutes: number; nightMinutes: number; count: number }>();
+  const tripBusyDates = new Set<string>();
   for (const ps of params.partnerShifts ?? []) {
     if (ps.shiftCategory === 'off') continue;
     const s = parseUtcOrLocalTimestamp(ps.startAt, tz);
     const e = parseUtcOrLocalTimestamp(ps.endAt, tz);
     if (Number.isNaN(s) || Number.isNaN(e) || e <= s) continue;
     const startIso = getIsoDateInTimeZone(s, tz);
+    const endIso = getIsoDateInTimeZone(e - 60_000, tz);
+    const isMultiDayTrip =
+      ps.kind === 'trip' || ps.isAwayFromHome || ps.shiftCategory === 'travel';
+
+    if (isMultiDayTrip && endIso >= params.startDate && startIso <= params.endDate) {
+      const clampedStart = startIso < params.startDate ? params.startDate : startIso;
+      const clampedEnd = endIso > params.endDate ? params.endDate : endIso;
+      const span = Math.min(60, diffDays(clampedStart, clampedEnd) + 1);
+      for (let i = 0; i < span; i++) {
+        tripBusyDates.add(addDays(clampedStart, i));
+      }
+    }
+
     if (startIso < params.startDate || startIso > params.endDate) continue;
     const mins = Math.round((e - s) / 60_000);
     const isNight = ps.shiftCategory === 'night' || /\bnight\b/i.test(ps.title);
@@ -357,7 +373,7 @@ export function computeHoursSummaryForRange(params: {
       sicknessDays += 1;
     }
 
-    if (dayHadWork) {
+    if (dayHadWork || tripBusyDates.has(day.date)) {
       workingDays += 1;
     } else {
       offDays += 1;
