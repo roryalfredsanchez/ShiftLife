@@ -1,8 +1,33 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
-  <rect width="512" height="512" rx="112" fill="#0F172A"/>
-  <circle cx="256" cy="256" r="156" stroke="#1E293B" stroke-width="28"/>
-  <path d="M 256 100 A 156 156 0 0 1 412 256" stroke="#F59E0B" stroke-width="28" stroke-linecap="round"/>
-  <path d="M 256 412 A 156 156 0 0 1 100 256" stroke="#38BDF8" stroke-width="28" stroke-linecap="round"/>
-  <circle cx="256" cy="256" r="32" fill="#F8FAFC"/>
-  <line x1="256" y1="256" x2="334" y2="178" stroke="#F8FAFC" stroke-width="20" stroke-linecap="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="ShiftLife">
+  <defs>
+    <linearGradient id="amberSchedule" x1="76" y1="126" x2="352" y2="282" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBF24" />
+      <stop offset="100%" stop-color="#F59E0B" />
+    </linearGradient>
+    <linearGradient id="tealSchedule" x1="160" y1="230" x2="436" y2="386" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2DD4BF" />
+      <stop offset="100%" stop-color="#0D9488" />
+    </linearGradient>
+    <linearGradient id="overlapGlow" x1="160" y1="230" x2="352" y2="282" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFBEB" />
+      <stop offset="100%" stop-color="#E6FFFA" />
+    </linearGradient>
+    <clipPath id="clipUpperSchedule">
+      <rect x="76" y="126" width="276" height="156" rx="78" />
+    </clipPath>
+  </defs>
+
+  <!-- Full-bleed solid midnight-navy background with square edges (no pre-rounded corners) -->
+  <rect x="0" y="0" width="512" height="512" fill="#070D19" />
+
+  <!-- Schedule A (Amber) -->
+  <rect x="76" y="126" width="276" height="156" rx="78" fill="url(#amberSchedule)" />
+
+  <!-- Schedule B (Teal) -->
+  <rect x="160" y="230" width="276" height="156" rx="78" fill="url(#tealSchedule)" />
+
+  <!-- Overlapping time-together intersection -->
+  <g clip-path="url(#clipUpperSchedule)">
+    <rect x="160" y="230" width="276" height="156" rx="78" fill="url(#overlapGlow)" />
+  </g>
 </svg>

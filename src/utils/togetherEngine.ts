@@ -2,6 +2,7 @@ import type {
   AvailabilityBuffers,
   DayOverride,
   ManualShift,
+  OvertimeLog,
   PartnerAvailability,
   PartnerShift,
   RotaConfig,
@@ -13,6 +14,7 @@ import type {
 } from '../types';
 import {
   addDays,
+  computeShiftInterval,
   DEFAULT_TIME_ZONE,
   diffDays,
   generateRotaRange,
@@ -69,6 +71,7 @@ export interface PersonScheduleInput {
   dayOverrides?: DayOverride[];
   manualShifts: ManualShift[];
   partnerShifts: PartnerShift[];
+  overtimeLogs?: OvertimeLog[];
   buffers: AvailabilityBuffers;
   homeTimeZone?: string;
 }
@@ -364,6 +367,38 @@ export function collectPersonBusyIntervals(
         : 'sky';
 
     pushWithBuffers(s, e, ps.title, color, isTrip, isNight, `ps_${ps.id}`);
+  }
+
+  // Timed OvertimeLog entries (with startTime + endTime) immediately count as busy work
+  // intervals with travel buffers and overnight recovery sleep.
+  const hhmmRe = /^([01]\d|2[0-3]):[0-5]\d$/;
+  const paddedEndIso = addDays(paddedStart, paddedCount);
+  for (const ot of schedule.overtimeLogs ?? []) {
+    if (!ot.date || ot.date < paddedStart || ot.date > paddedEndIso) continue;
+    if (!hhmmRe.test(ot.startTime) || !hhmmRe.test(ot.endTime)) continue;
+    try {
+      const interval = computeShiftInterval(ot.date, ot.startTime, ot.endTime, 0, personTz);
+      if (interval.endUtcMs <= interval.startUtcMs) continue;
+      const isNight = isNightDutyForRecovery(
+        interval.startUtcMs,
+        interval.endUtcMs,
+        personTz,
+        undefined,
+        ot.label,
+        false
+      );
+      pushWithBuffers(
+        interval.startUtcMs,
+        interval.endUtcMs,
+        ot.label || 'Overtime',
+        'violet',
+        false,
+        isNight,
+        `ot_${ot.id}`
+      );
+    } catch {
+      // Ignore malformed overtime timestamps
+    }
   }
 
   return intervals;
@@ -1075,6 +1110,204 @@ export function computeSwapTogetherImpact(params: {
     affectedDays,
     beforeNextTogether,
     afterNextTogether,
+  };
+}
+
+export interface OvertimeFreeTimeDayDiff {
+  date: string;
+  beforeFreeMinutes: number;
+  afterFreeMinutes: number;
+  deltaFreeMinutes: number;
+  beforeFreeWindows: SwapWindowSlice[];
+  afterFreeWindows: SwapWindowSlice[];
+}
+
+export interface OvertimeImpactPreview {
+  date: string;
+  myFreeBeforeTotalMinutes: number;
+  myFreeAfterTotalMinutes: number;
+  myFreeDeltaMinutes: number;
+  myFreeDayDiffs: OvertimeFreeTimeDayDiff[];
+  partnerImpact: SwapTogetherImpact | null;
+}
+
+/**
+ * Pure in-memory preview of how adding a timed overtime entry recalculates BOTH the
+ * user's own waking free time (07:00–23:00, including travel buffers and post-night sleep)
+ * AND mutual time together with a linked partner. Never mutates Firestore.
+ */
+export function computeOvertimeImpact(params: {
+  nowMs: number;
+  homeTimeZone: string;
+  mySchedule: PersonScheduleInput;
+  partnerSchedule: PersonScheduleInput | null;
+  candidateOvertime: OvertimeLog;
+}): OvertimeImpactPreview | null {
+  const tz = params.homeTimeZone || DEFAULT_TIME_ZONE;
+  const ot = params.candidateOvertime;
+  const hhmmRe = /^([01]\d|2[0-3]):[0-5]\d$/;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(ot.date) || !hhmmRe.test(ot.startTime) || !hhmmRe.test(ot.endTime)) {
+    return null;
+  }
+
+  const scanStart = addDays(ot.date, -1);
+  const spanDays = 4; // date-1, date, date+1, date+2 (captures overnight + post-night sleep)
+
+  const afterMySchedule: PersonScheduleInput = {
+    ...params.mySchedule,
+    overtimeLogs: [...(params.mySchedule.overtimeLogs ?? []).filter((x) => x.id !== ot.id), ot],
+  };
+
+  const myBeforeMerged = mergeSimpleIntervals(
+    collectPersonBusyIntervals(params.mySchedule, scanStart, spanDays)
+  );
+  const myAfterMerged = mergeSimpleIntervals(
+    collectPersonBusyIntervals(afterMySchedule, scanStart, spanDays)
+  );
+
+  const partnerMerged = params.partnerSchedule
+    ? mergeSimpleIntervals(collectPersonBusyIntervals(params.partnerSchedule, scanStart, spanDays))
+    : null;
+
+  const combinedBefore = partnerMerged
+    ? mergeSimpleIntervals([...myBeforeMerged, ...partnerMerged])
+    : null;
+  const combinedAfter = partnerMerged
+    ? mergeSimpleIntervals([...myAfterMerged, ...partnerMerged])
+    : null;
+
+  const toSlices = (
+    wakeStart: number,
+    wakeEnd: number,
+    busy: Array<{ start: number; end: number }>
+  ): SwapWindowSlice[] =>
+    subtractIntervals(wakeStart, wakeEnd, busy)
+      .map((sl) => ({
+        startTimeLabel: formatUtcInHomeTimeHHMM(sl.start, tz),
+        endTimeLabel: formatUtcInHomeTimeHHMM(sl.end, tz),
+        durationMinutes: Math.round((sl.end - sl.start) / MS_PER_MINUTE),
+      }))
+      .filter((sl) => sl.durationMinutes >= 15);
+
+  const myFreeDayDiffs: OvertimeFreeTimeDayDiff[] = [];
+  let myFreeBeforeTotalMinutes = 0;
+  let myFreeAfterTotalMinutes = 0;
+
+  const scannedDates: string[] = [];
+  const dayDiffs: SwapImpactDayDiff[] = [];
+  const gainedBothOffDates: string[] = [];
+  const lostBothOffDates: string[] = [];
+  let beforeTotalMinutes = 0;
+  let afterTotalMinutes = 0;
+
+  for (let i = 0; i < spanDays; i++) {
+    const dateIso = addDays(scanStart, i);
+    scannedDates.push(dateIso);
+
+    const wakeStart = resolveWallClockToUtcMs(dateIso, '07:00', tz, true);
+    const wakeEnd = resolveWallClockToUtcMs(dateIso, '23:00', tz, true);
+    const daytimeEnd = resolveWallClockToUtcMs(dateIso, '22:00', tz, true);
+
+    const myBeforeFree = toSlices(wakeStart, wakeEnd, myBeforeMerged);
+    const myAfterFree = toSlices(wakeStart, wakeEnd, myAfterMerged);
+    const beforeFreeMinutes = myBeforeFree.reduce((sum, w) => sum + w.durationMinutes, 0);
+    const afterFreeMinutes = myAfterFree.reduce((sum, w) => sum + w.durationMinutes, 0);
+    const deltaFreeMinutes = afterFreeMinutes - beforeFreeMinutes;
+
+    if (deltaFreeMinutes !== 0 || dateIso === ot.date) {
+      myFreeBeforeTotalMinutes += beforeFreeMinutes;
+      myFreeAfterTotalMinutes += afterFreeMinutes;
+      myFreeDayDiffs.push({
+        date: dateIso,
+        beforeFreeMinutes,
+        afterFreeMinutes,
+        deltaFreeMinutes,
+        beforeFreeWindows: myBeforeFree,
+        afterFreeWindows: myAfterFree,
+      });
+    }
+
+    if (partnerMerged && combinedBefore && combinedAfter) {
+      const partnerDayBusy = partnerMerged.filter((b) => b.end > wakeStart && b.start < daytimeEnd);
+      const myBeforeDayBusy = myBeforeMerged.filter((b) => b.end > wakeStart && b.start < daytimeEnd);
+      const myAfterDayBusy = myAfterMerged.filter((b) => b.end > wakeStart && b.start < daytimeEnd);
+
+      const beforeBothOff = myBeforeDayBusy.length === 0 && partnerDayBusy.length === 0;
+      const afterBothOff = myAfterDayBusy.length === 0 && partnerDayBusy.length === 0;
+      const becameBothOff = !beforeBothOff && afterBothOff;
+      const lostBothOff = beforeBothOff && !afterBothOff;
+
+      if (becameBothOff) gainedBothOffDates.push(dateIso);
+      if (lostBothOff) lostBothOffDates.push(dateIso);
+
+      const beforeWindows = toSlices(wakeStart, wakeEnd, combinedBefore).filter(
+        (sl) => sl.durationMinutes >= 30
+      );
+      const afterWindows = toSlices(wakeStart, wakeEnd, combinedAfter).filter(
+        (sl) => sl.durationMinutes >= 30
+      );
+      const beforeMinutes = beforeWindows.reduce((sum, w) => sum + w.durationMinutes, 0);
+      const afterMinutes = afterWindows.reduce((sum, w) => sum + w.durationMinutes, 0);
+      const deltaMinutes = afterMinutes - beforeMinutes;
+
+      beforeTotalMinutes += beforeMinutes;
+      afterTotalMinutes += afterMinutes;
+
+      dayDiffs.push({
+        date: dateIso,
+        beforeMinutes,
+        afterMinutes,
+        deltaMinutes,
+        beforeWindows,
+        afterWindows,
+        beforeBothOff,
+        afterBothOff,
+        becameBothOff,
+        lostBothOff,
+      });
+    }
+  }
+
+  let partnerImpact: SwapTogetherImpact | null = null;
+  if (params.partnerSchedule) {
+    const affectedDays = dayDiffs.filter(
+      (d) => d.deltaMinutes !== 0 || d.becameBothOff || d.lostBothOff || d.date === ot.date
+    );
+    const beforeNextTogether = computeNextTogetherWindowQuick(
+      params.nowMs,
+      tz,
+      params.mySchedule,
+      params.partnerSchedule,
+      30
+    );
+    const afterNextTogether = computeNextTogetherWindowQuick(
+      params.nowMs,
+      tz,
+      afterMySchedule,
+      params.partnerSchedule,
+      30
+    );
+    partnerImpact = {
+      scannedDates,
+      beforeTotalMinutes,
+      afterTotalMinutes,
+      deltaMinutes: afterTotalMinutes - beforeTotalMinutes,
+      gainedBothOffDates,
+      lostBothOffDates,
+      dayDiffs,
+      affectedDays,
+      beforeNextTogether,
+      afterNextTogether,
+    };
+  }
+
+  return {
+    date: ot.date,
+    myFreeBeforeTotalMinutes,
+    myFreeAfterTotalMinutes,
+    myFreeDeltaMinutes: myFreeAfterTotalMinutes - myFreeBeforeTotalMinutes,
+    myFreeDayDiffs,
+    partnerImpact,
   };
 }
 

@@ -17,6 +17,7 @@ import type {
   LifeTask,
   ManualShift,
   NavSection,
+  OvertimeLog,
   PartnerAvailability,
   PartnerShift,
   Partnership,
@@ -57,6 +58,7 @@ interface Props {
   dayOverrides: DayOverride[];
   manualShifts: ManualShift[];
   myPartnerShifts: PartnerShift[];
+  overtimeLogs?: OvertimeLog[];
   leaveAllowance: LeaveAllowanceConfig | null;
   leaveRequests: LeaveRequest[];
   trips: Trip[];
@@ -99,6 +101,7 @@ export const DashboardView: React.FC<Props> = ({
   dayOverrides,
   manualShifts,
   myPartnerShifts,
+  overtimeLogs = [],
   leaveAllowance,
   leaveRequests,
   trips,
@@ -175,6 +178,7 @@ export const DashboardView: React.FC<Props> = ({
         dayOverrides,
         manualShifts,
         partnerShifts: myPartnerShifts,
+        overtimeLogs,
         buffers: myBuffers,
         homeTimeZone: homeTz,
       },
@@ -200,6 +204,7 @@ export const DashboardView: React.FC<Props> = ({
     dayOverrides,
     manualShifts,
     myPartnerShifts,
+    overtimeLogs,
     myBuffers,
     partnerRotaConfig,
     partnerRotaPatterns,
@@ -223,6 +228,7 @@ export const DashboardView: React.FC<Props> = ({
         myDayOverrides: dayOverrides,
         myManualShifts: manualShifts,
         myPartnerShifts,
+        myOvertimeLogs: overtimeLogs,
         myBuffers,
         highlightShift: highlightShift
           ? {
@@ -249,6 +255,7 @@ export const DashboardView: React.FC<Props> = ({
       dayOverrides,
       manualShifts,
       myPartnerShifts,
+      overtimeLogs,
       myBuffers,
       highlightShift,
       partnership,

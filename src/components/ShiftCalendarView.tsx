@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
   CalendarPlus,
   Check,
   ChevronLeft,
@@ -12,6 +13,7 @@ import {
   Plus,
   RotateCcw,
   Trash2,
+  TrendingDown,
   Upload,
   X,
 } from 'lucide-react';
@@ -19,6 +21,8 @@ import type {
   DayOverride,
   DayOverrideType,
   ManualShift,
+  OvertimeCompensation,
+  OvertimeLog,
   PartnerAvailability,
   PartnerShift,
   ResolvedRotaDay,
@@ -28,11 +32,14 @@ import type {
   ShiftType,
 } from '../types';
 import {
+  clearCalendarMonth,
   deleteDayOverride,
   deleteManualShift,
+  deleteOvertimeLog,
   deletePartnerShiftOnly,
   saveDayOverride,
   saveManualShift,
+  saveOvertimeLog,
 } from '../services/firestoreService';
 import {
   computeShiftInterval,
@@ -48,12 +55,14 @@ import {
   resolveRotaDay,
 } from '../utils/rotaEngine';
 import {
+  computeOvertimeImpact,
   computeSwapTogetherImpact,
   extractAvailabilityBuffers,
   formatUtcInHomeDateTime,
   formatUtcInHomeTimeHHMM,
   parseUtcOrLocalTimestamp,
 } from '../utils/togetherEngine';
+import { formatSignedMinutes } from '../utils/workAnalytics';
 import { getShiftColorStyle, SHIFT_COLORS } from '../utils/shiftColors';
 import { SwapImpactPreviewCard } from './SwapImpactPreviewCard';
 
@@ -65,6 +74,7 @@ interface Props {
   dayOverrides: DayOverride[];
   manualShifts: ManualShift[];
   myPartnerShifts?: PartnerShift[];
+  overtimeLogs?: OvertimeLog[];
   homeTimeZone?: string;
   hasPartner?: boolean;
   partnerDisplayName?: string | null;
@@ -130,6 +140,17 @@ function formatFullDate(iso: string): string {
   }).format(new Date(Date.UTC(y, m - 1, d)));
 }
 
+const QUICK_OT_HOURS = [1, 2, 3, 4, 6, 8, 12];
+
+function addMinutesToHHMM(startHHMM: string, addMinutes: number): string {
+  const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(startHHMM);
+  if (!m) return '17:00';
+  const total = ((Number(m[1]) * 60 + Number(m[2]) + addMinutes) % 1440 + 1440) % 1440;
+  const h = Math.floor(total / 60);
+  const min = total % 60;
+  return `${String(h).padStart(2, '0')}:${String(min).padStart(2, '0')}`;
+}
+
 export const ShiftCalendarView: React.FC<Props> = ({
   uid,
   shiftTypes,
@@ -138,6 +159,7 @@ export const ShiftCalendarView: React.FC<Props> = ({
   dayOverrides,
   manualShifts,
   myPartnerShifts = [],
+  overtimeLogs = [],
   homeTimeZone,
   hasPartner = false,
   partnerDisplayName = null,
@@ -169,7 +191,17 @@ export const ShiftCalendarView: React.FC<Props> = ({
 
   const [monthIdx, setMonthIdx] = useState<number>(3);
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
-  const [sheetTab, setSheetTab] = useState<'manual' | 'override'>('manual');
+  const [sheetTab, setSheetTab] = useState<'manual' | 'overtime' | 'override'>('manual');
+
+  // --- Clear Month modal state ---
+  const [showClearMonthModal, setShowClearMonthModal] = useState(false);
+  const [clearIncludeManual, setClearIncludeManual] = useState(true);
+  const [clearIncludeImported, setClearIncludeImported] = useState(true);
+  const [clearIncludeOverrides, setClearIncludeOverrides] = useState(true);
+  const [clearIncludeOvertime, setClearIncludeOvertime] = useState(false);
+  const [clearingMonth, setClearingMonth] = useState(false);
+  const [clearMonthError, setClearMonthError] = useState<string | null>(null);
+  const [clearMonthNotice, setClearMonthNotice] = useState<string | null>(null);
 
   // --- Manual / One-Off shift form inside Day Sheet ---
   const [editingManualId, setEditingManualId] = useState<string | null>(null);
@@ -181,6 +213,15 @@ export const ShiftCalendarView: React.FC<Props> = ({
   const [msColor, setMsColor] = useState<ShiftColor>('sky');
   const [savingMs, setSavingMs] = useState(false);
   const [msError, setMsError] = useState<string | null>(null);
+
+  // --- Overtime hours adder form inside Day Sheet ---
+  const [otStartTime, setOtStartTime] = useState('17:00');
+  const [otEndTime, setOtEndTime] = useState('19:00');
+  const [otLabel, setOtLabel] = useState('Overtime');
+  const [otCompensation, setOtCompensation] = useState<OvertimeCompensation>('paid');
+  const [otNote, setOtNote] = useState('');
+  const [savingOt, setSavingOt] = useState(false);
+  const [otError, setOtError] = useState<string | null>(null);
 
   // --- Override form inside Day Sheet ---
   const [ovType, setOvType] = useState<DayOverrideType>('annual_leave');
@@ -257,20 +298,75 @@ export const ShiftCalendarView: React.FC<Props> = ({
     return { leadingBlanks, days };
   }, [activeMonth, rotaConfig, typesMap, overridesMap, manualMap, rotaPatterns, timeZone]);
 
+  const overtimeByDate = useMemo(() => {
+    const map: Record<string, OvertimeLog[]> = {};
+    for (const ot of overtimeLogs) {
+      if (!ot.date) continue;
+      if (!map[ot.date]) map[ot.date] = [];
+      map[ot.date].push(ot);
+    }
+    return map;
+  }, [overtimeLogs]);
+
+  const monthClearable = useMemo(() => {
+    const prefix = `${activeMonth.key}-`;
+    const manualShiftIds = manualShifts
+      .filter((m) => m.date.startsWith(prefix))
+      .map((m) => m.id);
+    const partnerShiftIds = myPartnerShifts
+      .filter((ps) => {
+        const s = parseUtcOrLocalTimestamp(ps.startAt, timeZone);
+        if (Number.isNaN(s)) return false;
+        return getIsoDateInTimeZone(s, timeZone).startsWith(prefix);
+      })
+      .map((ps) => ps.id);
+    const overrideDates = dayOverrides
+      .filter((ov) => ov.date.startsWith(prefix))
+      .map((ov) => ov.date);
+    const overtimeLogIds = overtimeLogs
+      .filter((ot) => ot.date.startsWith(prefix))
+      .map((ot) => ot.id);
+    return {
+      manualShiftIds,
+      partnerShiftIds,
+      overrideDates,
+      overtimeLogIds,
+      total:
+        manualShiftIds.length +
+        partnerShiftIds.length +
+        overrideDates.length +
+        overtimeLogIds.length,
+    };
+  }, [activeMonth.key, manualShifts, myPartnerShifts, dayOverrides, overtimeLogs, timeZone]);
+
   const monthStats = useMemo(() => {
     let shiftCount = 0;
     let offCount = 0;
     let paidMinutes = 0;
     let manualCount = 0;
     let clashDays = 0;
+    let overtimeMinutes = 0;
+    let overtimeCount = 0;
     let dstNote: string | null = null;
 
     for (const d of calendarGrid.days) {
-      if (d.shifts.length === 0) {
+      const dayOtLogs = overtimeByDate[d.date] ?? [];
+      const dayImp = importedByDate[d.date] ?? [];
+      if (d.shifts.length === 0 && dayImp.length === 0 && dayOtLogs.length === 0) {
         offCount++;
       } else {
         shiftCount += d.shifts.length;
         paidMinutes += d.paidMinutes;
+      }
+      for (const sh of d.shifts) {
+        if (sh.isOvertime) {
+          overtimeMinutes += sh.paidMinutes;
+          overtimeCount += 1;
+        }
+      }
+      for (const ot of dayOtLogs) {
+        overtimeMinutes += ot.minutes;
+        overtimeCount += 1;
       }
       manualCount += d.manualShiftCount;
       if (d.hasClashes) clashDays++;
@@ -281,8 +377,17 @@ export const ShiftCalendarView: React.FC<Props> = ({
         dstNote = `Clocks back on ${Number(d.date.split('-')[2])} ${activeMonth.label.split(' ')[0]}`;
       }
     }
-    return { shiftCount, offCount, paidMinutes, manualCount, clashDays, dstNote };
-  }, [calendarGrid.days, timeZone, activeMonth.label]);
+    return {
+      shiftCount,
+      offCount,
+      paidMinutes,
+      manualCount,
+      clashDays,
+      overtimeMinutes,
+      overtimeCount,
+      dstNote,
+    };
+  }, [calendarGrid.days, overtimeByDate, importedByDate, timeZone, activeMonth.label]);
 
   const selectedDay = useMemo(() => {
     if (!selectedDate) return null;
@@ -319,6 +424,30 @@ export const ShiftCalendarView: React.FC<Props> = ({
     setMsColor(firstWorking?.color || 'sky');
     setMsError(null);
 
+    // Smart default for Overtime adder: start right after the last shift on this day, or 09:00 if off
+    const dayResolved = resolveRotaDay(
+      selectedDate,
+      rotaConfig,
+      typesMap,
+      overridesMap,
+      manualMap,
+      rotaPatterns,
+      timeZone
+    );
+    const lastShiftEnd =
+      dayResolved.shifts.length > 0
+        ? dayResolved.shifts[dayResolved.shifts.length - 1].endTime
+        : null;
+    const defaultOtStart = lastShiftEnd && /^([01]\d|2[0-3]):[0-5]\d$/.test(lastShiftEnd)
+      ? lastShiftEnd
+      : '09:00';
+    setOtStartTime(defaultOtStart);
+    setOtEndTime(addMinutesToHHMM(defaultOtStart, lastShiftEnd ? 120 : 240));
+    setOtLabel('Overtime');
+    setOtCompensation('paid');
+    setOtNote('');
+    setOtError(null);
+
     const existingOv = overridesMap[selectedDate];
     setOvError(null);
     if (existingOv) {
@@ -339,7 +468,17 @@ export const ShiftCalendarView: React.FC<Props> = ({
       setOvNote('');
     }
     setSheetTab('manual');
-  }, [selectedDate, overridesMap, workingTemplates, hasAnyPattern]);
+  }, [
+    selectedDate,
+    overridesMap,
+    workingTemplates,
+    hasAnyPattern,
+    rotaConfig,
+    rotaPatterns,
+    typesMap,
+    manualMap,
+    timeZone,
+  ]);
 
   const startEditingManual = (ms: ManualShift) => {
     setEditingManualId(ms.id);
@@ -454,12 +593,17 @@ export const ShiftCalendarView: React.FC<Props> = ({
     [partnerAvailability]
   );
 
-  // Live in-memory swap impact preview on time together (saves NOTHING until user clicks Save swap)
+  // Live in-memory swap or overtime-override impact preview on time together (saves NOTHING until user clicks Save)
   const swapTogetherImpact = useMemo(() => {
-    if (!hasPartner || !selectedDate || sheetTab !== 'override' || ovType !== 'swap') {
+    if (
+      !hasPartner ||
+      !selectedDate ||
+      sheetTab !== 'override' ||
+      (ovType !== 'swap' && ovType !== 'overtime')
+    ) {
       return null;
     }
-    const isSwappedToOff = Boolean(ovShiftTypeId && typesMap[ovShiftTypeId]?.isOff);
+    const isSwappedToOff = ovType === 'swap' && Boolean(ovShiftTypeId && typesMap[ovShiftTypeId]?.isOff);
     if (!isSwappedToOff && (!ovStartTime || !ovEndTime)) {
       return null;
     }
@@ -467,7 +611,7 @@ export const ShiftCalendarView: React.FC<Props> = ({
       id: selectedDate,
       ownerId: uid,
       date: selectedDate,
-      overrideType: 'swap',
+      overrideType: ovType,
       shiftTypeId: ovShiftTypeId,
       customLabel: ovCustomLabel.trim(),
       startTime: isSwappedToOff ? '' : ovStartTime,
@@ -485,6 +629,7 @@ export const ShiftCalendarView: React.FC<Props> = ({
         dayOverrides,
         manualShifts,
         partnerShifts: myPartnerShifts,
+        overtimeLogs,
         buffers: myBuffers,
         homeTimeZone: timeZone,
       },
@@ -519,6 +664,7 @@ export const ShiftCalendarView: React.FC<Props> = ({
     dayOverrides,
     manualShifts,
     myPartnerShifts,
+    overtimeLogs,
     myBuffers,
     partnerRotaConfig,
     partnerRotaPatterns,
@@ -528,6 +674,166 @@ export const ShiftCalendarView: React.FC<Props> = ({
     partnerBuffers,
     partnerAvailability?.homeTimeZone,
   ]);
+
+  // Live interval + free-time & partner impact preview for the Day-Sheet Overtime Adder
+  const overtimeIntervalPreview = useMemo(() => {
+    if (!selectedDate || !otStartTime || !otEndTime) return null;
+    try {
+      return computeShiftInterval(selectedDate, otStartTime, otEndTime, 0, timeZone);
+    } catch {
+      return null;
+    }
+  }, [selectedDate, otStartTime, otEndTime, timeZone]);
+
+  const overtimeImpact = useMemo(() => {
+    if (!selectedDate || sheetTab !== 'overtime' || !overtimeIntervalPreview) return null;
+    if (overtimeIntervalPreview.paidMinutes <= 0) return null;
+    const candidateOvertime: OvertimeLog = {
+      id: '__preview_ot__',
+      ownerId: uid,
+      date: selectedDate,
+      label: otLabel.trim() || 'Overtime',
+      startTime: otStartTime,
+      endTime: otEndTime,
+      minutes: overtimeIntervalPreview.paidMinutes,
+      multiplier: 1.5,
+      compensation: otCompensation,
+      note: otNote.trim(),
+    };
+    return computeOvertimeImpact({
+      nowMs: Date.now(),
+      homeTimeZone: timeZone,
+      mySchedule: {
+        rotaConfig,
+        rotaPatterns,
+        shiftTypes,
+        dayOverrides,
+        manualShifts,
+        partnerShifts: myPartnerShifts,
+        overtimeLogs,
+        buffers: myBuffers,
+        homeTimeZone: timeZone,
+      },
+      partnerSchedule: hasPartner
+        ? {
+            rotaConfig: partnerRotaConfig,
+            rotaPatterns: partnerRotaPatterns,
+            shiftTypes: partnerShiftTypes,
+            manualShifts: partnerManualShifts,
+            partnerShifts,
+            buffers: partnerBuffers,
+            homeTimeZone:
+              partnerAvailability?.homeTimeZone || partnerRotaConfig?.timeZone || timeZone,
+          }
+        : null,
+      candidateOvertime,
+    });
+  }, [
+    selectedDate,
+    sheetTab,
+    overtimeIntervalPreview,
+    uid,
+    otLabel,
+    otStartTime,
+    otEndTime,
+    otCompensation,
+    otNote,
+    timeZone,
+    rotaConfig,
+    rotaPatterns,
+    shiftTypes,
+    dayOverrides,
+    manualShifts,
+    myPartnerShifts,
+    overtimeLogs,
+    myBuffers,
+    hasPartner,
+    partnerRotaConfig,
+    partnerRotaPatterns,
+    partnerShiftTypes,
+    partnerManualShifts,
+    partnerShifts,
+    partnerBuffers,
+    partnerAvailability?.homeTimeZone,
+  ]);
+
+  const handleSaveOvertime = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedDate || !isOnline || !overtimeIntervalPreview) return;
+    if (overtimeIntervalPreview.paidMinutes <= 0) {
+      setOtError('End time must be after start time.');
+      return;
+    }
+    setSavingOt(true);
+    setOtError(null);
+    try {
+      await saveOvertimeLog(uid, {
+        date: selectedDate,
+        label: otLabel.trim() || 'Overtime',
+        startTime: otStartTime,
+        endTime: otEndTime,
+        minutes: overtimeIntervalPreview.paidMinutes,
+        multiplier: 1.5,
+        compensation: otCompensation,
+        note: otNote.trim(),
+      });
+      setOtNote('');
+    } catch (err) {
+      setOtError(err instanceof Error ? err.message : 'Unable to save overtime.');
+    } finally {
+      setSavingOt(false);
+    }
+  };
+
+  const handleDeleteOvertime = async (logId: string) => {
+    if (!isOnline) return;
+    await deleteOvertimeLog(uid, logId);
+  };
+
+  const handleOpenClearMonth = () => {
+    setClearIncludeManual(monthClearable.manualShiftIds.length > 0);
+    setClearIncludeImported(monthClearable.partnerShiftIds.length > 0);
+    setClearIncludeOverrides(monthClearable.overrideDates.length > 0);
+    setClearIncludeOvertime(monthClearable.overtimeLogIds.length > 0);
+    setClearMonthError(null);
+    setShowClearMonthModal(true);
+  };
+
+  const handleConfirmClearMonth = async () => {
+    if (!isOnline) return;
+    const manualShiftIds = clearIncludeManual ? monthClearable.manualShiftIds : [];
+    const partnerShiftIds = clearIncludeImported ? monthClearable.partnerShiftIds : [];
+    const overrideDates = clearIncludeOverrides ? monthClearable.overrideDates : [];
+    const overtimeLogIds = clearIncludeOvertime ? monthClearable.overtimeLogIds : [];
+    const total =
+      manualShiftIds.length +
+      partnerShiftIds.length +
+      overrideDates.length +
+      overtimeLogIds.length;
+    if (total === 0) {
+      setClearMonthError('Select at least one item type to clear.');
+      return;
+    }
+    setClearingMonth(true);
+    setClearMonthError(null);
+    try {
+      const removed = await clearCalendarMonth(uid, {
+        manualShiftIds,
+        partnerShiftIds,
+        overrideDates,
+        overtimeLogIds,
+      });
+      setShowClearMonthModal(false);
+      setSelectedDate(null);
+      setClearMonthNotice(
+        `Cleared ${removed} ${removed === 1 ? 'entry' : 'entries'} from ${activeMonth.label}.`
+      );
+    } catch (err) {
+      setClearMonthError(err instanceof Error ? err.message : 'Unable to clear month.');
+    } finally {
+      setClearingMonth(false);
+    }
+  };
 
   const handleSaveOverride = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -571,6 +877,7 @@ export const ShiftCalendarView: React.FC<Props> = ({
   };
 
   const selectedDayManualDocs = selectedDate ? manualMap[selectedDate] ?? [] : [];
+  const selectedDayOvertimeDocs = selectedDate ? overtimeByDate[selectedDate] ?? [] : [];
 
   return (
     <div className="space-y-5">
@@ -651,10 +958,38 @@ export const ShiftCalendarView: React.FC<Props> = ({
               Today
             </button>
           )}
+
+          {monthClearable.total > 0 && (
+            <button
+              type="button"
+              disabled={!isOnline}
+              onClick={handleOpenClearMonth}
+              className="min-h-[44px] px-3.5 rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#111726] text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 hover:border-rose-500/35 hover:bg-rose-500/[0.06] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Clear month</span>
+            </button>
+          )}
         </div>
       </div>
 
-      {/* Monthly Summary Readout */}
+      {clearMonthNotice && (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-3 rounded-2xl border border-teal-500/30 bg-teal-500/10 px-4 py-2.5 text-xs sm:text-sm text-teal-800 dark:text-teal-200"
+        >
+          <span>{clearMonthNotice}</span>
+          <button
+            type="button"
+            onClick={() => setClearMonthNotice(null)}
+            className="text-xs font-semibold opacity-75 hover:opacity-100 cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* Monthly Summary Readout + Overtime Counter */}
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs sm:text-sm text-slate-600 dark:text-slate-300 px-0.5">
         <span className="font-mono-tabular font-bold text-slate-900 dark:text-slate-50">
           {monthStats.shiftCount} {monthStats.shiftCount === 1 ? 'shift' : 'shifts'}
@@ -663,6 +998,29 @@ export const ShiftCalendarView: React.FC<Props> = ({
         <span className="font-mono-tabular font-bold text-slate-900 dark:text-slate-50">
           {formatMinutesAsHours(monthStats.paidMinutes)} paid
         </span>
+        <span className="text-slate-300 dark:text-slate-700">·</span>
+        <button
+          type="button"
+          onClick={() => {
+            const target = todayIso.startsWith(`${activeMonth.key}-`)
+              ? todayIso
+              : `${activeMonth.key}-01`;
+            setSelectedDate(target);
+            window.setTimeout(() => setSheetTab('overtime'), 0);
+          }}
+          className={`font-mono-tabular inline-flex items-center gap-1 hover:underline cursor-pointer ${
+            monthStats.overtimeMinutes > 0
+              ? 'font-bold text-violet-700 dark:text-violet-300'
+              : 'font-medium text-slate-500 dark:text-slate-400'
+          }`}
+          title="Tap to add overtime hours"
+        >
+          <span>
+            {monthStats.overtimeMinutes > 0
+              ? `+${formatMinutesAsHours(monthStats.overtimeMinutes)} overtime`
+              : '0h overtime'}
+          </span>
+        </button>
         <span className="text-slate-300 dark:text-slate-700">·</span>
         <span className="font-mono-tabular">{monthStats.offCount} days off</span>
         {monthStats.manualCount > 0 && (
@@ -717,6 +1075,8 @@ export const ShiftCalendarView: React.FC<Props> = ({
             const dayNum = Number(day.date.split('-')[2]);
             const calDst = getCalendarDateDstTransition(day.date, timeZone);
             const dayImported = importedByDate[day.date] ?? [];
+            const dayOvertime = overtimeByDate[day.date] ?? [];
+            const dayOtMinutes = dayOvertime.reduce((sum, ot) => sum + ot.minutes, 0);
             const totalItems = day.shifts.length + dayImported.length;
             const hasMulti = totalItems > 1;
 
@@ -750,22 +1110,30 @@ export const ShiftCalendarView: React.FC<Props> = ({
                         className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-rose-600 dark:text-rose-400"
                       />
                     )}
-                    {!day.hasClashes && (day.isOverridden || day.manualShiftCount > 0 || dayImported.length > 0) && (
-                      <span
-                        title={
-                          dayImported.length > 0
-                            ? `${dayImported.length} imported duty/trip`
-                            : day.manualShiftCount > 0
-                              ? `${day.manualShiftCount} manual shift(s)`
-                              : `Overridden: ${day.overrideType}`
-                        }
-                        className={`w-1.5 h-1.5 rounded-full ${
-                          dayImported.length > 0
-                            ? 'bg-teal-500 dark:bg-teal-400'
-                            : 'bg-amber-500 dark:bg-amber-400'
-                        }`}
-                      />
-                    )}
+                    {!day.hasClashes &&
+                      (day.isOverridden ||
+                        day.manualShiftCount > 0 ||
+                        dayImported.length > 0 ||
+                        dayOvertime.length > 0) && (
+                        <span
+                          title={
+                            dayOvertime.length > 0
+                              ? `+${formatMinutesAsHours(dayOtMinutes)} overtime`
+                              : dayImported.length > 0
+                                ? `${dayImported.length} imported duty/trip`
+                                : day.manualShiftCount > 0
+                                  ? `${day.manualShiftCount} manual shift(s)`
+                                  : `Overridden: ${day.overrideType}`
+                          }
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            dayOvertime.length > 0
+                              ? 'bg-violet-500 dark:bg-violet-400'
+                              : dayImported.length > 0
+                                ? 'bg-teal-500 dark:bg-teal-400'
+                                : 'bg-amber-500 dark:bg-amber-400'
+                          }`}
+                        />
+                      )}
                     {(day.dstDeltaMinutes !== 0 || calDst !== 'none') && (
                       <span
                         title="Clock change (DST)"
@@ -840,7 +1208,7 @@ export const ShiftCalendarView: React.FC<Props> = ({
                         })()}
                       </p>
                     </>
-                  ) : (
+                  ) : dayOtMinutes > 0 ? null : (
                     <>
                       <p
                         className={`text-[10px] sm:text-xs font-semibold truncate leading-tight ${style.codeText}`}
@@ -853,6 +1221,11 @@ export const ShiftCalendarView: React.FC<Props> = ({
                         </p>
                       )}
                     </>
+                  )}
+                  {dayOtMinutes > 0 && (
+                    <p className="text-[9px] sm:text-[10px] font-bold font-mono-tabular text-violet-700 dark:text-violet-300 truncate leading-tight">
+                      +{formatMinutesAsHours(dayOtMinutes)} OT
+                    </p>
                   )}
                 </div>
               </button>
@@ -1076,33 +1449,91 @@ export const ShiftCalendarView: React.FC<Props> = ({
               )}
             </div>
 
+            {/* Logged Overtime on This Date */}
+            {selectedDayOvertimeDocs.length > 0 && (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-violet-700 dark:text-violet-300">
+                    Overtime logged ({selectedDayOvertimeDocs.length})
+                  </span>
+                  <span className="font-mono-tabular font-semibold text-violet-700 dark:text-violet-300">
+                    +
+                    {formatMinutesAsHours(
+                      selectedDayOvertimeDocs.reduce((sum, ot) => sum + ot.minutes, 0)
+                    )}
+                  </span>
+                </div>
+                <div className="space-y-2">
+                  {selectedDayOvertimeDocs.map((ot) => (
+                    <div
+                      key={ot.id}
+                      className="rounded-2xl border border-violet-500/30 bg-violet-500/[0.08] p-3.5 flex items-center justify-between gap-2.5"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="w-2 h-2 rounded-full shrink-0 bg-violet-500" />
+                          <span className="text-sm font-bold text-slate-900 dark:text-slate-100 truncate">
+                            {ot.label || 'Overtime'}
+                          </span>
+                          <span className="text-xs text-slate-500 dark:text-slate-400">
+                            · {ot.compensation === 'toil' ? 'TOIL' : 'Paid'}
+                          </span>
+                        </div>
+                        <p className="text-xs font-mono-tabular text-slate-600 dark:text-slate-300 mt-1">
+                          {ot.startTime && ot.endTime ? `${ot.startTime}–${ot.endTime} · ` : ''}
+                          +{formatMinutesAsHours(ot.minutes)}
+                          {ot.note ? ` · ${ot.note}` : ''}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={!isOnline}
+                        onClick={() => void handleDeleteOvertime(ot.id)}
+                        aria-label={`Delete ${ot.label || 'overtime'}`}
+                        className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer disabled:opacity-40 shrink-0"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {/* Action Mode Switcher inside Day Sheet */}
-            <div className="grid grid-cols-2 gap-2 pt-1">
+            <div className="grid grid-cols-3 gap-1.5 pt-1">
               <button
                 type="button"
                 onClick={() => setSheetTab('manual')}
-                className={`min-h-[44px] rounded-2xl text-xs font-bold border transition-colors cursor-pointer ${
+                className={`min-h-[44px] rounded-2xl text-xs font-bold border transition-colors cursor-pointer px-2 ${
                   sheetTab === 'manual'
                     ? 'bg-amber-500 text-slate-950 border-transparent'
                     : 'border-slate-200 dark:border-white/[0.1] text-slate-600 dark:text-slate-300'
                 }`}
               >
-                {editingManualId
-                  ? 'Edit shift'
-                  : selectedDay.shifts.length > 0
-                    ? 'Add another shift'
-                    : 'Add one-off shift'}
+                {editingManualId ? 'Edit shift' : 'Add shift'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setSheetTab('overtime')}
+                className={`min-h-[44px] rounded-2xl text-xs font-bold border transition-colors cursor-pointer px-2 ${
+                  sheetTab === 'overtime'
+                    ? 'bg-violet-500 text-white border-transparent'
+                    : 'border-slate-200 dark:border-white/[0.1] text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                + Overtime
               </button>
               <button
                 type="button"
                 onClick={() => setSheetTab('override')}
-                className={`min-h-[44px] rounded-2xl text-xs font-bold border transition-colors cursor-pointer ${
+                className={`min-h-[44px] rounded-2xl text-xs font-bold border transition-colors cursor-pointer px-2 ${
                   sheetTab === 'override'
                     ? 'bg-amber-500 text-slate-950 border-transparent'
                     : 'border-slate-200 dark:border-white/[0.1] text-slate-600 dark:text-slate-300'
                 }`}
               >
-                Leave / pattern override
+                Swap / Leave
               </button>
             </div>
 
@@ -1297,6 +1728,198 @@ export const ShiftCalendarView: React.FC<Props> = ({
                   </button>
                 </div>
               </form>
+            ) : sheetTab === 'overtime' ? (
+              <form onSubmit={(e) => void handleSaveOvertime(e)} className="space-y-4">
+                <div>
+                  <p className="text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5">
+                    Quick add hours
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {QUICK_OT_HOURS.map((hrs) => {
+                      const active =
+                        overtimeIntervalPreview &&
+                        overtimeIntervalPreview.paidMinutes === hrs * 60;
+                      return (
+                        <button
+                          key={hrs}
+                          type="button"
+                          onClick={() => setOtEndTime(addMinutesToHHMM(otStartTime, hrs * 60))}
+                          className={`min-h-[38px] px-3 rounded-xl border text-xs font-mono-tabular font-bold transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-violet-500 text-white border-transparent'
+                              : 'border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] text-slate-700 dark:text-slate-200 hover:border-violet-500/40'
+                          }`}
+                        >
+                          +{hrs}h
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                      Start
+                    </label>
+                    <input
+                      type="time"
+                      required
+                      value={otStartTime}
+                      onChange={(e) => setOtStartTime(e.target.value)}
+                      className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                      End
+                    </label>
+                    <input
+                      type="time"
+                      required
+                      value={otEndTime}
+                      onChange={(e) => setOtEndTime(e.target.value)}
+                      className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                </div>
+
+                {overtimeIntervalPreview && (
+                  <div className="rounded-xl bg-slate-50 dark:bg-[#0B0F1A] border border-slate-200 dark:border-white/[0.08] px-3 py-2 text-xs font-mono-tabular text-slate-600 dark:text-slate-300 flex items-center gap-2">
+                    <Clock className="w-3.5 h-3.5 text-violet-500 shrink-0" />
+                    <span>
+                      +{formatMinutesAsHours(overtimeIntervalPreview.paidMinutes)} overtime
+                      {overtimeIntervalPreview.crossesMidnight ? ' · Overnight (+1d)' : ''}
+                      {overtimeIntervalPreview.dstDeltaMinutes !== 0
+                        ? ` · DST ${overtimeIntervalPreview.dstDeltaMinutes > 0 ? `+${formatMinutesAsHours(overtimeIntervalPreview.dstDeltaMinutes)}` : `-${formatMinutesAsHours(Math.abs(overtimeIntervalPreview.dstDeltaMinutes))}`}`
+                        : ''}
+                    </span>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                      Label
+                    </label>
+                    <input
+                      maxLength={60}
+                      value={otLabel}
+                      onChange={(e) => setOtLabel(e.target.value)}
+                      placeholder="Overtime"
+                      className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                      Type
+                    </label>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {(
+                        [
+                          { id: 'paid', label: 'Paid' },
+                          { id: 'toil', label: 'TOIL' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setOtCompensation(opt.id)}
+                          className={`min-h-[44px] rounded-xl border text-xs font-bold cursor-pointer ${
+                            otCompensation === opt.id
+                              ? 'bg-violet-500 text-white border-transparent'
+                              : 'border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                    Private note (optional)
+                  </label>
+                  <input
+                    maxLength={400}
+                    value={otNote}
+                    onChange={(e) => setOtNote(e.target.value)}
+                    placeholder="Only visible to you"
+                    className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3.5 text-sm text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+
+                {/* Live Free-Time Recalculation Preview (works solo & partnered) */}
+                {overtimeImpact && (
+                  <div className="rounded-2xl border border-slate-900/[0.08] dark:border-white/[0.08] bg-slate-50/80 dark:bg-[#0B1220]/80 p-3.5 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-medium text-slate-600 dark:text-slate-400 flex items-center gap-1.5">
+                        <TrendingDown className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400 shrink-0" />
+                        <span>Your waking free time</span>
+                      </p>
+                      <span
+                        className={`text-xs font-bold font-mono-tabular ${
+                          overtimeImpact.myFreeDeltaMinutes < 0
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        {formatSignedMinutes(overtimeImpact.myFreeDeltaMinutes)}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 text-xs font-mono-tabular text-slate-700 dark:text-slate-200">
+                      <span className="opacity-75">
+                        {formatMinutesAsHours(overtimeImpact.myFreeBeforeTotalMinutes)}
+                      </span>
+                      <ArrowRight className="w-3 h-3 text-slate-400 shrink-0" />
+                      <span className="font-bold text-slate-900 dark:text-white">
+                        {formatMinutesAsHours(overtimeImpact.myFreeAfterTotalMinutes)}
+                      </span>
+                      {overtimeImpact.myFreeDayDiffs.length > 1 && (
+                        <span className="text-[11px] font-sans text-slate-500 dark:text-slate-400">
+                          (incl. next-day sleep)
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Live Partner Time-Together Preview (mirrors Shift Swap preview) */}
+                <SwapImpactPreviewCard
+                  impact={overtimeImpact?.partnerImpact ?? null}
+                  partnerDisplayName={partnerDisplayName}
+                  hasPartner={hasPartner}
+                  swappedDates={selectedDate ? [selectedDate] : []}
+                  compact
+                  contextLabel="adding overtime"
+                />
+
+                <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                  <Lock className="w-3.5 h-3.5 text-violet-500 shrink-0" />
+                  <span>
+                    Overtime entries are private and add to your monthly overtime counter.
+                  </span>
+                </div>
+
+                {otError && (
+                  <p className="text-xs text-rose-600 dark:text-rose-400" role="alert">
+                    {otError}
+                  </p>
+                )}
+
+                <div className="flex justify-end pt-1">
+                  <button
+                    type="submit"
+                    disabled={savingOt || !isOnline || !overtimeIntervalPreview}
+                    className="min-h-[44px] px-5 rounded-xl bg-violet-500 hover:bg-violet-400 text-white text-sm font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>{savingOt ? 'Adding...' : 'Add overtime'}</span>
+                  </button>
+                </div>
+              </form>
             ) : (
               <form onSubmit={(e) => void handleSaveOverride(e)} className="space-y-4">
                 <div className="grid grid-cols-2 gap-2">
@@ -1446,13 +2069,14 @@ export const ShiftCalendarView: React.FC<Props> = ({
                   />
                 </div>
 
-                {ovType === 'swap' && (
+                {(ovType === 'swap' || ovType === 'overtime') && (
                   <SwapImpactPreviewCard
                     impact={swapTogetherImpact}
                     partnerDisplayName={partnerDisplayName}
                     hasPartner={hasPartner}
                     swappedDates={selectedDate ? [selectedDate] : []}
                     compact
+                    contextLabel={ovType === 'overtime' ? 'overtime' : 'a shift swap'}
                   />
                 )}
 
@@ -1499,6 +2123,142 @@ export const ShiftCalendarView: React.FC<Props> = ({
                 </div>
               </form>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* CLEAR MONTH CONFIRMATION MODAL */}
+      {showClearMonthModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="clear-month-title"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-sm p-0 sm:p-4"
+        >
+          <div className="w-full max-w-md rounded-t-3xl sm:rounded-3xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#111726] p-5 sm:p-6 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2
+                  id="clear-month-title"
+                  className="text-lg font-bold text-slate-900 dark:text-slate-50"
+                >
+                  Clear {activeMonth.label}?
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Choose which entries to remove from this month.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowClearMonthModal(false)}
+                aria-label="Close clear month dialog"
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              {monthClearable.manualShiftIds.length > 0 && (
+                <label className="flex items-center justify-between gap-3 min-h-[44px] px-3.5 py-2 rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-[#0B0F1A] cursor-pointer">
+                  <span className="flex items-center gap-2.5 text-sm font-medium text-slate-800 dark:text-slate-100">
+                    <input
+                      type="checkbox"
+                      checked={clearIncludeManual}
+                      onChange={(e) => setClearIncludeManual(e.target.checked)}
+                      className="w-4 h-4 accent-rose-600 rounded"
+                    />
+                    <span>Manual shifts</span>
+                  </span>
+                  <span className="text-xs font-mono-tabular font-bold text-slate-500 dark:text-slate-400">
+                    {monthClearable.manualShiftIds.length}
+                  </span>
+                </label>
+              )}
+
+              {monthClearable.partnerShiftIds.length > 0 && (
+                <label className="flex items-center justify-between gap-3 min-h-[44px] px-3.5 py-2 rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-[#0B0F1A] cursor-pointer">
+                  <span className="flex items-center gap-2.5 text-sm font-medium text-slate-800 dark:text-slate-100">
+                    <input
+                      type="checkbox"
+                      checked={clearIncludeImported}
+                      onChange={(e) => setClearIncludeImported(e.target.checked)}
+                      className="w-4 h-4 accent-rose-600 rounded"
+                    />
+                    <span>Imported roster shifts</span>
+                  </span>
+                  <span className="text-xs font-mono-tabular font-bold text-slate-500 dark:text-slate-400">
+                    {monthClearable.partnerShiftIds.length}
+                  </span>
+                </label>
+              )}
+
+              {monthClearable.overrideDates.length > 0 && (
+                <label className="flex items-center justify-between gap-3 min-h-[44px] px-3.5 py-2 rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-[#0B0F1A] cursor-pointer">
+                  <span className="flex items-center gap-2.5 text-sm font-medium text-slate-800 dark:text-slate-100">
+                    <input
+                      type="checkbox"
+                      checked={clearIncludeOverrides}
+                      onChange={(e) => setClearIncludeOverrides(e.target.checked)}
+                      className="w-4 h-4 accent-rose-600 rounded"
+                    />
+                    <span>Swaps, leave &amp; overrides</span>
+                  </span>
+                  <span className="text-xs font-mono-tabular font-bold text-slate-500 dark:text-slate-400">
+                    {monthClearable.overrideDates.length}
+                  </span>
+                </label>
+              )}
+
+              {monthClearable.overtimeLogIds.length > 0 && (
+                <label className="flex items-center justify-between gap-3 min-h-[44px] px-3.5 py-2 rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-[#0B0F1A] cursor-pointer">
+                  <span className="flex items-center gap-2.5 text-sm font-medium text-slate-800 dark:text-slate-100">
+                    <input
+                      type="checkbox"
+                      checked={clearIncludeOvertime}
+                      onChange={(e) => setClearIncludeOvertime(e.target.checked)}
+                      className="w-4 h-4 accent-rose-600 rounded"
+                    />
+                    <span>Overtime entries</span>
+                  </span>
+                  <span className="text-xs font-mono-tabular font-bold text-slate-500 dark:text-slate-400">
+                    {monthClearable.overtimeLogIds.length}
+                  </span>
+                </label>
+              )}
+            </div>
+
+            {hasAnyPattern && (
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Your repeating rota pattern will stay intact — edit or remove patterns in Setup.
+              </p>
+            )}
+
+            {clearMonthError && (
+              <p className="text-xs text-rose-600 dark:text-rose-400" role="alert">
+                {clearMonthError}
+              </p>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={clearingMonth}
+                onClick={() => setShowClearMonthModal(false)}
+                className="min-h-[44px] px-4 rounded-xl border border-slate-200 dark:border-white/[0.1] text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={clearingMonth || !isOnline}
+                onClick={() => void handleConfirmClearMonth()}
+                className="min-h-[44px] px-5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <Trash2 className="w-4 h-4" />
+                <span>{clearingMonth ? 'Clearing...' : 'Clear selected'}</span>
+              </button>
+            </div>
           </div>
         </div>
       )}

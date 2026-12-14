@@ -1093,6 +1093,7 @@ export default function App() {
             dayOverrides={dayOverrides}
             manualShifts={manualShifts}
             myPartnerShifts={shifts}
+            overtimeLogs={overtimeLogs}
             leaveAllowance={leaveAllowance}
             leaveRequests={leaveRequests}
             trips={trips}
@@ -1161,6 +1162,7 @@ export default function App() {
                 dayOverrides={dayOverrides}
                 manualShifts={manualShifts}
                 myPartnerShifts={shifts}
+                overtimeLogs={overtimeLogs}
                 homeTimeZone={homeTimeZone}
                 hasPartner={Boolean(partnership)}
                 partnerDisplayName={partnerDisplayName}
@@ -1337,6 +1339,7 @@ export default function App() {
               myDayOverrides={dayOverrides}
               myManualShifts={manualShifts}
               myShifts={shifts}
+              myOvertimeLogs={overtimeLogs}
               partnerRotaConfig={partnerRotaConfig}
               partnerRotaPatterns={partnerRotaPatterns}
               partnerShiftTypes={partnerShiftTypes}

@@ -2,6 +2,7 @@ import type {
   AvailabilityBuffers,
   DayOverride,
   ManualShift,
+  OvertimeLog,
   PartnerShift,
   RotaConfig,
   RotaPattern,
@@ -10,6 +11,7 @@ import type {
 } from '../types';
 import {
   addDays,
+  computeShiftInterval,
   DEFAULT_TIME_ZONE,
   generateRotaRange,
   getCalendarDateDstTransition,
@@ -137,7 +139,8 @@ function collectSpansForSchedule(
   partnerShifts: PartnerShift[],
   rotaPatterns: RotaPattern[] = [],
   fallbackScheduleTz?: string,
-  displayTimeZone?: string
+  displayTimeZone?: string,
+  overtimeLogs: OvertimeLog[] = []
 ): RawSpan[] {
   const scheduleTz =
     rotaConfig?.timeZone ||
@@ -207,6 +210,37 @@ function collectSpansForSchedule(
         unpaidBreakMinutes: 0,
         dstDeltaMinutes: 0,
       });
+    }
+  }
+
+  const hhmmRe = /^([01]\d|2[0-3]):[0-5]\d$/;
+  const endDateBound = addDays(startDate, 12);
+  for (const ot of overtimeLogs) {
+    if (!ot.date || ot.date < startDate || ot.date > endDateBound) continue;
+    if (!hhmmRe.test(ot.startTime) || !hhmmRe.test(ot.endTime)) continue;
+    try {
+      const iv = computeShiftInterval(ot.date, ot.startTime, ot.endTime, 0, scheduleTz);
+      if (iv.endUtcMs <= iv.startUtcMs) continue;
+      const dispStartDate = getIsoDateInTimeZone(iv.startUtcMs, labelTz);
+      const dispEndDate = getIsoDateInTimeZone(iv.endUtcMs, labelTz);
+      spans.push({
+        id: `ot_${ot.id}`,
+        label: ot.label || 'Overtime',
+        code: 'OT',
+        color: 'violet',
+        startTime: formatUtcInTzHHMM(iv.startUtcMs, labelTz),
+        endTime: formatUtcInTzHHMM(iv.endUtcMs, labelTz),
+        startDate: dispStartDate,
+        endDate: dispEndDate,
+        crossesMidnight: dispEndDate !== dispStartDate,
+        startUtcMs: iv.startUtcMs,
+        endUtcMs: iv.endUtcMs,
+        paidMinutes: iv.paidMinutes,
+        unpaidBreakMinutes: 0,
+        dstDeltaMinutes: iv.dstDeltaMinutes,
+      });
+    } catch {
+      // Ignore malformed overtime times
     }
   }
 
@@ -290,6 +324,7 @@ export function buildSevenDayTimeline(params: {
   myDayOverrides: DayOverride[];
   myManualShifts: ManualShift[];
   myPartnerShifts: PartnerShift[];
+  myOvertimeLogs?: OvertimeLog[];
   highlightShift: { date: string; startUtcMs: number; endUtcMs: number } | null;
   hasPartner: boolean;
   partnerTimeZone?: string;
@@ -331,7 +366,8 @@ export function buildSevenDayTimeline(params: {
     params.myPartnerShifts,
     myPatterns,
     tz,
-    tz
+    tz,
+    params.myOvertimeLogs ?? []
   );
 
   const partnerSpans = params.hasPartner
@@ -363,6 +399,7 @@ export function buildSevenDayTimeline(params: {
               dayOverrides: params.myDayOverrides,
               manualShifts: params.myManualShifts,
               partnerShifts: params.myPartnerShifts,
+              overtimeLogs: params.myOvertimeLogs,
               buffers: params.myBuffers ?? DEFAULT_AVAILABILITY_BUFFERS,
               homeTimeZone: tz,
             },

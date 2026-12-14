@@ -411,6 +411,7 @@ export function computeShiftLifeInsights(input: ComputeInsightsInput): ShiftLife
         dayOverrides: input.dayOverrides,
         manualShifts: input.manualShifts,
         partnerShifts: input.myPartnerShifts,
+        overtimeLogs: input.overtimeLogs,
         buffers: myBuffers,
         homeTimeZone,
       },

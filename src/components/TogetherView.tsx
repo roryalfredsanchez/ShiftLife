@@ -108,6 +108,7 @@ interface Props {
   myDayOverrides: DayOverride[];
   myManualShifts: ManualShift[];
   myShifts: PartnerShift[];
+  myOvertimeLogs?: import('../types').OvertimeLog[];
   partnerRotaConfig: RotaConfig | null;
   partnerRotaPatterns: RotaPattern[];
   partnerShiftTypes: ShiftType[];
@@ -207,6 +208,7 @@ export const TogetherView: React.FC<Props> = ({
   myDayOverrides,
   myManualShifts,
   myShifts,
+  myOvertimeLogs = [],
   partnerRotaConfig,
   partnerRotaPatterns,
   partnerShiftTypes,
@@ -452,6 +454,7 @@ export const TogetherView: React.FC<Props> = ({
         dayOverrides: myDayOverrides,
         manualShifts: myManualShifts,
         partnerShifts: myShifts,
+        overtimeLogs: myOvertimeLogs,
         buffers: myBuffers,
         homeTimeZone: homeTz,
       },
@@ -476,6 +479,7 @@ export const TogetherView: React.FC<Props> = ({
     myDayOverrides,
     myManualShifts,
     myShifts,
+    myOvertimeLogs,
     myBuffers,
     partnerRotaConfig,
     partnerRotaPatterns,
@@ -504,6 +508,7 @@ export const TogetherView: React.FC<Props> = ({
         dayOverrides: myDayOverrides,
         manualShifts: myManualShifts,
         partnerShifts: myShifts,
+        overtimeLogs: myOvertimeLogs,
         buffers: myBuffers,
         homeTimeZone: homeTz,
       },
@@ -530,6 +535,7 @@ export const TogetherView: React.FC<Props> = ({
     myDayOverrides,
     myManualShifts,
     myShifts,
+    myOvertimeLogs,
     myBuffers,
     partnerRotaConfig,
     partnerRotaPatterns,
@@ -665,6 +671,7 @@ export const TogetherView: React.FC<Props> = ({
         dayOverrides: myDayOverrides,
         manualShifts: myManualShifts,
         partnerShifts: myShifts,
+        overtimeLogs: myOvertimeLogs,
         buffers: myBuffers,
         homeTimeZone: homeTz,
       },
@@ -707,6 +714,7 @@ export const TogetherView: React.FC<Props> = ({
     myDayOverrides,
     myManualShifts,
     myShifts,
+    myOvertimeLogs,
     myBuffers,
     partnerRotaConfig,
     partnerRotaPatterns,

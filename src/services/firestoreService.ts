@@ -3102,6 +3102,54 @@ export async function deleteOvertimeLog(uid: string, logId: string): Promise<voi
   }
 }
 
+export interface ClearCalendarMonthInput {
+  manualShiftIds: string[];
+  partnerShiftIds: string[];
+  overrideDates: string[];
+  overtimeLogIds?: string[];
+}
+
+/**
+ * Deletes selected owner-only calendar records (manual shifts, imported roster shifts,
+ * day overrides, and/or overtime logs) for a month in atomic Firestore batches.
+ * Never deletes repeating rota patterns or any other user's data.
+ */
+export async function clearCalendarMonth(
+  uid: string,
+  input: ClearCalendarMonthInput
+): Promise<number> {
+  const refs = [
+    ...Array.from(new Set(input.manualShiftIds.filter(Boolean))).map((id) =>
+      doc(db, 'users', uid, 'manualShifts', id)
+    ),
+    ...Array.from(new Set(input.partnerShiftIds.filter(Boolean))).map((id) =>
+      doc(db, 'users', uid, 'partnerShifts', id)
+    ),
+    ...Array.from(new Set(input.overrideDates.filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)))).map(
+      (dateKey) => doc(db, 'users', uid, 'dayOverrides', dateKey)
+    ),
+    ...Array.from(new Set((input.overtimeLogIds ?? []).filter(Boolean))).map((id) =>
+      doc(db, 'users', uid, 'overtimeLogs', id)
+    ),
+  ];
+
+  if (refs.length === 0) return 0;
+
+  try {
+    const chunkSize = 400;
+    for (let i = 0; i < refs.length; i += chunkSize) {
+      const batch = writeBatch(db);
+      for (const ref of refs.slice(i, i + chunkSize)) {
+        batch.delete(ref);
+      }
+      await batch.commit();
+    }
+    return refs.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `users/${uid}/calendarMonth`);
+  }
+}
+
 /**
  * Atomically books annual leave overrides across one or more dates without breaking
  * the underlying repeating pattern.

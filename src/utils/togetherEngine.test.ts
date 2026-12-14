@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildCombinedCalendarDays,
+  computeOvertimeImpact,
   computeTogetherInsights,
 } from './togetherEngine';
-import type { ManualShift, PartnerShift, RotaConfig, ShiftType } from '../types';
+import type { ManualShift, OvertimeLog, PartnerShift, RotaConfig, ShiftType } from '../types';
 
 const NIGHT_TYPE: ShiftType = {
   id: 'st_night',
@@ -401,5 +402,109 @@ describe('Together Availability Engine — Travel, Post-Night Sleep, Crew Trips 
     expect(jul11?.partnerPrimaryBlocks.length).toBeGreaterThan(0);
     // Partner's 09:00 EDT = 14:00 BST -> leftPct = 14/24 * 100 = 58.33% (NOT 09:00 BST = 37.5%)
     expect(jul11!.partnerPrimaryBlocks[0].leftPct).toBeCloseTo((14 / 24) * 100, 1);
+  });
+
+  it('recalculates both solo free time and partner time together when timed overtime is added', () => {
+    const baseMySchedule = {
+      rotaConfig: null,
+      shiftTypes: [],
+      manualShifts: [],
+      partnerShifts: [],
+      overtimeLogs: [] as OvertimeLog[],
+      buffers: { travelBeforeMinutes: 30, travelAfterMinutes: 30, nightShiftSleepMinutes: 420 },
+      homeTimeZone: 'Europe/London',
+    };
+    const partnerSchedule = {
+      rotaConfig: null,
+      shiftTypes: [],
+      manualShifts: [],
+      partnerShifts: [],
+      buffers: { travelBeforeMinutes: 0, travelAfterMinutes: 0, nightShiftSleepMinutes: 0 },
+      homeTimeZone: 'Europe/London',
+    };
+    const candidateOvertime: OvertimeLog = {
+      id: 'ot_1',
+      ownerId: 'u_me',
+      date: '2026-05-12',
+      label: 'Extra cover',
+      startTime: '10:00',
+      endTime: '14:00',
+      minutes: 240,
+      multiplier: 1.5,
+      compensation: 'paid',
+      note: '',
+    };
+
+    const preview = computeOvertimeImpact({
+      nowMs: Date.parse('2026-05-11T12:00:00.000Z'),
+      homeTimeZone: 'Europe/London',
+      mySchedule: baseMySchedule,
+      partnerSchedule,
+      candidateOvertime,
+    });
+
+    expect(preview).not.toBeNull();
+    // 4h overtime + 30m travel before + 30m travel after = 5h (300m) less free time & partner overlap
+    expect(preview!.myFreeDeltaMinutes).toBe(-300);
+    expect(preview!.partnerImpact).not.toBeNull();
+    expect(preview!.partnerImpact!.deltaMinutes).toBe(-300);
+    expect(preview!.partnerImpact!.lostBothOffDates).toContain('2026-05-12');
+
+    // Once saved in mySchedule.overtimeLogs, computeTogetherInsights also reflects the busy block
+    const savedInsights = computeTogetherInsights({
+      nowMs: Date.parse('2026-05-12T08:30:00.000Z'), // 09:30 BST (travel starts 09:30 BST)
+      homeTimeZone: 'Europe/London',
+      mySchedule: {
+        ...baseMySchedule,
+        overtimeLogs: [candidateOvertime],
+      },
+      partnerSchedule,
+    });
+    expect(savedInsights.nextTogetherWindow?.startTimeLabel).toBe('14:30');
+  });
+
+  it('captures overnight overtime spillover and next-day post-night sleep recovery in overtime impact preview', () => {
+    const candidateNightOt: OvertimeLog = {
+      id: 'ot_night',
+      ownerId: 'u_me',
+      date: '2026-05-15',
+      label: 'Night Overtime',
+      startTime: '22:00',
+      endTime: '06:00',
+      minutes: 480,
+      multiplier: 1.5,
+      compensation: 'paid',
+      note: '',
+    };
+
+    const preview = computeOvertimeImpact({
+      nowMs: Date.parse('2026-05-14T12:00:00.000Z'),
+      homeTimeZone: 'Europe/London',
+      mySchedule: {
+        rotaConfig: null,
+        shiftTypes: [],
+        manualShifts: [],
+        partnerShifts: [],
+        overtimeLogs: [],
+        buffers: { travelBeforeMinutes: 30, travelAfterMinutes: 30, nightShiftSleepMinutes: 420 },
+        homeTimeZone: 'Europe/London',
+      },
+      partnerSchedule: {
+        rotaConfig: null,
+        shiftTypes: [],
+        manualShifts: [],
+        partnerShifts: [],
+        buffers: { travelBeforeMinutes: 0, travelAfterMinutes: 0, nightShiftSleepMinutes: 0 },
+        homeTimeZone: 'Europe/London',
+      },
+      candidateOvertime: candidateNightOt,
+    });
+
+    expect(preview).not.toBeNull();
+    // Day 1 (May 15): 21:30–23:00 busy (-90m); Day 2 (May 16): 07:00–13:30 post-night sleep (-390m) => -480m total
+    expect(preview!.myFreeDayDiffs.map((d) => d.date)).toContain('2026-05-16');
+    expect(preview!.myFreeDeltaMinutes).toBe(-480);
+    expect(preview!.partnerImpact!.deltaMinutes).toBe(-480);
+    expect(preview!.partnerImpact!.lostBothOffDates).toEqual(['2026-05-15', '2026-05-16']);
   });
 });

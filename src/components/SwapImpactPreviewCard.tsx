@@ -8,9 +8,11 @@ interface Props {
   impact: SwapTogetherImpact | null;
   partnerDisplayName: string | null;
   hasPartner: boolean;
-  /** Dates directly selected for the swap, so spillover days (e.g. post-night sleep recovery) can be labelled clearly. */
+  /** Dates directly selected for the swap/overtime, so spillover days (e.g. post-night sleep recovery) can be labelled clearly. */
   swappedDates?: string[];
   compact?: boolean;
+  /** Optional label describing the action (e.g. 'overtime' or 'a shift swap') */
+  contextLabel?: string;
 }
 
 function formatShortDate(iso: string): string {
@@ -35,6 +37,7 @@ export const SwapImpactPreviewCard: React.FC<Props> = ({
   hasPartner,
   swappedDates = [],
   compact = false,
+  contextLabel = 'a shift swap',
 }) => {
   const partnerFirst = partnerDisplayName?.trim().split(/\s+/)[0] || 'your partner';
 
@@ -46,7 +49,7 @@ export const SwapImpactPreviewCard: React.FC<Props> = ({
           <span>Time together preview</span>
         </p>
         <p>
-          Link a partner in Together to preview how a shift swap affects your shared free time
+          Link a partner in Together to preview how {contextLabel} affects your shared free time
           before saving.
         </p>
       </div>
