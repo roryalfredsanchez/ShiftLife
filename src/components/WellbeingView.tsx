@@ -395,11 +395,10 @@ export const WellbeingView: React.FC<WellbeingViewProps> = ({
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white sm:text-3xl">
-              My wellbeing
+              Wellbeing
             </h1>
-            <p className="mt-1 flex items-center gap-1.5 text-sm text-slate-600 dark:text-slate-300">
-              <Lock className="h-4 w-4 shrink-0 text-teal-600 dark:text-teal-400" />
-              <span>Private to you only — never shared with a partner.</span>
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+              Sleep, energy check-ins, and shift-aware movement.
             </p>
           </div>
         </div>

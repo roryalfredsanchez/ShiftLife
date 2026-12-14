@@ -84,12 +84,18 @@ import {
 } from '../utils/togetherEngine';
 import { CombinedTogetherCalendar } from './CombinedTogetherCalendar';
 import { CrewDutyAndImportModal } from './CrewDutyAndImportModal';
+import { InfoTip } from './InfoTip';
 import { PartnerPrivacyPreview } from './PartnerPrivacyPreview';
+import { SharedGroceryList } from './SharedGroceryList';
 import { SwapImpactPreviewCard } from './SwapImpactPreviewCard';
 import { TogetherHubPanel } from './TogetherHubPanel';
+import type { TogetherSubTab } from '../types';
 
 interface Props {
   uid: string;
+  subTab?: TogetherSubTab;
+  isOnline?: boolean;
+  onChangeSubTab?: (tab: TogetherSubTab) => void;
   account: UserAccount;
   myAvailability: PartnerAvailability | null;
   partnership: Partnership | null;
@@ -186,6 +192,9 @@ function formatInviteExpiry(invite: PartnerInvite, nowMs: number): string {
 
 export const TogetherView: React.FC<Props> = ({
   uid,
+  subTab = 'plans',
+  isOnline = true,
+  onChangeSubTab,
   account,
   myAvailability,
   partnership,
@@ -952,6 +961,21 @@ export const TogetherView: React.FC<Props> = ({
         privateMoneyCount={privateMoneyCount}
         privateLifeCount={privateLifeCount}
         onBack={() => setShowPrivacyPreview(false)}
+      />
+    );
+  }
+
+  // Dedicated Live Shared Groceries sub-tab
+  if (subTab === 'groceries') {
+    return (
+      <SharedGroceryList
+        partnership={partnership}
+        uid={uid}
+        myDisplayName={account.displayName}
+        partnerFirstName={partnerFirstName}
+        shoppingItems={shoppingItems}
+        isOnline={isOnline}
+        onGoToPlans={() => onChangeSubTab?.('plans')}
       />
     );
   }
@@ -1987,7 +2011,7 @@ export const TogetherView: React.FC<Props> = ({
             )}
           </section>
 
-          {/* 5. SHARED HOME HUB: GROCERY & SHOPPING LIST, DATE IDEAS & HOME BOARD */}
+          {/* 5. SHARED IDEAS & HOME BOARD */}
           <div className="pt-8 border-t border-slate-900/[0.07] dark:border-white/[0.07]">
             <TogetherHubPanel
               pairId={partnership.pairId}
@@ -1998,21 +2022,14 @@ export const TogetherView: React.FC<Props> = ({
               nextTogetherLengthHours={
                 nextTogether ? Math.round((nextTogether.durationMinutes / 60) * 10) / 10 : null
               }
-              shoppingItems={shoppingItems}
               coupleIdeas={coupleIdeas}
               householdNotes={householdNotes}
-              sharedBills={sharedBills}
-              sharedSavingsGoals={sharedSavingsGoals}
-              currency={currency}
             />
           </div>
         </>
       )}
 
-      {/* =================================================================== */}
-      {/* MY DUTIES, MULTI-DAY TRIPS, .ICS IMPORT & TRAVEL / SLEEP BUFFERS    */}
-      {/* (Always accessible so cabin/flight crew & shift workers can manage) */}
-      {/* =================================================================== */}
+      {/* MY DUTIES, MULTI-DAY TRIPS & AVAILABILITY BUFFERS */}
       <section
         aria-label="Duties, trips and availability buffers"
         className="pt-8 border-t border-slate-900/[0.07] dark:border-white/[0.07] space-y-6"
@@ -2020,10 +2037,10 @@ export const TogetherView: React.FC<Props> = ({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-base sm:text-lg font-semibold tracking-tight text-[#0F172A] dark:text-[#F1F4F8]">
-              Duties, multi-day trips &amp; roster import
+              Duties &amp; availability buffers
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Import a screenshot or .ics calendar into your own schedule, or add trips away from home (stored in UTC).
+              Add multi-day trips away from home or tune travel and post-night sleep buffers.
             </p>
           </div>
 
@@ -2035,14 +2052,6 @@ export const TogetherView: React.FC<Props> = ({
             >
               <Plane className="w-4 h-4 text-amber-600 dark:text-amber-400" strokeWidth={1.75} />
               <span>Add duty / trip</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onOpenRosterImport('screenshot')}
-              className="tap-press min-h-[44px] px-3.5 rounded-xl bg-white dark:bg-[#111B2E] border border-slate-900/10 dark:border-white/10 text-xs sm:text-sm font-medium text-[#0F172A] dark:text-[#F1F4F8] inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <CalendarArrowUp className="w-4 h-4 text-teal-600 dark:text-teal-400" strokeWidth={1.75} />
-              <span>Import screenshot / .ics</span>
             </button>
           </div>
         </div>
@@ -2179,9 +2188,13 @@ export const TogetherView: React.FC<Props> = ({
                 <div>
                   <label
                     htmlFor="buf-sleep"
-                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                    className="flex items-center gap-1 text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
                   >
-                    Sleep after night shifts (hours)
+                    <span>Sleep after night shifts (hours)</span>
+                    <InfoTip
+                      label="About post-night sleep buffer"
+                      text="Automatically blocks daytime recovery hours after any night shift so your partner isn't shown you as free while sleeping."
+                    />
                   </label>
                   <input
                     id="buf-sleep"

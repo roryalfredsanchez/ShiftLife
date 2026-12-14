@@ -469,11 +469,7 @@ export const LifeView: React.FC<LifeViewProps> = ({
     <div className="space-y-6 pb-8">
       {/* Hero Header Card */}
       <section className="rounded-3xl border border-slate-200/80 dark:border-slate-800/80 bg-white/90 dark:bg-[#0f1729]/90 hero-aurora-indigo p-5 sm:p-6 shadow-sm">
-        <div className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-400">
-          <Lock className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
-          <span>Private by default · share individual shopping items only when you choose</span>
-        </div>
-        <h1 className="font-display text-2xl sm:text-3xl font-semibold text-slate-900 dark:text-white mt-1">
+        <h1 className="font-display text-2xl sm:text-3xl font-semibold text-slate-900 dark:text-white">
           My Life
         </h1>
 

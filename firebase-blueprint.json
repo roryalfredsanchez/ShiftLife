@@ -1312,6 +1312,10 @@
         "leaveYearStartDay": {
           "type": "number"
         },
+        "ukRegion": {
+          "type": "string",
+          "enum": ["england-and-wales", "scotland", "northern-ireland"]
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time"
@@ -2057,6 +2061,204 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "LeaveRequest": {
+      "title": "LeaveRequest",
+      "description": "Strictly private annual leave request record with status and optional link to a shared calendar event. Owner only.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "startDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "endDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "deductionAmount": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["planned", "requested", "approved", "declined"]
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "sharedEventId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "startDate",
+        "endDate",
+        "deductionAmount",
+        "status",
+        "note",
+        "sharedEventId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Trip": {
+      "title": "Trip",
+      "description": "Strictly private holiday or trip countdown with packing checklist. Owner only unless explicitly shared as a SharedTrip.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "destination": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "startDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "endDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "checklist": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "destination",
+        "startDate",
+        "endDate",
+        "notes",
+        "checklist",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SharedTrip": {
+      "title": "SharedTrip",
+      "description": "Opt-in shared trip countdown and live holiday checklist accessible by both active linked partners.",
+      "type": "object",
+      "properties": {
+        "pairId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 257,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "addedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "addedByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "destination": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "startDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "endDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "checklist": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "pairId",
+        "addedByUid",
+        "addedByName",
+        "title",
+        "destination",
+        "startDate",
+        "endDate",
+        "notes",
+        "checklist",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -2192,9 +2394,21 @@
       "schema": { "$ref": "#/entities/SharedBill" },
       "description": "Opt-in shared bills visible to both active linked partners. Partner can mark paid; only the creator can edit bill terms or delete/unshare. Access revoked immediately upon unlinking."
     },
+    "/users/{uid}/leaveRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/LeaveRequest" },
+      "description": "Strictly private annual leave requests and approval statuses. Owner only."
+    },
+    "/users/{uid}/trips/{tripId}": {
+      "schema": { "$ref": "#/entities/Trip" },
+      "description": "Strictly private trip countdowns and holiday packing checklists. Owner only."
+    },
     "/partnerships/{pairId}/sharedSavingsGoals/{goalId}": {
       "schema": { "$ref": "#/entities/SharedSavingsGoal" },
       "description": "Opt-in shared savings goals visible to both active linked partners. Partner can add progress contributions; only the creator can edit goal terms or delete/unshare. Access revoked immediately upon unlinking."
+    },
+    "/partnerships/{pairId}/sharedTrips/{tripId}": {
+      "schema": { "$ref": "#/entities/SharedTrip" },
+      "description": "Opt-in shared trip countdowns and live holiday checklists visible to both active linked partners. Partner can tick off checklist items; only creator can edit details or delete/unshare. Access revoked immediately upon unlinking."
     }
   }
 }

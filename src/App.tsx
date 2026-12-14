@@ -9,24 +9,18 @@ import {
   where,
 } from 'firebase/firestore';
 import {
-  BarChart3,
   CalendarDays,
-  Clock,
-  HeartPulse,
   Home,
-  ListTodo,
-  LogOut,
   Moon,
-  SlidersHorizontal,
+  Plane,
+  Settings,
   Sun,
-  UserCog,
+  User as UserIcon,
   Users,
-  Wallet,
 } from 'lucide-react';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
 import { ensureUserInitialized } from './services/firestoreService';
 import type {
-  Budget,
   CoupleIdea,
   DayOverride,
   ExercisePlan,
@@ -34,48 +28,49 @@ import type {
   Habit,
   HouseholdNote,
   LeaveAllowanceConfig,
+  LeaveRequest,
   LifeProject,
   LifeTask,
   ManualShift,
-  MoneyEntry,
   NavSection,
   OvertimeLog,
   PartnerAvailability,
   PartnerInvite,
   PartnerShift,
   Partnership,
-  PaySettings,
   PrivateEvent,
   PrivateShoppingItem,
   RosterCode,
   RotaConfig,
   RotaPattern,
-  SavingsGoal,
-  SharedBill,
+  ScheduleSubTab,
   SharedEvent,
-  SharedSavingsGoal,
+  SharedTrip,
   ShiftType,
   ShoppingItem,
   SleepLog,
   ThemePreference,
+  TimeOffSubTab,
+  TogetherSubTab,
+  Trip,
   UserAccount,
   WellbeingCheckin,
+  YouSubTab,
 } from './types';
 import { SignInScreen } from './components/SignInScreen';
 import { DashboardView } from './components/DashboardView';
 import { ShiftCalendarView } from './components/ShiftCalendarView';
 import { HoursAndLeaveView } from './components/HoursAndLeaveView';
 import { ShiftSetupView } from './components/ShiftSetupView';
+import { TimeOffView } from './components/TimeOffView';
 import { TogetherView } from './components/TogetherView';
 import { WellbeingView } from './components/WellbeingView';
-import { MoneyView } from './components/MoneyView';
 import { LifeView } from './components/LifeView';
 import { InsightsView } from './components/InsightsView';
 import { AccountModal } from './components/AccountModal';
 import { QuickAddIrregularModal } from './components/QuickAddIrregularModal';
 import { RepeatingPatternModal } from './components/RepeatingPatternModal';
 import { RosterImportModal } from './components/RosterImportModal';
-import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import {
@@ -85,34 +80,16 @@ import {
 } from './utils/offlineRotaCache';
 import { DEFAULT_TIME_ZONE, indexOverrides } from './utils/rotaEngine';
 
-const DESKTOP_NAV_ITEMS: Array<{
+const NAV_ITEMS: Array<{
   id: NavSection;
   label: string;
-  shortLabel: string;
   icon: React.FC<{ className?: string }>;
 }> = [
-  { id: 'dashboard', label: 'Home', shortLabel: 'Home', icon: Home },
-  { id: 'calendar', label: 'Calendar', shortLabel: 'Calendar', icon: CalendarDays },
-  { id: 'money', label: 'My Money', shortLabel: 'Money', icon: Wallet },
-  { id: 'life', label: 'My Life', shortLabel: 'Life', icon: ListTodo },
-  { id: 'wellbeing', label: 'Wellbeing', shortLabel: 'Wellbeing', icon: HeartPulse },
-  { id: 'hours', label: 'Hours', shortLabel: 'Hours', icon: Clock },
-  { id: 'insights', label: 'Insights', shortLabel: 'Insights', icon: BarChart3 },
-  { id: 'together', label: 'Together', shortLabel: 'Together', icon: Users },
-  { id: 'setup', label: 'Setup', shortLabel: 'Setup', icon: SlidersHorizontal },
-];
-
-const MOBILE_NAV_ITEMS: Array<{
-  id: NavSection;
-  label: string;
-  shortLabel: string;
-  icon: React.FC<{ className?: string }>;
-}> = [
-  { id: 'dashboard', label: 'Home', shortLabel: 'Home', icon: Home },
-  { id: 'calendar', label: 'Calendar', shortLabel: 'Calendar', icon: CalendarDays },
-  { id: 'money', label: 'My Money', shortLabel: 'Money', icon: Wallet },
-  { id: 'life', label: 'My Life', shortLabel: 'Life', icon: ListTodo },
-  { id: 'together', label: 'Together', shortLabel: 'Together', icon: Users },
+  { id: 'dashboard', label: 'Home', icon: Home },
+  { id: 'schedule', label: 'Schedule', icon: CalendarDays },
+  { id: 'time_off', label: 'Time Off', icon: Plane },
+  { id: 'together', label: 'Together', icon: Users },
+  { id: 'you', label: 'You', icon: UserIcon },
 ];
 
 function resolveDark(pref: ThemePreference): boolean {
@@ -133,6 +110,10 @@ export default function App() {
   const [initializingAccount, setInitializingAccount] = useState(false);
 
   const [section, setSection] = useState<NavSection>('dashboard');
+  const [scheduleSubTab, setScheduleSubTab] = useState<ScheduleSubTab>('calendar');
+  const [timeOffSubTab, setTimeOffSubTab] = useState<TimeOffSubTab>('leave');
+  const [togetherSubTab, setTogetherSubTab] = useState<TogetherSubTab>('plans');
+  const [youSubTab, setYouSubTab] = useState<YouSubTab>('wellbeing');
   const [calendarJumpDate, setCalendarJumpDate] = useState<string | null>(null);
   const [showAccountModal, setShowAccountModal] = useState(false);
   const [showPatternBuilder, setShowPatternBuilder] = useState(false);
@@ -204,23 +185,20 @@ export default function App() {
   const [wellbeingCheckins, setWellbeingCheckins] = useState<WellbeingCheckin[]>([]);
   const [exercisePlans, setExercisePlans] = useState<ExercisePlan[]>([]);
 
-  // V5 Private My Money & My Life state (Tier A — owner-only by default)
-  const [paySettings, setPaySettings] = useState<PaySettings | null>(null);
-  const [moneyEntries, setMoneyEntries] = useState<MoneyEntry[]>([]);
-  const [budgets, setBudgets] = useState<Budget[]>([]);
-  const [savingsGoals, setSavingsGoals] = useState<SavingsGoal[]>([]);
+  // Private Time Off (v2.0) & My Life state (Tier A — owner-only by default; Money data preserved in Firestore but hidden)
+  const [leaveRequests, setLeaveRequests] = useState<LeaveRequest[]>([]);
+  const [trips, setTrips] = useState<Trip[]>([]);
   const [lifeTasks, setLifeTasks] = useState<LifeTask[]>([]);
   const [habits, setHabits] = useState<Habit[]>([]);
   const [goals, setGoals] = useState<Goal[]>([]);
   const [privateShoppingItems, setPrivateShoppingItems] = useState<PrivateShoppingItem[]>([]);
   const [projects, setProjects] = useState<LifeProject[]>([]);
 
-  // V4 & V5 Collaborative Opt-In Shared Hub state (scoped strictly to active partnership)
+  // Collaborative Opt-In Shared Hub state (scoped strictly to active partnership)
   const [shoppingItems, setShoppingItems] = useState<ShoppingItem[]>([]);
   const [coupleIdeas, setCoupleIdeas] = useState<CoupleIdea[]>([]);
   const [householdNotes, setHouseholdNotes] = useState<HouseholdNote[]>([]);
-  const [sharedBills, setSharedBills] = useState<SharedBill[]>([]);
-  const [sharedSavingsGoals, setSharedSavingsGoals] = useState<SharedSavingsGoal[]>([]);
+  const [sharedTrips, setSharedTrips] = useState<SharedTrip[]>([]);
 
   useEffect(() => {
     const apply = () => {
@@ -254,10 +232,8 @@ export default function App() {
     setSleepLogs([]);
     setWellbeingCheckins([]);
     setExercisePlans([]);
-    setPaySettings(null);
-    setMoneyEntries([]);
-    setBudgets([]);
-    setSavingsGoals([]);
+    setLeaveRequests([]);
+    setTrips([]);
     setLifeTasks([]);
     setHabits([]);
     setGoals([]);
@@ -266,8 +242,7 @@ export default function App() {
     setShoppingItems([]);
     setCoupleIdeas([]);
     setHouseholdNotes([]);
-    setSharedBills([]);
-    setSharedSavingsGoals([]);
+    setSharedTrips([]);
     setShifts([]);
     setRosterCodes([]);
     setLeaveAllowance(null);
@@ -540,44 +515,24 @@ export default function App() {
       )
     );
 
-    // V5 Strictly Private My Money subscriptions
+    // v2.0 Private Time Off subscriptions (v1 Money collections stay intact in Firestore, hidden from UI)
     unsubs.push(
       onSnapshot(
-        doc(db, 'users', uid, 'paySettings', 'current'),
+        query(collection(db, `users/${uid}/leaveRequests`), where('ownerId', '==', uid), limit(150)),
         (snap) => {
-          setPaySettings(snap.exists() ? (snap.data() as PaySettings) : null);
+          setLeaveRequests(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as LeaveRequest));
         },
-        (err) => handleFirestoreError(err, OperationType.GET, `users/${uid}/paySettings/current`)
+        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/leaveRequests`)
       )
     );
 
     unsubs.push(
       onSnapshot(
-        query(collection(db, `users/${uid}/moneyEntries`), where('ownerId', '==', uid), limit(400)),
+        query(collection(db, `users/${uid}/trips`), where('ownerId', '==', uid), limit(100)),
         (snap) => {
-          setMoneyEntries(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as MoneyEntry));
+          setTrips(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Trip));
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/moneyEntries`)
-      )
-    );
-
-    unsubs.push(
-      onSnapshot(
-        query(collection(db, `users/${uid}/budgets`), where('ownerId', '==', uid), limit(100)),
-        (snap) => {
-          setBudgets(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Budget));
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/budgets`)
-      )
-    );
-
-    unsubs.push(
-      onSnapshot(
-        query(collection(db, `users/${uid}/savingsGoals`), where('ownerId', '==', uid), limit(100)),
-        (snap) => {
-          setSavingsGoals(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as SavingsGoal));
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/savingsGoals`)
+        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/trips`)
       )
     );
 
@@ -878,8 +833,7 @@ export default function App() {
       setShoppingItems([]);
       setCoupleIdeas([]);
       setHouseholdNotes([]);
-      setSharedBills([]);
-      setSharedSavingsGoals([]);
+      setSharedTrips([]);
       return;
     }
 
@@ -930,30 +884,14 @@ export default function App() {
     unsubs.push(
       onSnapshot(
         query(
-          collection(db, `partnerships/${activePairId}/sharedBills`),
-          where('pairId', '==', activePairId),
-          limit(150)
-        ),
-        (snap) => {
-          setSharedBills(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as SharedBill));
-        },
-        () => setSharedBills([])
-      )
-    );
-
-    unsubs.push(
-      onSnapshot(
-        query(
-          collection(db, `partnerships/${activePairId}/sharedSavingsGoals`),
+          collection(db, `partnerships/${activePairId}/sharedTrips`),
           where('pairId', '==', activePairId),
           limit(100)
         ),
         (snap) => {
-          setSharedSavingsGoals(
-            snap.docs.map((d) => ({ id: d.id, ...d.data() }) as SharedSavingsGoal)
-          );
+          setSharedTrips(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as SharedTrip));
         },
-        () => setSharedSavingsGoals([])
+        () => setSharedTrips([])
       )
     );
 
@@ -969,6 +907,19 @@ export default function App() {
     rotaPatterns[0]?.timeZone ||
     DEFAULT_TIME_ZONE;
 
+  const navigateTo = (nextSection: NavSection, nextSubTab?: string) => {
+    setSection(nextSection);
+    if (nextSection === 'schedule' && (nextSubTab === 'calendar' || nextSubTab === 'hours' || nextSubTab === 'setup')) {
+      setScheduleSubTab(nextSubTab);
+    } else if (nextSection === 'time_off' && (nextSubTab === 'leave' || nextSubTab === 'suggestions' || nextSubTab === 'trips')) {
+      setTimeOffSubTab(nextSubTab);
+    } else if (nextSection === 'together' && (nextSubTab === 'plans' || nextSubTab === 'groceries')) {
+      setTogetherSubTab(nextSubTab);
+    } else if (nextSection === 'you' && (nextSubTab === 'wellbeing' || nextSubTab === 'life' || nextSubTab === 'insights')) {
+      setYouSubTab(nextSubTab);
+    }
+  };
+
   const handleToggleTheme = () => {
     setThemePref(darkMode ? 'light' : 'dark');
   };
@@ -982,7 +933,8 @@ export default function App() {
 
   const handleInspectDate = (dateIso: string) => {
     setCalendarJumpDate(dateIso);
-    setSection('calendar');
+    setSection('schedule');
+    setScheduleSubTab('calendar');
   };
 
   const handleOpenQuickAdd = (initialDate?: string) => {
@@ -1045,225 +997,276 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen shiftlife-canvas text-[#0F172A] dark:text-[#F1F4F8] flex">
-      {/* Desktop Sidebar Navigation */}
-      <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:fixed lg:inset-y-0 border-r border-slate-900/[0.08] dark:border-white/[0.08] bg-white/80 dark:bg-[#0A1120]/90 backdrop-blur-md px-4 py-6 justify-between">
-        <div className="space-y-8">
-          <div className="px-3 flex items-center gap-2.5">
-            <img src="/icon.svg" alt="ShiftLife" className="w-8 h-8 rounded-xl shadow-sm" />
-            <span className="font-display text-lg font-bold tracking-tight whitespace-nowrap text-[#0F172A] dark:text-[#F1F4F8]">
+    <div className="min-h-screen shiftlife-canvas text-[#0F172A] dark:text-[#F1F4F8] flex flex-col">
+      {/* Minimalist Top Header (Desktop 3-Zone 5-Tab Bar + Mobile 2-Icon Bar) */}
+      <header className="sticky top-0 z-30 pt-safe bg-[#F3F6FB]/95 dark:bg-[#070D19]/95 backdrop-blur-md border-b border-slate-900/[0.08] dark:border-white/[0.08]">
+        <div className="max-w-5xl mx-auto h-[56px] px-4 sm:px-6 flex items-center justify-between gap-4">
+          {/* Left: Brand */}
+          <button
+            type="button"
+            onClick={() => navigateTo('dashboard')}
+            className="tap-press flex items-center gap-2.5 min-h-[44px] cursor-pointer shrink-0"
+          >
+            <img src="/icon.svg" alt="ShiftLife" className="w-7 h-7 rounded-xl shadow-xs" />
+            <span className="font-display text-base font-bold tracking-tight whitespace-nowrap text-[#0F172A] dark:text-[#F1F4F8]">
               ShiftLife
             </span>
-          </div>
+          </button>
 
-          <nav aria-label="Primary sections" className="space-y-1">
-            {DESKTOP_NAV_ITEMS.map((item) => {
+          {/* Center: 5 Primary Tabs (Desktop) */}
+          <nav aria-label="Primary sections" className="hidden lg:flex items-center gap-1">
+            {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
               const active = section === item.id;
               return (
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setSection(item.id)}
-                  className={`tap-press w-full min-h-[44px] px-3.5 py-2.5 rounded-2xl text-sm font-medium flex items-center gap-3 cursor-pointer whitespace-nowrap transition-colors ${
+                  onClick={() => navigateTo(item.id)}
+                  className={`tap-press min-h-[40px] px-3.5 rounded-xl text-sm font-medium inline-flex items-center gap-2 cursor-pointer whitespace-nowrap transition-colors ${
                     active
-                      ? 'bg-gradient-to-r from-amber-500/18 via-amber-500/10 to-transparent text-[#0F172A] dark:text-[#F1F4F8] font-semibold border border-amber-500/25'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-[#0F172A] dark:hover:text-[#F1F4F8] hover:bg-slate-900/[0.04] dark:hover:bg-white/[0.05] border border-transparent'
+                      ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 font-semibold'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-900/[0.04] dark:hover:bg-white/[0.05]'
                   }`}
                 >
-                  <Icon
-                    className={`w-[18px] h-[18px] shrink-0 ${
-                      active ? 'text-amber-600 dark:text-amber-400' : ''
-                    }`}
-                  />
+                  <Icon className="w-4 h-4 shrink-0" />
                   <span>{item.label}</span>
                 </button>
               );
             })}
           </nav>
-        </div>
 
-        <div className="space-y-2.5 pt-4 border-t border-slate-900/[0.07] dark:border-white/[0.07]">
-          <PWAInstallButton />
-
-          <div className="flex items-center gap-1.5">
+          {/* Right: Theme + Settings */}
+          <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
               onClick={handleToggleTheme}
               aria-label={darkMode ? 'Switch to light theme' : 'Switch to dark theme'}
-              className="tap-press min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-400 hover:bg-slate-900/[0.05] dark:hover:bg-white/[0.06] hover:text-[#0F172A] dark:hover:text-[#F1F4F8] cursor-pointer shrink-0"
+              className="tap-press min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-900/[0.05] dark:hover:bg-white/[0.06] cursor-pointer"
             >
               {darkMode ? (
-                <Sun className="w-[18px] h-[18px]" strokeWidth={1.75} />
+                <Sun className="w-[19px] h-[19px]" strokeWidth={1.75} />
               ) : (
-                <Moon className="w-[18px] h-[18px]" strokeWidth={1.75} />
+                <Moon className="w-[19px] h-[19px]" strokeWidth={1.75} />
               )}
             </button>
-
             {account && (
               <button
                 type="button"
                 onClick={() => setShowAccountModal(true)}
-                className="tap-press flex-1 min-h-[44px] px-2.5 rounded-xl text-left flex items-center gap-2 hover:bg-slate-900/[0.05] dark:hover:bg-white/[0.06] cursor-pointer min-w-0"
+                aria-label="Settings and app info"
+                className="tap-press min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-900/[0.05] dark:hover:bg-white/[0.06] cursor-pointer"
               >
-                <UserCog
-                  className="w-[18px] h-[18px] text-slate-500 dark:text-slate-400 shrink-0"
-                  strokeWidth={1.75}
-                />
-                <span className="text-xs font-medium text-slate-700 dark:text-slate-300 truncate">
-                  {effectiveDisplayName}
-                </span>
-              </button>
-            )}
-
-            {firebaseUser && (
-              <button
-                type="button"
-                onClick={handleSignOut}
-                aria-label="Sign out"
-                title="Sign out"
-                className="tap-press min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-500 dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-500/10 cursor-pointer shrink-0"
-              >
-                <LogOut className="w-[18px] h-[18px]" strokeWidth={1.75} />
+                <Settings className="w-[19px] h-[19px]" strokeWidth={1.75} />
               </button>
             )}
           </div>
         </div>
-      </aside>
+      </header>
 
-      {/* Main Responsive Viewport (iPhone-first, expands cleanly on desktop) */}
-      <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
-        {/* Crisp iPhone Top App Bar — solid safe-area cushion below Dynamic Island, ZERO blur clipping */}
-        <header className="lg:hidden sticky top-0 z-30 pt-safe bg-[#F3F6FB] dark:bg-[#070D19] border-b border-slate-900/[0.08] dark:border-white/[0.08]">
-          <div className="h-[52px] px-3 flex items-center justify-between gap-1">
+      {/* Main Content Viewport */}
+      <main className="flex-1 w-full max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 pt-5 pb-24 lg:py-8">
+        {importToast && (
+          <div
+            role="status"
+            className="mb-5 flex items-center justify-between gap-3 rounded-2xl border border-teal-500/30 bg-teal-500/12 px-4 py-3 text-sm text-teal-900 dark:text-teal-200"
+          >
+            <span>{importToast}</span>
             <button
               type="button"
-              onClick={() => setSection('dashboard')}
-              className="tap-press flex items-center gap-2 min-h-[44px] cursor-pointer shrink-0"
+              onClick={() => setImportToast(null)}
+              className="text-xs font-medium opacity-75 hover:opacity-100 cursor-pointer"
             >
-              <img src="/icon.svg" alt="ShiftLife" className="w-6 h-6 rounded-lg shadow-xs" />
-              <span className="hidden min-[380px]:inline font-display text-[15px] font-bold tracking-tight whitespace-nowrap text-[#0F172A] dark:text-[#F1F4F8]">
-                ShiftLife
-              </span>
+              Dismiss
             </button>
-
-            <div className="flex items-center gap-0">
-              <PWAInstallButton compact />
-              <button
-                type="button"
-                onClick={() => setSection('insights')}
-                aria-label="Insights and day-off assistant"
-                className={`tap-press min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl cursor-pointer ${
-                  section === 'insights'
-                    ? 'bg-teal-500/18 text-teal-600 dark:text-teal-400'
-                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-900/[0.05] dark:hover:bg-white/[0.06]'
-                }`}
-              >
-                <BarChart3 className="w-[19px] h-[19px]" strokeWidth={1.75} />
-              </button>
-              <button
-                type="button"
-                onClick={() => setSection('wellbeing')}
-                aria-label="My Wellbeing"
-                className={`tap-press min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl cursor-pointer ${
-                  section === 'wellbeing'
-                    ? 'bg-indigo-500/18 text-indigo-600 dark:text-indigo-400'
-                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-900/[0.05] dark:hover:bg-white/[0.06]'
-                }`}
-              >
-                <HeartPulse className="w-[19px] h-[19px]" strokeWidth={1.75} />
-              </button>
-              <button
-                type="button"
-                onClick={() => setSection('hours')}
-                aria-label="Hours and leave"
-                className={`tap-press min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl cursor-pointer ${
-                  section === 'hours'
-                    ? 'bg-amber-500/18 text-amber-600 dark:text-amber-400'
-                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-900/[0.05] dark:hover:bg-white/[0.06]'
-                }`}
-              >
-                <Clock className="w-[19px] h-[19px]" strokeWidth={1.75} />
-              </button>
-              <button
-                type="button"
-                onClick={() => setSection('setup')}
-                aria-label="Rota setup and patterns"
-                className={`tap-press min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl cursor-pointer ${
-                  section === 'setup'
-                    ? 'bg-amber-500/18 text-amber-600 dark:text-amber-400'
-                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-900/[0.05] dark:hover:bg-white/[0.06]'
-                }`}
-              >
-                <SlidersHorizontal className="w-[19px] h-[19px]" strokeWidth={1.75} />
-              </button>
-              <button
-                type="button"
-                onClick={handleToggleTheme}
-                aria-label={darkMode ? 'Switch to light theme' : 'Switch to dark theme'}
-                className="tap-press min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-900/[0.05] dark:hover:bg-white/[0.06] cursor-pointer"
-              >
-                {darkMode ? (
-                  <Sun className="w-[19px] h-[19px]" strokeWidth={1.75} />
-                ) : (
-                  <Moon className="w-[19px] h-[19px]" strokeWidth={1.75} />
-                )}
-              </button>
-              {account && (
-                <button
-                  type="button"
-                  onClick={() => setShowAccountModal(true)}
-                  aria-label="Account and privacy settings"
-                  className="tap-press min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-900/[0.05] dark:hover:bg-white/[0.06] cursor-pointer"
-                >
-                  <UserCog className="w-[19px] h-[19px]" strokeWidth={1.75} />
-                </button>
-              )}
-            </div>
           </div>
-        </header>
+        )}
 
-        <main className="flex-1 w-full max-w-4xl mx-auto px-4 sm:px-6 lg:px-10 pt-5 pb-24 lg:py-10">
-          {importToast && (
+        {/* TAB 1: HOME */}
+        {section === 'dashboard' && (
+          <DashboardView
+            displayName={effectiveDisplayName}
+            myAvailability={myAvailability}
+            shiftTypes={shiftTypes}
+            rotaConfig={rotaConfig}
+            rotaPatterns={rotaPatterns}
+            dayOverrides={dayOverrides}
+            manualShifts={manualShifts}
+            myPartnerShifts={shifts}
+            leaveAllowance={leaveAllowance}
+            leaveRequests={leaveRequests}
+            trips={trips}
+            sharedTrips={sharedTrips}
+            sleepLogs={sleepLogs}
+            lifeTasks={lifeTasks}
+            partnership={partnership}
+            partnerDisplayName={partnerDisplayName}
+            partnerAvailability={partnerAvailability}
+            partnerShiftTypes={partnerShiftTypes}
+            partnerRotaConfig={partnerRotaConfig}
+            partnerRotaPatterns={partnerRotaPatterns}
+            partnerManualShifts={partnerManualShifts}
+            partnerShifts={partnerShifts}
+            isOnline={isOnline && !offlineFallbackActive}
+            offlineSavedAt={offlineSavedAt}
+            onNavigate={navigateTo}
+            onInspectDate={handleInspectDate}
+            onOpenQuickAdd={handleOpenQuickAdd}
+            onOpenPatternBuilder={() => {
+              setEditingPattern(null);
+              setShowPatternBuilder(true);
+            }}
+            onOpenRosterImport={handleOpenRosterImport}
+          />
+        )}
+
+        {/* TAB 2: SCHEDULE (Calendar · Hours · Setup) */}
+        {section === 'schedule' && (
+          <div className="space-y-5">
             <div
-              role="status"
-              className="mb-5 flex items-center justify-between gap-3 rounded-2xl border border-teal-500/30 bg-teal-500/12 px-4 py-3 text-sm text-teal-900 dark:text-teal-200"
+              role="tablist"
+              aria-label="Schedule sections"
+              className="grid grid-cols-3 p-1 rounded-2xl bg-slate-200/70 dark:bg-[#111B2E] border border-slate-200/80 dark:border-white/[0.06]"
             >
-              <span>{importToast}</span>
-              <button
-                type="button"
-                onClick={() => setImportToast(null)}
-                className="text-xs font-medium opacity-75 hover:opacity-100 cursor-pointer"
-              >
-                Dismiss
-              </button>
+              {(
+                [
+                  { id: 'calendar', label: 'Calendar' },
+                  { id: 'hours', label: 'Hours' },
+                  { id: 'setup', label: 'Setup' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={scheduleSubTab === tab.id}
+                  onClick={() => setScheduleSubTab(tab.id)}
+                  className={`min-h-[42px] rounded-xl text-xs sm:text-sm font-semibold transition-colors cursor-pointer ${
+                    scheduleSubTab === tab.id
+                      ? 'bg-white dark:bg-[#1B2942] text-slate-900 dark:text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
             </div>
-          )}
 
-          {section === 'dashboard' && (
-            <DashboardView
-              displayName={effectiveDisplayName}
-              myAvailability={myAvailability}
+            {scheduleSubTab === 'calendar' && (
+              <ShiftCalendarView
+                uid={effectiveUid}
+                shiftTypes={shiftTypes}
+                rotaConfig={rotaConfig}
+                rotaPatterns={rotaPatterns}
+                dayOverrides={dayOverrides}
+                manualShifts={manualShifts}
+                myPartnerShifts={shifts}
+                homeTimeZone={homeTimeZone}
+                hasPartner={Boolean(partnership)}
+                partnerDisplayName={partnerDisplayName}
+                myAvailability={myAvailability}
+                partnerAvailability={partnerAvailability}
+                partnerRotaConfig={partnerRotaConfig}
+                partnerRotaPatterns={partnerRotaPatterns}
+                partnerShiftTypes={partnerShiftTypes}
+                partnerManualShifts={partnerManualShifts}
+                partnerShifts={partnerShifts}
+                isOnline={isOnline && !offlineFallbackActive}
+                initialSelectedDate={calendarJumpDate}
+                onClearInitialSelectedDate={() => setCalendarJumpDate(null)}
+                onOpenQuickAdd={handleOpenQuickAdd}
+                onOpenRosterImport={handleOpenRosterImport}
+              />
+            )}
+
+            {scheduleSubTab === 'hours' && (
+              <HoursAndLeaveView
+                uid={effectiveUid}
+                homeTimeZone={homeTimeZone}
+                shiftTypes={shiftTypes}
+                rotaConfig={rotaConfig}
+                rotaPatterns={rotaPatterns}
+                dayOverrides={dayOverrides}
+                manualShifts={manualShifts}
+                partnerShifts={shifts}
+                overtimeLogs={overtimeLogs}
+                isOnline={isOnline && !offlineFallbackActive}
+              />
+            )}
+
+            {scheduleSubTab === 'setup' && (
+              <ShiftSetupView
+                uid={effectiveUid}
+                shiftTypes={shiftTypes}
+                rotaConfig={rotaConfig}
+                rotaPatterns={rotaPatterns}
+                dayOverrides={dayOverrides}
+                manualShifts={manualShifts}
+                isOnline={isOnline && !offlineFallbackActive}
+                onInspectDate={handleInspectDate}
+                onOpenPatternBuilder={() => {
+                  setEditingPattern(null);
+                  setShowPatternBuilder(true);
+                }}
+                onEditPattern={(pattern) => {
+                  setEditingPattern(pattern);
+                  setShowPatternBuilder(true);
+                }}
+                onOpenRosterImport={handleOpenRosterImport}
+              />
+            )}
+          </div>
+        )}
+
+        {/* TAB 3: TIME OFF (Leave · Best Dates · Trips) */}
+        {section === 'time_off' && (
+          <div className="space-y-5">
+            <div
+              role="tablist"
+              aria-label="Time Off sections"
+              className="grid grid-cols-3 p-1 rounded-2xl bg-slate-200/70 dark:bg-[#111B2E] border border-slate-200/80 dark:border-white/[0.06]"
+            >
+              {(
+                [
+                  { id: 'leave', label: 'Leave' },
+                  { id: 'suggestions', label: 'Best Dates' },
+                  { id: 'trips', label: 'Trips' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={timeOffSubTab === tab.id}
+                  onClick={() => setTimeOffSubTab(tab.id)}
+                  className={`min-h-[42px] rounded-xl text-xs sm:text-sm font-semibold transition-colors cursor-pointer ${
+                    timeOffSubTab === tab.id
+                      ? 'bg-white dark:bg-[#1B2942] text-slate-900 dark:text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            <TimeOffView
+              uid={effectiveUid}
+              myDisplayName={effectiveDisplayName}
+              subTab={timeOffSubTab}
+              onChangeSubTab={setTimeOffSubTab}
+              homeTimeZone={homeTimeZone}
               shiftTypes={shiftTypes}
               rotaConfig={rotaConfig}
               rotaPatterns={rotaPatterns}
               dayOverrides={dayOverrides}
               manualShifts={manualShifts}
               myPartnerShifts={shifts}
+              myAvailability={myAvailability}
               leaveAllowance={leaveAllowance}
-              overtimeLogs={overtimeLogs}
-              sleepLogs={sleepLogs}
-              wellbeingCheckins={wellbeingCheckins}
-              exercisePlans={exercisePlans}
-              shoppingItems={shoppingItems}
-              householdNotes={householdNotes}
-              paySettings={paySettings}
-              moneyEntries={moneyEntries}
-              sharedBills={sharedBills}
-              lifeTasks={lifeTasks}
-              habits={habits}
-              privateShoppingItems={privateShoppingItems}
-              projects={projects}
+              leaveRequests={leaveRequests}
+              trips={trips}
+              sharedTrips={sharedTrips}
               partnership={partnership}
               partnerDisplayName={partnerDisplayName}
               partnerAvailability={partnerAvailability}
@@ -1273,198 +1276,55 @@ export default function App() {
               partnerManualShifts={partnerManualShifts}
               partnerShifts={partnerShifts}
               isOnline={isOnline && !offlineFallbackActive}
-              offlineSavedAt={offlineSavedAt}
-              onNavigate={setSection}
               onInspectDate={handleInspectDate}
-              onOpenQuickAdd={handleOpenQuickAdd}
-              onOpenPatternBuilder={() => {
-                setEditingPattern(null);
-                setShowPatternBuilder(true);
-              }}
-              onOpenRosterImport={handleOpenRosterImport}
-            />
-          )}
-
-          {section === 'calendar' && (
-            <ShiftCalendarView
-              uid={effectiveUid}
-              shiftTypes={shiftTypes}
-              rotaConfig={rotaConfig}
-              rotaPatterns={rotaPatterns}
-              dayOverrides={dayOverrides}
-              manualShifts={manualShifts}
-              myPartnerShifts={shifts}
-              homeTimeZone={homeTimeZone}
-              hasPartner={Boolean(partnership)}
-              partnerDisplayName={partnerDisplayName}
-              myAvailability={myAvailability}
-              partnerAvailability={partnerAvailability}
-              partnerRotaConfig={partnerRotaConfig}
-              partnerRotaPatterns={partnerRotaPatterns}
-              partnerShiftTypes={partnerShiftTypes}
-              partnerManualShifts={partnerManualShifts}
-              partnerShifts={partnerShifts}
-              isOnline={isOnline && !offlineFallbackActive}
-              initialSelectedDate={calendarJumpDate}
-              onClearInitialSelectedDate={() => setCalendarJumpDate(null)}
-              onOpenQuickAdd={handleOpenQuickAdd}
-              onOpenRosterImport={handleOpenRosterImport}
-            />
-          )}
-
-          {section === 'money' && account && (
-            <MoneyView
-              uid={effectiveUid}
-              account={account}
-              homeTimeZone={homeTimeZone}
-              paySettings={paySettings}
-              moneyEntries={moneyEntries}
-              budgets={budgets}
-              savingsGoals={savingsGoals}
-              sharedBills={sharedBills}
-              sharedSavingsGoals={sharedSavingsGoals}
-              partnership={partnership}
-              partnerDisplayName={partnerDisplayName || 'Partner'}
-              rotaConfig={rotaConfig}
-              rotaPatterns={rotaPatterns}
-              shiftTypes={shiftTypes}
-              dayOverrides={overridesByDate}
-              manualShifts={manualShifts}
-              partnerShifts={shifts}
-              overtimeLogs={overtimeLogs}
               onToast={(msg) => setImportToast(msg)}
             />
-          )}
+          </div>
+        )}
 
-          {section === 'money' && !account && (
-            <div className="rounded-3xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#111726] p-6 text-sm text-slate-600 dark:text-slate-300">
-              My Money requires an active internet connection so your private financial records stay securely synced.
+        {/* TAB 4: TOGETHER (Plans · Groceries) */}
+        {section === 'together' && account && (
+          <div className="space-y-5">
+            <div
+              role="tablist"
+              aria-label="Together sections"
+              className="grid grid-cols-2 p-1 rounded-2xl bg-slate-200/70 dark:bg-[#111B2E] border border-slate-200/80 dark:border-white/[0.06]"
+            >
+              {(
+                [
+                  { id: 'plans', label: 'Plans' },
+                  {
+                    id: 'groceries',
+                    label: `Groceries${
+                      shoppingItems.filter((i) => !i.checked).length > 0
+                        ? ` (${shoppingItems.filter((i) => !i.checked).length})`
+                        : ''
+                    }`,
+                  },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={togetherSubTab === tab.id}
+                  onClick={() => setTogetherSubTab(tab.id)}
+                  className={`min-h-[42px] rounded-xl text-xs sm:text-sm font-semibold transition-colors cursor-pointer ${
+                    togetherSubTab === tab.id
+                      ? 'bg-white dark:bg-[#1B2942] text-slate-900 dark:text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
             </div>
-          )}
 
-          {section === 'life' && account && (
-            <LifeView
-              uid={effectiveUid}
-              account={account}
-              homeTimeZone={homeTimeZone}
-              tasks={lifeTasks}
-              habits={habits}
-              goals={goals}
-              privateShoppingItems={privateShoppingItems}
-              sharedShoppingItems={shoppingItems}
-              privateEvents={privateEvents}
-              projects={projects}
-              partnership={partnership}
-              partnerDisplayName={partnerDisplayName || 'Partner'}
-              onToast={(msg) => setImportToast(msg)}
-            />
-          )}
-
-          {section === 'life' && !account && (
-            <div className="rounded-3xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#111726] p-6 text-sm text-slate-600 dark:text-slate-300">
-              My Life requires an active internet connection so your tasks, habits, lists, and projects stay securely synced.
-            </div>
-          )}
-
-          {section === 'wellbeing' && (
-            <WellbeingView
-              uid={effectiveUid}
-              homeTimeZone={homeTimeZone}
-              sleepLogs={sleepLogs}
-              wellbeingCheckins={wellbeingCheckins}
-              exercisePlans={exercisePlans}
-              rotaConfig={rotaConfig}
-              rotaPatterns={rotaPatterns}
-              shiftTypes={shiftTypes}
-              dayOverrides={overridesByDate}
-              manualShifts={manualShifts}
-              partnerShifts={shifts}
-              onToast={(msg) => setImportToast(msg)}
-            />
-          )}
-
-          {section === 'hours' && (
-            <HoursAndLeaveView
-              uid={effectiveUid}
-              homeTimeZone={homeTimeZone}
-              shiftTypes={shiftTypes}
-              rotaConfig={rotaConfig}
-              rotaPatterns={rotaPatterns}
-              dayOverrides={dayOverrides}
-              manualShifts={manualShifts}
-              partnerShifts={shifts}
-              leaveAllowance={leaveAllowance}
-              overtimeLogs={overtimeLogs}
-              isOnline={isOnline && !offlineFallbackActive}
-              onInspectDate={handleInspectDate}
-            />
-          )}
-
-          {section === 'insights' && (
-            <InsightsView
-              uid={effectiveUid}
-              isOnline={isOnline && !offlineFallbackActive}
-              aiAssistantEnabled={Boolean(account?.aiAssistantEnabled)}
-              homeTimeZone={homeTimeZone}
-              myAvailability={myAvailability}
-              shiftTypes={shiftTypes}
-              rotaConfig={rotaConfig}
-              rotaPatterns={rotaPatterns}
-              dayOverrides={dayOverrides}
-              manualShifts={manualShifts}
-              myPartnerShifts={shifts}
-              overtimeLogs={overtimeLogs}
-              sleepLogs={sleepLogs}
-              wellbeingCheckins={wellbeingCheckins}
-              exercisePlans={exercisePlans}
-              privateEvents={privateEvents}
-              sharedEvents={sharedEvents}
-              lifeTasks={lifeTasks}
-              habits={habits}
-              goals={goals}
-              projects={projects}
-              savingsGoals={savingsGoals}
-              partnership={partnership}
-              partnerDisplayName={partnerDisplayName}
-              partnerAvailability={partnerAvailability}
-              partnerShiftTypes={partnerShiftTypes}
-              partnerRotaConfig={partnerRotaConfig}
-              partnerRotaPatterns={partnerRotaPatterns}
-              partnerManualShifts={partnerManualShifts}
-              partnerShifts={partnerShifts}
-              partnerSharedEvents={partnerSharedEvents}
-              coupleIdeas={coupleIdeas}
-              sharedSavingsGoals={sharedSavingsGoals}
-              onNavigate={setSection}
-              onInspectDate={handleInspectDate}
-            />
-          )}
-
-          {section === 'setup' && (
-            <ShiftSetupView
-              uid={effectiveUid}
-              shiftTypes={shiftTypes}
-              rotaConfig={rotaConfig}
-              rotaPatterns={rotaPatterns}
-              dayOverrides={dayOverrides}
-              manualShifts={manualShifts}
-              isOnline={isOnline && !offlineFallbackActive}
-              onInspectDate={handleInspectDate}
-              onOpenPatternBuilder={() => {
-                setEditingPattern(null);
-                setShowPatternBuilder(true);
-              }}
-              onEditPattern={(pattern) => {
-                setEditingPattern(pattern);
-                setShowPatternBuilder(true);
-              }}
-              onOpenRosterImport={handleOpenRosterImport}
-            />
-          )}
-
-          {section === 'together' && account && (
             <TogetherView
               uid={effectiveUid}
+              subTab={togetherSubTab}
+              isOnline={isOnline && !offlineFallbackActive}
+              onChangeSubTab={setTogetherSubTab}
               account={account}
               myAvailability={myAvailability}
               partnership={partnership}
@@ -1491,12 +1351,6 @@ export default function App() {
               wellbeingLogsCount={
                 sleepLogs.length + wellbeingCheckins.length + exercisePlans.length
               }
-              privateMoneyCount={
-                (paySettings ? 1 : 0) +
-                moneyEntries.length +
-                budgets.length +
-                savingsGoals.length
-              }
               privateLifeCount={
                 lifeTasks.length +
                 habits.length +
@@ -1507,38 +1361,148 @@ export default function App() {
               shoppingItems={shoppingItems}
               coupleIdeas={coupleIdeas}
               householdNotes={householdNotes}
-              sharedBills={sharedBills}
-              sharedSavingsGoals={sharedSavingsGoals}
-              currency={paySettings?.currency || account.currency || 'GBP'}
               initialInviteCode={pendingInviteCode}
               onClearInitialInvite={handleClearInitialInvite}
               onOpenRosterImport={handleOpenRosterImport}
             />
-          )}
+          </div>
+        )}
 
-          {section === 'together' && !account && (
-            <div className="rounded-3xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#111726] p-6 text-sm text-slate-600 dark:text-slate-300">
-              Partner linking and shared schedules require an active internet connection. Your
-              personal Home screen and Calendar remain available offline.
+        {section === 'together' && !account && (
+          <div className="rounded-3xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#111726] p-6 text-sm text-slate-600 dark:text-slate-300">
+            Partner linking and live groceries require an internet connection. Your Home screen and
+            Schedule remain available offline.
+          </div>
+        )}
+
+        {/* TAB 5: YOU (Wellbeing · Life · Insights) */}
+        {section === 'you' && (
+          <div className="space-y-5">
+            <div
+              role="tablist"
+              aria-label="You sections"
+              className="grid grid-cols-3 p-1 rounded-2xl bg-slate-200/70 dark:bg-[#111B2E] border border-slate-200/80 dark:border-white/[0.06]"
+            >
+              {(
+                [
+                  { id: 'wellbeing', label: 'Wellbeing' },
+                  { id: 'life', label: 'Life' },
+                  { id: 'insights', label: 'Insights' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={youSubTab === tab.id}
+                  onClick={() => setYouSubTab(tab.id)}
+                  className={`min-h-[42px] rounded-xl text-xs sm:text-sm font-semibold transition-colors cursor-pointer ${
+                    youSubTab === tab.id
+                      ? 'bg-white dark:bg-[#1B2942] text-slate-900 dark:text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
             </div>
-          )}
-        </main>
-      </div>
 
-      {/* iPhone-First Fixed Bottom Navigation Bar */}
+            {youSubTab === 'wellbeing' && (
+              <WellbeingView
+                uid={effectiveUid}
+                homeTimeZone={homeTimeZone}
+                sleepLogs={sleepLogs}
+                wellbeingCheckins={wellbeingCheckins}
+                exercisePlans={exercisePlans}
+                rotaConfig={rotaConfig}
+                rotaPatterns={rotaPatterns}
+                shiftTypes={shiftTypes}
+                dayOverrides={overridesByDate}
+                manualShifts={manualShifts}
+                partnerShifts={shifts}
+                onToast={(msg) => setImportToast(msg)}
+              />
+            )}
+
+            {youSubTab === 'life' && account && (
+              <LifeView
+                uid={effectiveUid}
+                account={account}
+                homeTimeZone={homeTimeZone}
+                tasks={lifeTasks}
+                habits={habits}
+                goals={goals}
+                privateShoppingItems={privateShoppingItems}
+                sharedShoppingItems={shoppingItems}
+                privateEvents={privateEvents}
+                projects={projects}
+                partnership={partnership}
+                partnerDisplayName={partnerDisplayName || 'Partner'}
+                onToast={(msg) => setImportToast(msg)}
+              />
+            )}
+
+            {youSubTab === 'life' && !account && (
+              <div className="rounded-3xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#111726] p-6 text-sm text-slate-600 dark:text-slate-300">
+                Reconnect to sync your tasks, habits, lists, and projects.
+              </div>
+            )}
+
+            {youSubTab === 'insights' && (
+              <InsightsView
+                uid={effectiveUid}
+                isOnline={isOnline && !offlineFallbackActive}
+                aiAssistantEnabled={Boolean(account?.aiAssistantEnabled)}
+                homeTimeZone={homeTimeZone}
+                myAvailability={myAvailability}
+                shiftTypes={shiftTypes}
+                rotaConfig={rotaConfig}
+                rotaPatterns={rotaPatterns}
+                dayOverrides={dayOverrides}
+                manualShifts={manualShifts}
+                myPartnerShifts={shifts}
+                overtimeLogs={overtimeLogs}
+                sleepLogs={sleepLogs}
+                wellbeingCheckins={wellbeingCheckins}
+                exercisePlans={exercisePlans}
+                privateEvents={privateEvents}
+                sharedEvents={sharedEvents}
+                lifeTasks={lifeTasks}
+                habits={habits}
+                goals={goals}
+                projects={projects}
+                partnership={partnership}
+                partnerDisplayName={partnerDisplayName}
+                partnerAvailability={partnerAvailability}
+                partnerShiftTypes={partnerShiftTypes}
+                partnerRotaConfig={partnerRotaConfig}
+                partnerRotaPatterns={partnerRotaPatterns}
+                partnerManualShifts={partnerManualShifts}
+                partnerShifts={partnerShifts}
+                partnerSharedEvents={partnerSharedEvents}
+                coupleIdeas={coupleIdeas}
+                onNavigate={navigateTo}
+                onInspectDate={handleInspectDate}
+              />
+            )}
+          </div>
+        )}
+      </main>
+
+      {/* Mobile 5-Tab Bottom Navigation Bar */}
       <nav
         aria-label="Bottom navigation"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-slate-900/[0.08] dark:border-white/[0.08] bg-[#F3F6FB] dark:bg-[#0A1120] pb-safe"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-slate-900/[0.08] dark:border-white/[0.08] bg-[#F3F6FB]/95 dark:bg-[#0A1120]/95 backdrop-blur-md pb-safe"
       >
         <div className="grid grid-cols-5 h-[58px] max-w-lg mx-auto">
-          {MOBILE_NAV_ITEMS.map((item) => {
+          {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = section === item.id;
             return (
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setSection(item.id)}
+                onClick={() => navigateTo(item.id)}
                 className={`tap-press relative min-h-[44px] flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors ${
                   active
                     ? 'text-amber-600 dark:text-amber-400'
@@ -1557,7 +1521,7 @@ export default function App() {
                     active ? 'font-semibold' : 'font-medium'
                   }`}
                 >
-                  {item.shortLabel}
+                  {item.label}
                 </span>
               </button>
             );

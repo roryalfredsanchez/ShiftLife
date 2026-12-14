@@ -15,7 +15,13 @@ const MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024; // 8 MB cap
 const FETCH_TIMEOUT_MS = 10_000;
 const MAX_REDIRECTS = 3;
 
-const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const ALLOWED_IMAGE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/heic',
+  'image/heif',
+]);
 const GOOGLE_CERTS_URL =
   'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
 
@@ -326,19 +332,49 @@ async function fetchPublicIcsFeed(initialUrl: string): Promise<string> {
   throw new Error('Unable to fetch calendar feed.');
 }
 
+function normalizeImageMime(raw: string): string {
+  const lower = raw.trim().toLowerCase();
+  if (lower === 'image/jpg' || lower === 'image/pjpeg') return 'image/jpeg';
+  if (lower === 'image/heic-sequence') return 'image/heic';
+  if (lower === 'image/heif-sequence') return 'image/heif';
+  return lower;
+}
+
+function detectImageMimeFromMagicBytes(buf: Buffer): string | null {
+  if (buf.length < 12) return null;
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return 'image/png';
+  }
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  // ISO Base Media File Format (HEIC / HEIF): bytes 4..7 == 'ftyp', brand at 8..11
+  if (buf.subarray(4, 8).toString('ascii') === 'ftyp') {
+    const brand = buf.subarray(8, 12).toString('ascii').toLowerCase();
+    if (['heic', 'heix', 'hevc', 'hevx'].includes(brand)) return 'image/heic';
+    if (['mif1', 'msf1', 'heif', 'heim', 'heis', 'hevm', 'hevs'].includes(brand)) {
+      return 'image/heif';
+    }
+  }
+  return null;
+}
+
 function verifyImageMagicBytes(buf: Buffer, mimeType: string): boolean {
-  if (buf.length < 12) return false;
-  if (mimeType === 'image/png') {
-    return buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
-  }
-  if (mimeType === 'image/jpeg') {
-    return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
-  }
-  if (mimeType === 'image/webp') {
-    return (
-      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
-      buf.subarray(8, 12).toString('ascii') === 'WEBP'
-    );
+  const detected = detectImageMimeFromMagicBytes(buf);
+  if (!detected) return false;
+  if (detected === mimeType) return true;
+  // Allow HEIC/HEIF interchangeability since iOS labels both interchangeably
+  if (
+    (detected === 'image/heic' || detected === 'image/heif') &&
+    (mimeType === 'image/heic' || mimeType === 'image/heif')
+  ) {
+    return true;
   }
   return false;
 }
@@ -492,7 +528,7 @@ async function parseRosterScreenshotWithGemini(params: {
 
   const GEMINI_SCAN_TIMEOUT_MS = 45_000;
   const geminiPromise = ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+    model: 'gemini-3.5-flash',
     contents: {
       parts: [
         {
@@ -818,7 +854,8 @@ async function startServer() {
       return;
     }
 
-    const mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim().toLowerCase() : '';
+    const requestedMime =
+      typeof req.body?.mimeType === 'string' ? normalizeImageMime(req.body.mimeType) : '';
     const imageBase64Raw = typeof req.body?.imageBase64 === 'string' ? req.body.imageBase64.trim() : '';
     const homeTimeZone = resolveValidIanaTimeZone(req.body?.homeTimeZone, 'Europe/London');
     const referenceYearMonth =
@@ -828,28 +865,34 @@ async function startServer() {
         : new Date().toISOString().slice(0, 7);
     const knownCodes = sanitizeKnownCodes(req.body?.knownCodes);
 
-    if (!ALLOWED_IMAGE_MIMES.has(mimeType)) {
-      res.status(400).json({ error: 'Please upload a PNG, JPEG, or WebP screenshot.' });
-      return;
-    }
-
     // Strip optional data URL prefix if client sent one
     const base64Clean = imageBase64Raw.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '');
     if (!base64Clean || base64Clean.length > 11 * 1024 * 1024) {
-      res.status(400).json({ error: 'Screenshot is empty or exceeds the 8 MB limit.' });
+      res.status(400).json({ error: 'Photo is empty or exceeds the 8 MB upload limit.' });
       return;
     }
 
     const decoded = Buffer.from(base64Clean, 'base64');
     if (decoded.length < 64 || decoded.length > MAX_SCREENSHOT_BYTES) {
-      res.status(400).json({ error: 'Screenshot must be smaller than 8 MB.' });
-      return;
-    }
-    if (!verifyImageMagicBytes(decoded, mimeType)) {
-      res.status(400).json({ error: 'The uploaded file does not match a valid PNG, JPEG, or WebP image.' });
+      res.status(400).json({ error: 'Photo must be smaller than 8 MB after optimisation.' });
       return;
     }
 
+    // Detect real MIME from magic bytes so mobile gallery files with blank/generic MIME work safely
+    const detectedMime = detectImageMimeFromMagicBytes(decoded);
+    const mimeType =
+      detectedMime && ALLOWED_IMAGE_MIMES.has(detectedMime)
+        ? detectedMime
+        : requestedMime;
+
+    if (!ALLOWED_IMAGE_MIMES.has(mimeType) || !verifyImageMagicBytes(decoded, mimeType)) {
+      res.status(400).json({
+        error: 'Please choose a valid photo or screenshot (JPEG, PNG, WebP, or iPhone HEIC).',
+      });
+      return;
+    }
+
+    const startedAt = Date.now();
     try {
       const result = await parseRosterScreenshotWithGemini({
         base64Data: base64Clean,
@@ -860,7 +903,14 @@ async function startServer() {
       });
       res.status(200).json(result);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Could not read that screenshot.';
+      const msg = err instanceof Error ? err.message : 'Could not read that roster photo.';
+      console.error('[roster-screenshot] scan failed', {
+        model: 'gemini-3.5-flash',
+        mimeType,
+        bytes: decoded.length,
+        latencyMs: Date.now() - startedAt,
+        error: msg.slice(0, 200),
+      });
       const status =
         /PERMISSION_DENIED|API_KEY_INVALID/i.test(msg)
           ? 502
@@ -870,7 +920,7 @@ async function startServer() {
       res.status(status).json({
         error:
           status === 429
-            ? 'Gemini rate limit reached. Please wait a moment and try again.'
+            ? 'AI scanner is busy right now. Please wait a moment and try again.'
             : msg,
       });
     }
@@ -1196,96 +1246,96 @@ async function startServer() {
     const dayOffByDate = new Map(cleanDaysOff.map((d) => [d.date, d]));
 
     const systemInstruction = [
-      'You are an optional, practical day-off planner for shift workers.',
-      'Use ONLY the schedule, aggregate sleep/energy summary, open tasks, active goals, and (if partnerLinked is true) partner-shared free windows and couple ideas provided in the prompt.',
-      'Safety rules (non-negotiable):',
-      '- Never give medical advice, diagnose sleep or health conditions, or claim someone is fit or unfit to work or drive.',
-      '- Keep recovery tips general, calm, and cautious.',
-      '- On any day with isPostNightRecovery=true, protect the morning and early afternoon for daytime rest — NEVER suggest early-morning errands or strenuous workouts before 15:30.',
-      '- Avoid overlapping with existingOwnEvents or partnerSharedEvents.',
-      '- Only suggest partner plans (includesPartner=true, suggestedTarget="shared_date_plan") when partnerLinked=true AND the suggested time fits inside one of that date\'s partnerTogetherWindows.',
-      '- Return 3 to 5 clear, realistic, unhurried suggestions. Remember you only suggest; nothing is changed until the user confirms.',
+      'Practical day-off planner for shift workers. Use ONLY the JSON data given.',
+      'Rules: no medical/driving-fitness advice; keep rest tips general and calm.',
+      'If isPostNightRecovery=true, keep morning/early afternoon for rest (no errands/exercise before 15:30).',
+      'Avoid existingOwnEvents and partnerSharedEvents. Only set includesPartner=true and suggestedTarget="shared_date_plan" when partnerLinked=true AND inside partnerTogetherWindows.',
+      'Return 3-5 short, realistic suggestions.',
     ].join('\n');
 
-    const promptText = JSON.stringify(
-      {
-        homeTimeZone,
-        focus,
-        userNote: userNote || undefined,
-        partnerLinked,
-        partnerFirstName: partnerLinked ? partnerFirstName : undefined,
-        daysOff: cleanDaysOff,
-        sleepAndEnergySummary: sleepSummary,
-        openTasks: cleanTasks,
-        activeGoals: cleanGoals,
-        coupleIdeas: partnerLinked ? cleanCoupleIdeas : [],
-      },
-      null,
-      2
-    );
+    // Compact minified JSON containing only essential planning fields (cuts token count >3x)
+    const compactPayload = {
+      tz: homeTimeZone,
+      focus,
+      ...(userNote ? { note: userNote } : {}),
+      partnerLinked,
+      ...(partnerLinked && partnerFirstName ? { partner: partnerFirstName } : {}),
+      daysOff: cleanDaysOff.slice(0, 5).map((d) => ({
+        date: d.date,
+        day: d.weekday,
+        ...(d.prevDayShift ? { prev: d.prevDayShift } : {}),
+        ...(d.nextDayShift ? { next: d.nextDayShift } : {}),
+        postNight: d.isPostNightRecovery,
+        ...(d.existingOwnEvents.length > 0 ? { busy: d.existingOwnEvents } : {}),
+        ...(d.partnerTogetherWindows.length > 0 ? { together: d.partnerTogetherWindows } : {}),
+        ...(d.partnerSharedEvents.length > 0 ? { partnerEvents: d.partnerSharedEvents } : {}),
+      })),
+      ...(sleepSummary.avgSleepHoursRecent !== null ||
+      sleepSummary.postNightAvgSleepHours !== null ||
+      sleepSummary.avgEnergyOutOf5 !== null ||
+      sleepSummary.avgFatigueOutOf5 !== null
+        ? {
+            rest: {
+              ...(sleepSummary.avgSleepHoursRecent !== null
+                ? { avgSleepHrs: sleepSummary.avgSleepHoursRecent }
+                : {}),
+              ...(sleepSummary.postNightAvgSleepHours !== null
+                ? { postNightSleepHrs: sleepSummary.postNightAvgSleepHours }
+                : {}),
+              ...(sleepSummary.avgEnergyOutOf5 !== null
+                ? { avgEnergy: sleepSummary.avgEnergyOutOf5 }
+                : {}),
+              ...(sleepSummary.avgFatigueOutOf5 !== null
+                ? { avgFatigue: sleepSummary.avgFatigueOutOf5 }
+                : {}),
+            },
+          }
+        : {}),
+      ...(cleanTasks.length > 0 ? { tasks: cleanTasks.slice(0, 6) } : {}),
+      ...(cleanGoals.length > 0 ? { goals: cleanGoals.slice(0, 3) } : {}),
+      ...(partnerLinked && cleanCoupleIdeas.length > 0 ? { ideas: cleanCoupleIdeas.slice(0, 5) } : {}),
+    };
+    const promptText = JSON.stringify(compactPayload);
+
+    const DAY_OFF_MODEL = 'gemini-3.5-flash-lite';
+    const GEMINI_PLAN_TIMEOUT_MS = 25_000;
+    const startedAt = Date.now();
 
     try {
       const ai = createGeminiClient();
-      const GEMINI_PLAN_TIMEOUT_MS = 35_000;
       const geminiPromise = ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: `Create a calm, practical day-off plan from this shift context:\n${promptText}`,
+        model: DAY_OFF_MODEL,
+        contents: `Suggest a day-off plan from this JSON:\n${promptText}`,
         config: {
           systemInstruction,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          maxOutputTokens: 1024,
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
             properties: {
-              summary: {
-                type: Type.STRING,
-                description: 'Concise 1-2 sentence plain-English overview of the suggested plan.',
-              },
-              cautionNote: {
-                type: Type.STRING,
-                description:
-                  'Short general, non-medical recovery note when coming off nights or low sleep, or empty string.',
-              },
+              summary: { type: Type.STRING },
+              cautionNote: { type: Type.STRING },
               suggestions: {
                 type: Type.ARRAY,
                 items: {
                   type: Type.OBJECT,
                   properties: {
-                    date: {
-                      type: Type.STRING,
-                      description: 'Must be one of the provided daysOff dates in YYYY-MM-DD format.',
-                    },
-                    startTime: {
-                      type: Type.STRING,
-                      description: 'Start time in 24-hour HH:MM format.',
-                    },
-                    endTime: {
-                      type: Type.STRING,
-                      description: 'End time in 24-hour HH:MM format.',
-                    },
-                    durationMinutes: {
-                      type: Type.INTEGER,
-                      description: 'Duration in minutes (15 to 360).',
-                    },
-                    title: {
-                      type: Type.STRING,
-                      description: 'Short clear action title (max 80 chars).',
-                    },
+                    date: { type: Type.STRING },
+                    startTime: { type: Type.STRING },
+                    endTime: { type: Type.STRING },
+                    durationMinutes: { type: Type.INTEGER },
+                    title: { type: Type.STRING },
                     category: {
                       type: Type.STRING,
-                      description: 'One of: "rest", "errand", "exercise", "together", "personal".',
+                      enum: ['rest', 'errand', 'exercise', 'together', 'personal'],
                     },
-                    reason: {
-                      type: Type.STRING,
-                      description: 'Brief reason why this fits the user\'s rota (max 160 chars).',
-                    },
+                    reason: { type: Type.STRING },
                     suggestedTarget: {
                       type: Type.STRING,
-                      description: 'One of: "task", "reminder", "exercise", "shared_date_plan".',
+                      enum: ['task', 'reminder', 'exercise', 'shared_date_plan'],
                     },
-                    includesPartner: {
-                      type: Type.BOOLEAN,
-                    },
+                    includesPartner: { type: Type.BOOLEAN },
                   },
                   required: [
                     'date',
@@ -1313,7 +1363,7 @@ async function startServer() {
           geminiPromise,
           new Promise<never>((_, reject) => {
             timeoutId = setTimeout(
-              () => reject(new Error('Planning took too long. Please try again in a moment.')),
+              () => reject(new Error('AI_TIMEOUT')),
               GEMINI_PLAN_TIMEOUT_MS
             );
           }),
@@ -1324,14 +1374,19 @@ async function startServer() {
 
       const rawText = response.text;
       if (!rawText) {
-        throw new Error('Assistant returned an empty response. Please try again.');
+        throw new Error('AI_EMPTY_RESPONSE');
       }
 
-      const parsed = JSON.parse(rawText) as {
+      let parsed: {
         summary?: string;
         cautionNote?: string;
         suggestions?: Array<Record<string, unknown>>;
       };
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        throw new Error('AI_INVALID_JSON');
+      }
 
       const validCategories = new Set(['rest', 'errand', 'exercise', 'together', 'personal']);
       const validTargets = new Set(['task', 'reminder', 'exercise', 'shared_date_plan']);
@@ -1419,18 +1474,37 @@ async function startServer() {
       });
     } catch (err) {
       refundUserDayOffUsage(uid);
-      const msg = err instanceof Error ? err.message : 'Could not generate day-off suggestions right now.';
-      const status =
-        /PERMISSION_DENIED|API_KEY_INVALID/i.test(msg)
-          ? 502
-          : /RESOURCE_EXHAUSTED|429/i.test(msg)
-            ? 429
-            : 500;
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const latencyMs = Date.now() - startedAt;
+      console.error('[day-off-assistant] request failed', {
+        model: DAY_OFF_MODEL,
+        latencyMs,
+        promptChars: promptText.length,
+        daysCount: cleanDaysOff.length,
+        error: rawMsg.slice(0, 240),
+      });
+
+      let status = 500;
+      let userError = 'Could not generate a plan right now. Please try again.';
+      if (rawMsg === 'AI_TIMEOUT') {
+        status = 504;
+        userError = 'The AI service timed out after 25 seconds. Please try again.';
+      } else if (/API_KEY_INVALID|PERMISSION_DENIED|GEMINI_API_KEY/i.test(rawMsg)) {
+        status = 502;
+        userError = 'AI service is not configured correctly on the server (check GEMINI_API_KEY).';
+      } else if (/RESOURCE_EXHAUSTED|429|quota/i.test(rawMsg)) {
+        status = 429;
+        userError = 'AI service rate limit reached. Wait a minute and try again.';
+      } else if (/NOT_FOUND|404|model/i.test(rawMsg)) {
+        status = 502;
+        userError = 'Configured AI model is currently unavailable. Please try again shortly.';
+      } else if (rawMsg === 'AI_EMPTY_RESPONSE' || rawMsg === 'AI_INVALID_JSON') {
+        status = 502;
+        userError = 'AI returned an unreadable response. Please tap Suggest again.';
+      }
+
       res.status(status).json({
-        error:
-          status === 429
-            ? 'AI service is busy right now. Please wait a moment and try again.'
-            : msg,
+        error: userError,
         usage: getUserDayOffUsage(uid),
       });
     }

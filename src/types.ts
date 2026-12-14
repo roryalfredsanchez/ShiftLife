@@ -31,14 +31,16 @@ export type LiveShiftStatus = 'on_shift' | 'on_leave' | 'off';
 
 export type NavSection =
   | 'dashboard'
-  | 'calendar'
-  | 'wellbeing'
-  | 'hours'
-  | 'money'
-  | 'life'
-  | 'insights'
-  | 'setup'
-  | 'together';
+  | 'schedule'
+  | 'time_off'
+  | 'together'
+  | 'you';
+export type ScheduleSubTab = 'calendar' | 'hours' | 'setup';
+export type TimeOffSubTab = 'leave' | 'suggestions' | 'trips';
+export type TogetherSubTab = 'plans' | 'groceries';
+export type YouSubTab = 'wellbeing' | 'life' | 'insights';
+export type UkBankHolidayRegion = 'england-and-wales' | 'scotland' | 'northern-ireland';
+export type LeaveRequestStatus = 'planned' | 'requested' | 'approved' | 'declined';
 export type LeaveAllowanceUnit = 'days' | 'hours';
 export type OvertimeCompensation = 'paid' | 'toil';
 export type ExerciseActivityType = 'walk' | 'run' | 'gym' | 'yoga' | 'cycle' | 'swim' | 'home' | 'other';
@@ -94,6 +96,49 @@ export interface LeaveAllowanceConfig {
   carriedOver: number;
   leaveYearStartMonth: number; // 1..12
   leaveYearStartDay: number;   // 1..28
+  ukRegion?: UkBankHolidayRegion;
+  updatedAt?: Timestamp;
+}
+
+export interface LeaveRequest {
+  id: string;
+  ownerId: string;
+  title: string;
+  startDate: string; // YYYY-MM-DD
+  endDate: string;   // YYYY-MM-DD
+  deductionAmount: number; // Days or hours deducted from balance
+  status: LeaveRequestStatus;
+  note: string;
+  sharedEventId: string; // Empty string if private, or users/{uid}/sharedEvents doc id when shared
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface Trip {
+  id: string;
+  ownerId: string;
+  title: string;
+  destination: string;
+  startDate: string; // YYYY-MM-DD
+  endDate: string;   // YYYY-MM-DD
+  notes: string;
+  checklist: string[]; // Encoded items: '0:Passport' (unchecked) or '1:Passport' (checked)
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface SharedTrip {
+  id: string;
+  pairId: string;
+  addedByUid: string;
+  addedByName: string;
+  title: string;
+  destination: string;
+  startDate: string; // YYYY-MM-DD
+  endDate: string;   // YYYY-MM-DD
+  notes: string;
+  checklist: string[]; // Encoded items: '0:Passport' or '1:Passport'
+  createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
 

@@ -39,6 +39,8 @@ import type {
   HouseholdNoteKind,
   LeaveAllowanceConfig,
   LeaveAllowanceUnit,
+  LeaveRequest,
+  LeaveRequestStatus,
   LifeProject,
   LifeTask,
   ManualShift,
@@ -65,6 +67,7 @@ import type {
   SharedBill,
   SharedEvent,
   SharedSavingsGoal,
+  SharedTrip,
   ShiftCategory,
   ShiftColor,
   ShiftKind,
@@ -74,6 +77,8 @@ import type {
   SleepType,
   TaskPriority,
   ThemePreference,
+  Trip,
+  UkBankHolidayRegion,
   UserAccount,
   WellbeingCheckin,
   WellbeingMood,
@@ -2168,6 +2173,7 @@ const SHARED_DELETE_PARTNERSHIP_SUBS = [
 const CREATOR_ONLY_DELETE_PARTNERSHIP_SUBS = [
   'sharedBills',
   'sharedSavingsGoals',
+  'sharedTrips',
 ] as const;
 
 async function teardownPartnershipWithSharedCleanup(
@@ -2671,6 +2677,7 @@ export async function saveLeaveAllowance(
     carriedOver: number;
     leaveYearStartMonth: number;
     leaveYearStartDay: number;
+    ukRegion?: UkBankHolidayRegion;
   }
 ): Promise<void> {
   const ref = doc(db, 'users', uid, 'leaveAllowance', 'current');
@@ -2680,6 +2687,7 @@ export async function saveLeaveAllowance(
     carriedOver: clampNum(Number(input.carriedOver) || 0, -500, 1000),
     leaveYearStartMonth: clampNum(Math.round(input.leaveYearStartMonth), 1, 12),
     leaveYearStartDay: clampNum(Math.round(input.leaveYearStartDay), 1, 28),
+    ukRegion: input.ukRegion ?? 'england-and-wales',
     updatedAt: serverTimestamp(),
   };
 
@@ -2695,6 +2703,349 @@ export async function saveLeaveAllowance(
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `users/${uid}/leaveAllowance/current`);
+  }
+}
+
+// ============================================================================
+// V2.0 TIME OFF: LEAVE REQUESTS, PRIVATE TRIPS & OPT-IN SHARED TRIPS
+// ============================================================================
+
+function sanitizeChecklist(items: string[]): string[] {
+  return items
+    .map((raw) => {
+      const trimmed = String(raw || '').trim();
+      if (trimmed.startsWith('0:') || trimmed.startsWith('1:')) {
+        const prefix = trimmed.slice(0, 2);
+        const text = trimmed.slice(2).trim().slice(0, 138);
+        return text ? `${prefix}${text}` : '';
+      }
+      const text = trimmed.slice(0, 138);
+      return text ? `0:${text}` : '';
+    })
+    .filter((x) => x.length >= 3)
+    .slice(0, 30);
+}
+
+export async function saveLeaveRequest(
+  uid: string,
+  input: {
+    id?: string;
+    title: string;
+    startDate: string;
+    endDate: string;
+    deductionAmount: number;
+    status: LeaveRequestStatus;
+    note: string;
+    shareWithPartner?: boolean;
+    existingSharedEventId?: string;
+  }
+): Promise<string> {
+  const isUpdate = Boolean(input.id);
+  const requestId = input.id || makeSafeId('lvr');
+  const startDate = clampStr(input.startDate, 10);
+  const endDate = clampStr(input.endDate, 10) >= startDate ? clampStr(input.endDate, 10) : startDate;
+  const cleanTitle = clampStr(input.title, 100) || 'Annual leave';
+  const cleanNote = clampStr(input.note, 400);
+  const deductionAmount = clampNum(Math.round(Number(input.deductionAmount) * 10) / 10, 0, 1000);
+
+  let sharedEventId = input.existingSharedEventId || '';
+  const batch = writeBatch(db);
+
+  if (input.shareWithPartner && input.status !== 'declined') {
+    const evtId = sharedEventId || makeSafeId('evt');
+    sharedEventId = evtId;
+    const evtRef = doc(db, 'users', uid, 'sharedEvents', evtId);
+    const evtPayload = {
+      title: clampStr(`Time off: ${cleanTitle}`, 120),
+      kind: 'event' as EventKind,
+      startAt: `${startDate}T00:00`,
+      endAt: `${endDate}T23:59`,
+      location: '',
+      sharedNote: clampStr(input.status === 'approved' ? 'Approved leave' : 'Planned time off', 400),
+      completed: false,
+      updatedAt: serverTimestamp(),
+    };
+    const existingEvt = input.existingSharedEventId ? await getDoc(evtRef) : null;
+    if (existingEvt?.exists()) {
+      batch.update(evtRef, evtPayload);
+    } else {
+      batch.set(evtRef, {
+        ownerId: uid,
+        ...evtPayload,
+        createdAt: serverTimestamp(),
+      });
+    }
+  } else if (sharedEventId) {
+    batch.delete(doc(db, 'users', uid, 'sharedEvents', sharedEventId));
+    sharedEventId = '';
+  }
+
+  const ref = doc(db, 'users', uid, 'leaveRequests', requestId);
+  const fields = {
+    title: cleanTitle,
+    startDate,
+    endDate,
+    deductionAmount,
+    status: input.status,
+    note: cleanNote,
+    sharedEventId,
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    if (isUpdate) {
+      batch.update(ref, fields);
+    } else {
+      batch.set(ref, {
+        ownerId: uid,
+        ...fields,
+        createdAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+    return requestId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${uid}/leaveRequests/${requestId}`);
+  }
+}
+
+export async function updateLeaveRequestStatus(
+  uid: string,
+  req: LeaveRequest,
+  status: LeaveRequestStatus
+): Promise<void> {
+  await saveLeaveRequest(uid, {
+    id: req.id,
+    title: req.title,
+    startDate: req.startDate,
+    endDate: req.endDate,
+    deductionAmount: req.deductionAmount,
+    status,
+    note: req.note,
+    shareWithPartner: Boolean(req.sharedEventId) && status !== 'declined',
+    existingSharedEventId: req.sharedEventId,
+  });
+}
+
+export async function toggleLeaveRequestShared(
+  uid: string,
+  req: LeaveRequest,
+  shareWithPartner: boolean
+): Promise<void> {
+  await saveLeaveRequest(uid, {
+    id: req.id,
+    title: req.title,
+    startDate: req.startDate,
+    endDate: req.endDate,
+    deductionAmount: req.deductionAmount,
+    status: req.status,
+    note: req.note,
+    shareWithPartner,
+    existingSharedEventId: req.sharedEventId,
+  });
+}
+
+export async function deleteLeaveRequest(uid: string, req: LeaveRequest): Promise<void> {
+  try {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'users', uid, 'leaveRequests', req.id));
+    if (req.sharedEventId) {
+      batch.delete(doc(db, 'users', uid, 'sharedEvents', req.sharedEventId));
+    }
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `users/${uid}/leaveRequests/${req.id}`);
+  }
+}
+
+export async function saveTrip(
+  uid: string,
+  input: {
+    id?: string;
+    title: string;
+    destination: string;
+    startDate: string;
+    endDate: string;
+    notes: string;
+    checklist: string[];
+  }
+): Promise<string> {
+  const isUpdate = Boolean(input.id);
+  const tripId = input.id || makeSafeId('trp');
+  const startDate = clampStr(input.startDate, 10);
+  const endDate = clampStr(input.endDate, 10) >= startDate ? clampStr(input.endDate, 10) : startDate;
+  const fields = {
+    title: clampStr(input.title, 100) || 'Holiday',
+    destination: clampStr(input.destination, 100),
+    startDate,
+    endDate,
+    notes: clampStr(input.notes, 600),
+    checklist: sanitizeChecklist(input.checklist),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    const ref = doc(db, 'users', uid, 'trips', tripId);
+    if (isUpdate) {
+      await updateDoc(ref, fields);
+    } else {
+      await setDoc(ref, {
+        ownerId: uid,
+        ...fields,
+        createdAt: serverTimestamp(),
+      });
+    }
+    return tripId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${uid}/trips/${tripId}`);
+  }
+}
+
+export async function updateTripChecklist(
+  uid: string,
+  tripId: string,
+  checklist: string[]
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'users', uid, 'trips', tripId), {
+      checklist: sanitizeChecklist(checklist),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}/trips/${tripId}`);
+  }
+}
+
+export async function deleteTrip(uid: string, tripId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'trips', tripId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `users/${uid}/trips/${tripId}`);
+  }
+}
+
+export async function saveSharedTrip(
+  pairId: string,
+  uid: string,
+  addedByName: string,
+  input: {
+    id?: string;
+    title: string;
+    destination: string;
+    startDate: string;
+    endDate: string;
+    notes: string;
+    checklist: string[];
+  }
+): Promise<string> {
+  const isUpdate = Boolean(input.id);
+  const tripId = input.id || makeSafeId('strp');
+  const startDate = clampStr(input.startDate, 10);
+  const endDate = clampStr(input.endDate, 10) >= startDate ? clampStr(input.endDate, 10) : startDate;
+  const fields = {
+    title: clampStr(input.title, 100) || 'Shared holiday',
+    destination: clampStr(input.destination, 100),
+    startDate,
+    endDate,
+    notes: clampStr(input.notes, 600),
+    checklist: sanitizeChecklist(input.checklist),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    const ref = doc(db, 'partnerships', pairId, 'sharedTrips', tripId);
+    if (isUpdate) {
+      await updateDoc(ref, fields);
+    } else {
+      await setDoc(ref, {
+        pairId,
+        addedByUid: uid,
+        addedByName: clampStr(addedByName, 80) || 'Partner',
+        ...fields,
+        createdAt: serverTimestamp(),
+      });
+    }
+    return tripId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `partnerships/${pairId}/sharedTrips/${tripId}`);
+  }
+}
+
+export async function updateSharedTripChecklist(
+  pairId: string,
+  tripId: string,
+  checklist: string[]
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'partnerships', pairId, 'sharedTrips', tripId), {
+      checklist: sanitizeChecklist(checklist),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `partnerships/${pairId}/sharedTrips/${tripId}`);
+  }
+}
+
+export async function deleteSharedTrip(pairId: string, tripId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'partnerships', pairId, 'sharedTrips', tripId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `partnerships/${pairId}/sharedTrips/${tripId}`);
+  }
+}
+
+export async function shareTripWithPartner(
+  uid: string,
+  pairId: string,
+  addedByName: string,
+  trip: Trip
+): Promise<void> {
+  const newId = makeSafeId('strp');
+  try {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'users', uid, 'trips', trip.id));
+    batch.set(doc(db, 'partnerships', pairId, 'sharedTrips', newId), {
+      pairId,
+      addedByUid: uid,
+      addedByName: clampStr(addedByName, 80) || 'Partner',
+      title: clampStr(trip.title, 100) || 'Shared holiday',
+      destination: clampStr(trip.destination, 100),
+      startDate: trip.startDate,
+      endDate: trip.endDate >= trip.startDate ? trip.endDate : trip.startDate,
+      notes: clampStr(trip.notes, 600),
+      checklist: sanitizeChecklist(trip.checklist),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `partnerships/${pairId}/sharedTrips/${newId}`);
+  }
+}
+
+export async function unshareTripToPrivate(
+  uid: string,
+  pairId: string,
+  sharedTrip: SharedTrip
+): Promise<void> {
+  const newId = makeSafeId('trp');
+  try {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'partnerships', pairId, 'sharedTrips', sharedTrip.id));
+    batch.set(doc(db, 'users', uid, 'trips', newId), {
+      ownerId: uid,
+      title: clampStr(sharedTrip.title, 100) || 'Holiday',
+      destination: clampStr(sharedTrip.destination, 100),
+      startDate: sharedTrip.startDate,
+      endDate: sharedTrip.endDate >= sharedTrip.startDate ? sharedTrip.endDate : sharedTrip.startDate,
+      notes: clampStr(sharedTrip.notes, 600),
+      checklist: sanitizeChecklist(sharedTrip.checklist),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${uid}/trips/${newId}`);
   }
 }
 
@@ -3002,6 +3353,8 @@ const USER_SUBCOLLECTIONS = [
   'dayOverrides',
   'manualShifts',
   'overtimeLogs',
+  'leaveRequests',
+  'trips',
   'rosterCodes',
   'partnerShifts',
   'privateShiftDetails',
@@ -3198,6 +3551,7 @@ export type {
   Habit,
   HouseholdNote,
   LeaveAllowanceConfig,
+  LeaveRequest,
   LifeProject,
   LifeTask,
   ManualShift,
@@ -3219,9 +3573,11 @@ export type {
   SharedBill,
   SharedEvent,
   SharedSavingsGoal,
+  SharedTrip,
   ShiftType,
   ShoppingItem,
   SleepLog,
+  Trip,
   UserAccount,
   WellbeingCheckin,
 };

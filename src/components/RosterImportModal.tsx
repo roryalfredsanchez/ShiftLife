@@ -85,8 +85,68 @@ const CATEGORY_OPTIONS: Array<{ value: ShiftCategory; label: string }> = [
   { value: 'travel', label: 'Trip / away' },
 ];
 
-const MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024;
-const ALLOWED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const MAX_RAW_GALLERY_BYTES = 25 * 1024 * 1024; // Accept up to 25 MB raw phone gallery photos before downscaling
+const MAX_UPLOAD_BYTES = 8 * 1024 * 1024; // Server cap after client-side optimisation
+
+const ALLOWED_IMAGE_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/pjpeg',
+  'image/webp',
+  'image/heic',
+  'image/heif',
+  'image/heic-sequence',
+  'image/heif-sequence',
+]);
+
+function normalizeClientImageMime(rawMime: string, fileName: string): string {
+  const lower = rawMime.trim().toLowerCase();
+  if (lower === 'image/jpg' || lower === 'image/pjpeg') return 'image/jpeg';
+  if (lower === 'image/heic-sequence') return 'image/heic';
+  if (lower === 'image/heif-sequence') return 'image/heif';
+  if (ALLOWED_IMAGE_TYPES.has(lower)) return lower;
+
+  // Fallback to file extension when mobile gallery pickers omit file.type (common on iOS/Android)
+  const ext = fileName.toLowerCase().split('.').pop() || '';
+  if (ext === 'jpg' || ext === 'jpeg' || ext === 'jfif') return 'image/jpeg';
+  if (ext === 'png') return 'image/png';
+  if (ext === 'webp') return 'image/webp';
+  if (ext === 'heic') return 'image/heic';
+  if (ext === 'heif') return 'image/heif';
+  if (lower.startsWith('image/')) return lower;
+  return '';
+}
+
+async function sniffFileImageMime(file: File): Promise<string> {
+  try {
+    const headerBuf = await file.slice(0, 16).arrayBuffer();
+    const b = new Uint8Array(headerBuf);
+    if (b.length >= 4 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) {
+      return 'image/png';
+    }
+    if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) {
+      return 'image/jpeg';
+    }
+    if (
+      b.length >= 12 &&
+      String.fromCharCode(b[0], b[1], b[2], b[3]) === 'RIFF' &&
+      String.fromCharCode(b[8], b[9], b[10], b[11]) === 'WEBP'
+    ) {
+      return 'image/webp';
+    }
+    if (b.length >= 12 && String.fromCharCode(b[4], b[5], b[6], b[7]) === 'ftyp') {
+      const brand = String.fromCharCode(b[8], b[9], b[10], b[11]).toLowerCase();
+      if (['heic', 'heix', 'hevc', 'hevx'].includes(brand)) return 'image/heic';
+      if (['mif1', 'msf1', 'heif', 'heim', 'heis', 'hevm', 'hevs'].includes(brand)) {
+        return 'image/heif';
+      }
+    }
+  } catch {
+    // Ignore slice errors
+  }
+  return normalizeClientImageMime(file.type, file.name);
+}
 
 function readFileAsBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -96,23 +156,75 @@ function readFileAsBase64(file: File): Promise<string> {
       const commaIdx = result.indexOf(',');
       resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
     };
-    reader.onerror = () => reject(new Error('Could not read the selected image file.'));
+    reader.onerror = () => reject(new Error('Could not read the selected photo from your device.'));
     reader.readAsDataURL(file);
   });
 }
 
+function renderSourceToJpegBase64(
+  source: CanvasImageSource,
+  naturalWidth: number,
+  naturalHeight: number,
+  maxDim: number,
+  quality: number
+): { base64: string; approxBytes: number } {
+  const scale = Math.min(1, maxDim / Math.max(naturalWidth || 1, naturalHeight || 1));
+  const targetW = Math.max(1, Math.round(naturalWidth * scale));
+  const targetH = Math.max(1, Math.round(naturalHeight * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = targetW;
+  canvas.height = targetH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas unavailable');
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, targetW, targetH);
+  ctx.drawImage(source, 0, 0, targetW, targetH);
+
+  const dataUrl = canvas.toDataURL('image/jpeg', quality);
+  const commaIdx = dataUrl.indexOf(',');
+  const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+  const approxBytes = Math.round((base64.length * 3) / 4);
+  return { base64, approxBytes };
+}
+
 /**
- * Downscales large Retina screenshots (max 1600px longest side, JPEG 0.85) in-browser
- * so uploads shrink from 4-8 MB to ~250-500 KB and Gemini Vision responds much faster.
+ * Optimises gallery photos & Retina screenshots in-browser (max 1600px, JPEG)
+ * so large 12MP–48MP phone photos shrink cleanly to ~250–500 KB, while falling back
+ * to raw HEIC/HEIF bytes when a browser cannot decode HEIC on canvas (Gemini Vision reads HEIC natively).
  */
 async function compressScreenshotForScan(
   file: File
 ): Promise<{ base64: string; mimeType: string; finalBytes: number }> {
-  if (file.size <= 350 * 1024) {
+  const detectedMime = (await sniffFileImageMime(file)) || 'image/jpeg';
+  const serverDirectTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/heic', 'image/heif']);
+
+  // Small already-supported images can upload directly unless they need format conversion
+  if (file.size <= 350 * 1024 && serverDirectTypes.has(detectedMime)) {
     const base64 = await readFileAsBase64(file);
-    return { base64, mimeType: file.type, finalBytes: file.size };
+    return { base64, mimeType: detectedMime, finalBytes: file.size };
   }
 
+  // Try createImageBitmap first (automatically respects phone EXIF orientation)
+  if (typeof createImageBitmap === 'function') {
+    let bitmap: ImageBitmap | null = null;
+    try {
+      bitmap = await createImageBitmap(file);
+      let rendered = renderSourceToJpegBase64(bitmap, bitmap.width, bitmap.height, 1600, 0.84);
+      if (rendered.approxBytes > MAX_UPLOAD_BYTES) {
+        rendered = renderSourceToJpegBase64(bitmap, bitmap.width, bitmap.height, 1280, 0.72);
+      }
+      if (rendered.approxBytes <= MAX_UPLOAD_BYTES) {
+        return { base64: rendered.base64, mimeType: 'image/jpeg', finalBytes: rendered.approxBytes };
+      }
+    } catch {
+      // Fall through to HTMLImageElement decoder
+    } finally {
+      bitmap?.close();
+    }
+  }
+
+  // HTMLImageElement fallback (works on iOS Safari including HEIC)
   try {
     const objectUrl = URL.createObjectURL(file);
     try {
@@ -123,36 +235,30 @@ async function compressScreenshotForScan(
         image.src = objectUrl;
       });
 
-      const MAX_DIM = 1600;
-      const scale = Math.min(1, MAX_DIM / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
-      const targetW = Math.max(1, Math.round(img.naturalWidth * scale));
-      const targetH = Math.max(1, Math.round(img.naturalHeight * scale));
-
-      const canvas = document.createElement('canvas');
-      canvas.width = targetW;
-      canvas.height = targetH;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) throw new Error('Canvas unavailable');
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillRect(0, 0, targetW, targetH);
-      ctx.drawImage(img, 0, 0, targetW, targetH);
-
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
-      const commaIdx = dataUrl.indexOf(',');
-      const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
-      const approxBytes = Math.round((base64.length * 3) / 4);
-      if (approxBytes < file.size) {
-        return { base64, mimeType: 'image/jpeg', finalBytes: approxBytes };
+      let rendered = renderSourceToJpegBase64(img, img.naturalWidth, img.naturalHeight, 1600, 0.84);
+      if (rendered.approxBytes > MAX_UPLOAD_BYTES) {
+        rendered = renderSourceToJpegBase64(img, img.naturalWidth, img.naturalHeight, 1280, 0.72);
+      }
+      if (rendered.approxBytes <= MAX_UPLOAD_BYTES) {
+        return { base64: rendered.base64, mimeType: 'image/jpeg', finalBytes: rendered.approxBytes };
       }
     } finally {
       URL.revokeObjectURL(objectUrl);
     }
   } catch {
-    // Graceful fallback to original bytes if canvas is unavailable
+    // Graceful fallback to original bytes (e.g. HEIC on non-Safari browsers)
   }
 
+  if (file.size > MAX_UPLOAD_BYTES) {
+    throw new Error(
+      'That photo could not be resized below 8 MB on this browser. Try a screenshot or smaller photo.'
+    );
+  }
+  if (!serverDirectTypes.has(detectedMime)) {
+    throw new Error('Please choose a JPEG, PNG, WebP, or iPhone HEIC photo from your gallery.');
+  }
   const base64 = await readFileAsBase64(file);
-  return { base64, mimeType: file.type, finalBytes: file.size };
+  return { base64, mimeType: detectedMime, finalBytes: file.size };
 }
 
 function formatBytes(bytes: number): string {
@@ -183,6 +289,7 @@ export const RosterImportModal: React.FC<Props> = ({
   // Screenshot scan state (kept strictly in memory; cleared right after scan & on unmount)
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [previewThumbUrl, setPreviewThumbUrl] = useState<string | null>(null);
+  const [thumbLoadFailed, setThumbLoadFailed] = useState(false);
   const [referenceYearMonth, setReferenceYearMonth] = useState<string>(todayIso.slice(0, 7));
   const [scanTimeZone, setScanTimeZone] = useState<string>(homeTz);
   const [scanning, setScanning] = useState(false);
@@ -260,6 +367,7 @@ export const RosterImportModal: React.FC<Props> = ({
   }, []);
 
   useEffect(() => {
+    setThumbLoadFailed(false);
     if (!selectedFile) {
       setPreviewThumbUrl(null);
       return;
@@ -344,19 +452,29 @@ export const RosterImportModal: React.FC<Props> = ({
     return drafts;
   }, [drafts, previewFilter]);
 
-  const handleSelectScreenshotFile = (file: File | null) => {
+  const handleSelectScreenshotFile = async (file: File | null) => {
     setScanError(null);
     if (!file) {
       setSelectedFile(null);
       return;
     }
-    if (!ALLOWED_IMAGE_TYPES.has(file.type)) {
-      setScanError('Please choose a PNG, JPEG, or WebP screenshot.');
+    if (file.size === 0) {
+      setScanError('That photo appears to be empty. Try selecting it again.');
       setSelectedFile(null);
       return;
     }
-    if (file.size > MAX_SCREENSHOT_BYTES) {
-      setScanError('Screenshot must be under 8 MB.');
+    if (file.size > MAX_RAW_GALLERY_BYTES) {
+      setScanError('Photo is over 25 MB. Try a screenshot or smaller image.');
+      setSelectedFile(null);
+      return;
+    }
+    const sniffed = await sniffFileImageMime(file);
+    const looksLikeImage =
+      Boolean(sniffed) ||
+      file.type.startsWith('image/') ||
+      /\.(jpe?g|png|webp|heic|heif|jfif|gif|bmp)$/i.test(file.name);
+    if (!looksLikeImage) {
+      setScanError('Please choose a photo or screenshot from your gallery (JPEG, PNG, WebP, or HEIC).');
       setSelectedFile(null);
       return;
     }
@@ -967,13 +1085,18 @@ export const RosterImportModal: React.FC<Props> = ({
                   </div>
                 </div>
 
-                {/* File picker */}
+                {/* File picker (accept="image/*" without capture opens the gallery cleanly on iOS & Android) */}
                 <div className="mt-4">
                   <input
                     ref={fileInputRef}
                     type="file"
-                    accept="image/png,image/jpeg,image/webp"
-                    onChange={(e) => handleSelectScreenshotFile(e.target.files?.[0] ?? null)}
+                    accept="image/*,.heic,.heif"
+                    onChange={(e) => {
+                      const picked = e.target.files?.[0] ?? null;
+                      void handleSelectScreenshotFile(picked);
+                      // Clear value so picking the same gallery photo again always triggers onChange
+                      e.currentTarget.value = '';
+                    }}
                     className="sr-only"
                     id="roster-screenshot-file"
                   />
@@ -981,19 +1104,26 @@ export const RosterImportModal: React.FC<Props> = ({
                     htmlFor="roster-screenshot-file"
                     className="flex min-h-[92px] cursor-pointer flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 bg-slate-50/80 px-4 py-4 text-center transition hover:border-amber-500/70 hover:bg-amber-50/40 dark:border-slate-700 dark:bg-[#0E1729]/60 dark:hover:border-amber-400/60 dark:hover:bg-amber-500/5"
                   >
-                    {selectedFile && previewThumbUrl ? (
+                    {selectedFile ? (
                       <div className="flex w-full items-center gap-3 text-left">
-                        <img
-                          src={previewThumbUrl}
-                          alt="Selected roster screenshot preview"
-                          className="h-16 w-16 shrink-0 rounded-xl border border-slate-200/80 object-cover dark:border-slate-700"
-                        />
+                        {previewThumbUrl && !thumbLoadFailed ? (
+                          <img
+                            src={previewThumbUrl}
+                            alt="Selected roster photo preview"
+                            onError={() => setThumbLoadFailed(true)}
+                            className="h-16 w-16 shrink-0 rounded-xl border border-slate-200/80 object-cover dark:border-slate-700"
+                          />
+                        ) : (
+                          <div className="flex h-16 w-16 shrink-0 items-center justify-center rounded-xl border border-slate-200/80 bg-amber-500/10 text-amber-600 dark:border-slate-700 dark:text-amber-400">
+                            <Camera className="h-6 w-6" />
+                          </div>
+                        )}
                         <div className="min-w-0 flex-1">
                           <p className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
-                            {selectedFile.name}
+                            {selectedFile.name || 'Selected gallery photo'}
                           </p>
                           <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                            {formatBytes(selectedFile.size)} · Ready to scan · Tap to swap image
+                            {formatBytes(selectedFile.size)} · Ready to scan · Tap to swap photo
                           </p>
                         </div>
                       </div>
@@ -1002,10 +1132,10 @@ export const RosterImportModal: React.FC<Props> = ({
                         <FileUp className="h-5 w-5 text-amber-500" />
                         <div className="mt-1.5">
                           <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
-                            Choose a screenshot
+                            Choose photo from gallery
                           </p>
                           <p className="text-xs text-slate-500 dark:text-slate-400">
-                            PNG, JPEG, or WebP · Automatically optimised for fast scanning
+                            JPG, PNG, WebP, or iPhone HEIC · Auto-resized before scan
                           </p>
                         </div>
                       </>

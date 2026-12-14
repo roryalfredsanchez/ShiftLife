@@ -97,7 +97,7 @@ interface Props {
   habits: Habit[];
   goals: Goal[];
   projects: LifeProject[];
-  savingsGoals: SavingsGoal[];
+  savingsGoals?: SavingsGoal[];
   partnership: Partnership | null;
   partnerDisplayName: string | null;
   partnerAvailability: PartnerAvailability | null;
@@ -108,8 +108,8 @@ interface Props {
   partnerShifts: PartnerShift[];
   partnerSharedEvents: SharedEvent[];
   coupleIdeas: CoupleIdea[];
-  sharedSavingsGoals: SharedSavingsGoal[];
-  onNavigate: (section: NavSection) => void;
+  sharedSavingsGoals?: SharedSavingsGoal[];
+  onNavigate: (section: NavSection, subTab?: string) => void;
   onInspectDate: (dateIso: string) => void;
 }
 
@@ -198,7 +198,7 @@ export const InsightsView: React.FC<Props> = ({
   habits,
   goals,
   projects,
-  savingsGoals,
+  savingsGoals = [],
   partnership,
   partnerDisplayName,
   partnerAvailability,
@@ -209,7 +209,7 @@ export const InsightsView: React.FC<Props> = ({
   partnerShifts,
   partnerSharedEvents,
   coupleIdeas,
-  sharedSavingsGoals,
+  sharedSavingsGoals = [],
   onNavigate,
   onInspectDate,
 }) => {
@@ -557,20 +557,11 @@ export const InsightsView: React.FC<Props> = ({
       {/* Header & Top Segmented Navigation */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div className="space-y-1">
-          <div className="flex items-center gap-2 text-xs font-medium text-slate-500 dark:text-slate-400">
-            <Lock className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
-            <span>
-              Private to you
-              {insights.together.isLinked
-                ? ` · includes shared time with ${insights.together.partnerFirstName}`
-                : ''}
-            </span>
-          </div>
           <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
             Insights
           </h1>
           <p className="text-sm text-slate-600 dark:text-slate-400">
-            Hours, days off, sleep trends, overtime, time together, and life progress.
+            Hours, days off, sleep, overtime, time together, and progress.
           </p>
         </div>
 
@@ -749,7 +740,7 @@ export const InsightsView: React.FC<Props> = ({
                   <span>Last 6 months (regular + overtime)</span>
                   <button
                     type="button"
-                    onClick={() => onNavigate('hours')}
+                    onClick={() => onNavigate('schedule', 'hours')}
                     className="font-medium text-amber-600 dark:text-amber-400 hover:underline inline-flex items-center gap-0.5 cursor-pointer"
                   >
                     <span>Open Hours</span>
@@ -817,7 +808,7 @@ export const InsightsView: React.FC<Props> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={() => onNavigate('calendar')}
+                  onClick={() => onNavigate('schedule', 'calendar')}
                   className="text-xs font-medium text-teal-600 dark:text-teal-400 hover:underline inline-flex items-center gap-0.5 cursor-pointer"
                 >
                   <span>Calendar</span>
@@ -905,7 +896,7 @@ export const InsightsView: React.FC<Props> = ({
 
                 <button
                   type="button"
-                  onClick={() => onNavigate('wellbeing')}
+                  onClick={() => onNavigate('you', 'wellbeing')}
                   className="text-xs font-medium text-indigo-600 dark:text-indigo-300 hover:underline inline-flex items-center gap-0.5 cursor-pointer"
                 >
                   <span>Wellbeing</span>
@@ -919,11 +910,11 @@ export const InsightsView: React.FC<Props> = ({
                     No sleep logs yet
                   </p>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Log a few sleeps in My Wellbeing (under 10 seconds) to compare your rest after day shifts, night shifts, and days off.
+                    Log a few sleeps in Wellbeing to compare your rest after day shifts, night shifts, and days off.
                   </p>
                   <button
                     type="button"
-                    onClick={() => onNavigate('wellbeing')}
+                    onClick={() => onNavigate('you', 'wellbeing')}
                     className="tap-press min-h-[44px] px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <HeartPulse className="w-4 h-4" />
@@ -1067,7 +1058,7 @@ export const InsightsView: React.FC<Props> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={() => onNavigate('hours')}
+                  onClick={() => onNavigate('schedule', 'hours')}
                   className="text-xs font-medium text-amber-600 dark:text-amber-400 hover:underline inline-flex items-center gap-0.5 cursor-pointer"
                 >
                   <span>Log overtime</span>
@@ -1165,7 +1156,7 @@ export const InsightsView: React.FC<Props> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={() => onNavigate('together')}
+                  onClick={() => onNavigate('together', 'plans')}
                   className="text-xs font-medium text-teal-600 dark:text-teal-400 hover:underline inline-flex items-center gap-0.5 cursor-pointer"
                 >
                   <span>{insights.together.isLinked ? 'Together' : 'Link partner'}</span>
@@ -1267,24 +1258,17 @@ export const InsightsView: React.FC<Props> = ({
                     <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                       {insights.progress.overallPct !== null
                         ? `${insights.progress.overallPct}% average across active trackers`
-                        : 'Tasks, habits, goals, projects & savings'}
+                        : 'Tasks, habits, goals & projects'}
                     </p>
                   </div>
                 </div>
                 <div className="flex items-center gap-3 text-xs font-medium">
                   <button
                     type="button"
-                    onClick={() => onNavigate('life')}
+                    onClick={() => onNavigate('you', 'life')}
                     className="text-violet-600 dark:text-violet-300 hover:underline cursor-pointer"
                   >
-                    My Life
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onNavigate('money')}
-                    className="text-emerald-600 dark:text-emerald-300 hover:underline cursor-pointer"
-                  >
-                    My Money
+                    Open Life
                   </button>
                 </div>
               </div>
@@ -1329,15 +1313,6 @@ export const InsightsView: React.FC<Props> = ({
                     pct: insights.progress.projectsPct,
                     barClass: 'bg-indigo-500',
                   },
-                  {
-                    label: 'Private savings goals',
-                    detail:
-                      insights.progress.savingsGoalsCount > 0
-                        ? `${insights.progress.savingsPct}% funded across ${insights.progress.savingsGoalsCount}`
-                        : 'None added yet',
-                    pct: insights.progress.savingsPct,
-                    barClass: 'bg-emerald-500',
-                  },
                 ].map((row) => (
                   <div key={row.label} className="space-y-1">
                     <div className="flex items-center justify-between text-xs gap-2">
@@ -1356,26 +1331,6 @@ export const InsightsView: React.FC<Props> = ({
                     </div>
                   </div>
                 ))}
-
-                {insights.together.isLinked && insights.progress.sharedSavingsCount > 0 && (
-                  <div className="space-y-1 pt-1">
-                    <div className="flex items-center justify-between text-xs gap-2">
-                      <span className="font-medium text-slate-800 dark:text-slate-200">
-                        Shared savings goals
-                      </span>
-                      <span className="tabular-nums text-slate-500 dark:text-slate-400">
-                        {insights.progress.sharedSavingsPct}% funded ·{' '}
-                        {insights.progress.sharedSavingsCount} shared
-                      </span>
-                    </div>
-                    <div className="h-2 rounded-full bg-slate-900/[0.06] dark:bg-white/[0.08] overflow-hidden">
-                      <div
-                        className="h-full rounded-full bg-amber-500 transition-all"
-                        style={{ width: `${insights.progress.sharedSavingsPct}%` }}
-                      />
-                    </div>
-                  </div>
-                )}
               </div>
 
               <div className="pt-1 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 tabular-nums border-t border-slate-900/[0.06] dark:border-white/[0.06]">

@@ -6,40 +6,27 @@ import {
   Dices,
   Pin,
   Plus,
-  ShoppingBasket,
   Sparkles,
   StickyNote,
   Trash2,
-  Wallet,
 } from 'lucide-react';
 import type {
   CoupleIdea,
   CoupleIdeaCategory,
   CoupleIdeaDuration,
-  CurrencyCode,
-  GroceryCategory,
   HouseholdNote,
   HouseholdNoteKind,
-  SharedBill,
-  SharedSavingsGoal,
-  ShoppingItem,
 } from '../types';
 import {
   addCoupleIdea,
   addHouseholdNote,
-  addShoppingItem,
-  clearCheckedShoppingItems,
   deleteCoupleIdea,
   deleteHouseholdNote,
-  deleteShoppingItem,
   toggleCoupleIdeaDone,
-  toggleSharedBillPaid,
-  toggleShoppingItemChecked,
   updateHouseholdNote,
-  updateSharedSavingsGoalAmount,
 } from '../services/firestoreService';
-import { formatCurrencyAmount, getCurrencySymbol, getMyBillShareAmount } from '../utils/moneyEngine';
 import { diffDays, getIsoDateInTimeZone } from '../utils/rotaEngine';
+import { SharedBadge } from './SharedBadge';
 
 interface Props {
   pairId: string;
@@ -48,31 +35,9 @@ interface Props {
   partnerFirstName: string;
   homeTimeZone: string;
   nextTogetherLengthHours: number | null;
-  shoppingItems: ShoppingItem[];
   coupleIdeas: CoupleIdea[];
   householdNotes: HouseholdNote[];
-  sharedBills?: SharedBill[];
-  sharedSavingsGoals?: SharedSavingsGoal[];
-  currency?: CurrencyCode;
 }
-
-const GROCERY_CATEGORIES: Array<{ value: GroceryCategory; label: string }> = [
-  { value: 'produce', label: 'Fruit & veg' },
-  { value: 'dairy', label: 'Dairy & fridge' },
-  { value: 'pantry', label: 'Pantry' },
-  { value: 'household', label: 'Household' },
-  { value: 'pharmacy', label: 'Pharmacy' },
-  { value: 'other', label: 'Other' },
-];
-
-const QUICK_STAPLES: Array<{ name: string; category: GroceryCategory }> = [
-  { name: 'Milk', category: 'dairy' },
-  { name: 'Eggs', category: 'dairy' },
-  { name: 'Bread', category: 'pantry' },
-  { name: 'Coffee', category: 'pantry' },
-  { name: 'Fruit', category: 'produce' },
-  { name: 'Bin bags', category: 'household' },
-];
 
 const IDEA_CATEGORIES: Array<{ value: CoupleIdeaCategory; label: string }> = [
   { value: 'food', label: 'Food & drink' },
@@ -101,22 +66,11 @@ export const TogetherHubPanel: React.FC<Props> = ({
   partnerFirstName,
   homeTimeZone,
   nextTogetherLengthHours,
-  shoppingItems,
   coupleIdeas,
   householdNotes,
-  sharedBills = [],
-  sharedSavingsGoals = [],
-  currency = 'GBP',
 }) => {
-  const [activeTab, setActiveTab] = useState<'shopping' | 'ideas' | 'board' | 'money'>('shopping');
-  const currencySym = getCurrencySymbol(currency);
+  const [activeTab, setActiveTab] = useState<'ideas' | 'board'>('ideas');
   const todayIso = useMemo(() => getIsoDateInTimeZone(Date.now(), homeTimeZone), [homeTimeZone]);
-
-  // Shopping state
-  const [itemName, setItemName] = useState('');
-  const [itemQty, setItemQty] = useState('');
-  const [itemCat, setItemCat] = useState<GroceryCategory>('produce');
-  const [addingItem, setAddingItem] = useState(false);
 
   // Couple ideas state
   const [ideaTitle, setIdeaTitle] = useState('');
@@ -135,29 +89,6 @@ export const TogetherHubPanel: React.FC<Props> = ({
 
   const myFirstName = myDisplayName.trim().split(/\s+/)[0] || 'Me';
 
-  // Grouped shopping items
-  const uncheckedShopping = useMemo(
-    () => shoppingItems.filter((i) => !i.checked),
-    [shoppingItems]
-  );
-  const checkedShopping = useMemo(
-    () => shoppingItems.filter((i) => i.checked),
-    [shoppingItems]
-  );
-
-  const groupedUnchecked = useMemo(() => {
-    const groups: Array<{ category: GroceryCategory; label: string; items: ShoppingItem[] }> = [];
-    for (const cat of GROCERY_CATEGORIES) {
-      const items = uncheckedShopping
-        .filter((i) => i.category === cat.value)
-        .sort((a, b) => a.name.localeCompare(b.name));
-      if (items.length > 0) {
-        groups.push({ category: cat.value, label: cat.label, items });
-      }
-    }
-    return groups;
-  }, [uncheckedShopping]);
-
   const unfinishedIdeas = useMemo(() => coupleIdeas.filter((i) => !i.done), [coupleIdeas]);
   const finishedIdeas = useMemo(() => coupleIdeas.filter((i) => i.done), [coupleIdeas]);
 
@@ -168,39 +99,6 @@ export const TogetherHubPanel: React.FC<Props> = ({
       return (a.targetDate || '9999').localeCompare(b.targetDate || '9999');
     });
   }, [householdNotes]);
-
-  const handleAddShopping = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!itemName.trim()) return;
-    setAddingItem(true);
-    setHubError(null);
-    try {
-      await addShoppingItem(pairId, uid, myFirstName, {
-        name: itemName.trim(),
-        quantity: itemQty.trim(),
-        category: itemCat,
-      });
-      setItemName('');
-      setItemQty('');
-    } catch {
-      setHubError('Could not add item. Your partnership may have been unlinked.');
-    } finally {
-      setAddingItem(false);
-    }
-  };
-
-  const handleQuickAddStaple = async (staple: { name: string; category: GroceryCategory }) => {
-    setHubError(null);
-    try {
-      await addShoppingItem(pairId, uid, myFirstName, {
-        name: staple.name,
-        quantity: '',
-        category: staple.category,
-      });
-    } catch {
-      setHubError('Could not add item right now.');
-    }
-  };
 
   const handleAddIdea = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -265,8 +163,8 @@ export const TogetherHubPanel: React.FC<Props> = ({
 
   return (
     <section
-      aria-label="Shared couple hub"
-      className="rounded-3xl border border-teal-200/70 dark:border-teal-400/20 bg-white/95 dark:bg-[#0F1A2E]/95 p-5 sm:p-6 shadow-sm space-y-5"
+      aria-label="Ideas and home board"
+      className="rounded-3xl border border-teal-200/70 dark:border-teal-400/20 bg-white/95 dark:bg-[#0F1A2E]/95 p-5 sm:p-6 shadow-sm space-y-4"
     >
       {hubError && (
         <div
@@ -276,47 +174,22 @@ export const TogetherHubPanel: React.FC<Props> = ({
           {hubError}
         </div>
       )}
+
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h2 className="font-display text-lg sm:text-xl font-bold tracking-tight text-slate-900 dark:text-white">
-            Shared home &amp; fun
+        <div className="flex items-center gap-2">
+          <h2 className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-white">
+            Ideas &amp; home board
           </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            Live sync between you and {partnerFirstName} — both of you can add and tick off
-          </p>
+          <SharedBadge label={`Shared with ${partnerFirstName}`} />
         </div>
       </div>
 
-      {/* Sub-navigation Tabs */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 rounded-2xl bg-slate-100 p-1 dark:bg-[#081020]">
-        <button
-          type="button"
-          onClick={() => setActiveTab('shopping')}
-          className={`tap-press flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl px-2 text-xs font-semibold transition sm:text-sm cursor-pointer ${
-            activeTab === 'shopping'
-              ? 'bg-white text-slate-900 shadow-xs dark:bg-[#172642] dark:text-white'
-              : 'text-slate-600 dark:text-slate-400'
-          }`}
-        >
-          <ShoppingBasket className="h-4 w-4 text-teal-500 shrink-0" />
-          <span>Shopping ({uncheckedShopping.length})</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab('money')}
-          className={`tap-press flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl px-2 text-xs font-semibold transition sm:text-sm cursor-pointer ${
-            activeTab === 'money'
-              ? 'bg-white text-slate-900 shadow-xs dark:bg-[#172642] dark:text-white'
-              : 'text-slate-600 dark:text-slate-400'
-          }`}
-        >
-          <Wallet className="h-4 w-4 text-emerald-500 shrink-0" />
-          <span>Shared money ({sharedBills.length + sharedSavingsGoals.length})</span>
-        </button>
+      {/* 2-Tab Switcher: Ideas | Home board */}
+      <div className="grid grid-cols-2 gap-1.5 rounded-2xl bg-slate-100 p-1 dark:bg-[#081020]">
         <button
           type="button"
           onClick={() => setActiveTab('ideas')}
-          className={`tap-press flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl px-2 text-xs font-semibold transition sm:text-sm cursor-pointer ${
+          className={`tap-press flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl px-2 text-xs font-semibold transition sm:text-sm cursor-pointer ${
             activeTab === 'ideas'
               ? 'bg-white text-slate-900 shadow-xs dark:bg-[#172642] dark:text-white'
               : 'text-slate-600 dark:text-slate-400'
@@ -328,7 +201,7 @@ export const TogetherHubPanel: React.FC<Props> = ({
         <button
           type="button"
           onClick={() => setActiveTab('board')}
-          className={`tap-press flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl px-2 text-xs font-semibold transition sm:text-sm cursor-pointer ${
+          className={`tap-press flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl px-2 text-xs font-semibold transition sm:text-sm cursor-pointer ${
             activeTab === 'board'
               ? 'bg-white text-slate-900 shadow-xs dark:bg-[#172642] dark:text-white'
               : 'text-slate-600 dark:text-slate-400'
@@ -339,198 +212,30 @@ export const TogetherHubPanel: React.FC<Props> = ({
         </button>
       </div>
 
-      {/* TAB 1: SHARED SHOPPING & GROCERY LIST */}
-      {activeTab === 'shopping' && (
-        <div className="space-y-4">
-          <form onSubmit={handleAddShopping} className="space-y-2.5">
-            <div className="flex flex-col sm:flex-row gap-2">
-              <input
-                type="text"
-                value={itemName}
-                onChange={(e) => setItemName(e.target.value)}
-                maxLength={100}
-                placeholder="Add grocery or household item…"
-                className="min-h-[44px] flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-teal-500 focus:outline-none dark:border-slate-700 dark:bg-[#081020] dark:text-white"
-              />
-              <input
-                type="text"
-                value={itemQty}
-                onChange={(e) => setItemQty(e.target.value)}
-                maxLength={30}
-                placeholder="Qty (e.g. 2)"
-                className="min-h-[44px] sm:w-28 rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-teal-500 focus:outline-none dark:border-slate-700 dark:bg-[#081020] dark:text-white"
-              />
-              <select
-                value={itemCat}
-                onChange={(e) => setItemCat(e.target.value as GroceryCategory)}
-                aria-label="Grocery category"
-                className="min-h-[44px] sm:w-36 rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm text-slate-900 focus:border-teal-500 focus:outline-none dark:border-slate-700 dark:bg-[#081020] dark:text-white"
-              >
-                {GROCERY_CATEGORIES.map((c) => (
-                  <option key={c.value} value={c.value}>
-                    {c.label}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="submit"
-                disabled={addingItem || !itemName.trim()}
-                className="tap-press flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl bg-amber-500 px-4 text-sm font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-40 cursor-pointer shrink-0"
-              >
-                <Plus className="h-4 w-4" />
-                <span>Add</span>
-              </button>
-            </div>
-          </form>
-
-          {/* 1-Tap Common Essentials */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-xs text-slate-500 dark:text-slate-400 mr-1">Quick add:</span>
-            {QUICK_STAPLES.map((staple) => (
-              <button
-                key={staple.name}
-                type="button"
-                onClick={() => handleQuickAddStaple(staple)}
-                className="tap-press min-h-[34px] rounded-xl bg-slate-100 hover:bg-teal-500/15 px-2.5 text-xs font-medium text-slate-700 hover:text-teal-700 dark:bg-[#15233D] dark:text-slate-200 dark:hover:text-teal-300 cursor-pointer"
-              >
-                + {staple.name}
-              </button>
-            ))}
-          </div>
-
-          {shoppingItems.length === 0 ? (
-            <p className="rounded-2xl bg-slate-50 px-4 py-6 text-center text-sm text-slate-500 dark:bg-[#081020]/70 dark:text-slate-400">
-              Your shared shopping list is empty. Add groceries above and either of you can tick them off in the shop.
-            </p>
-          ) : (
-            <div className="space-y-4">
-              {groupedUnchecked.map((group) => (
-                <div key={group.category} className="space-y-1.5">
-                  <p className="text-xs font-semibold text-teal-700 dark:text-teal-300">
-                    {group.label}
-                  </p>
-                  <div className="space-y-1.5">
-                    {group.items.map((item) => (
-                      <div
-                        key={item.id}
-                        className="flex items-center justify-between gap-2 rounded-2xl bg-slate-50 px-3 py-2 dark:bg-[#081020]/75"
-                      >
-                        <button
-                          type="button"
-                          onClick={() =>
-                            toggleShoppingItemChecked(pairId, item.id, true, myFirstName)
-                          }
-                          className="flex min-h-[40px] min-w-0 flex-1 items-center gap-3 text-left cursor-pointer"
-                        >
-                          <Circle className="h-5 w-5 shrink-0 text-slate-400" />
-                          <div className="min-w-0">
-                            <p className="truncate text-sm font-medium text-slate-900 dark:text-white">
-                              {item.name}
-                              {item.quantity ? (
-                                <span className="ml-1.5 text-xs font-normal text-slate-500 dark:text-slate-400">
-                                  ({item.quantity})
-                                </span>
-                              ) : null}
-                            </p>
-                            <p className="text-[11px] text-slate-400">Added by {item.addedByName}</p>
-                          </div>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => deleteShoppingItem(pairId, item.id)}
-                          aria-label={`Remove ${item.name}`}
-                          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-rose-500/10 hover:text-rose-500 cursor-pointer"
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ))}
-
-              {checkedShopping.length > 0 && (
-                <div className="border-t border-slate-200/70 pt-3 dark:border-slate-800 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                      In basket ({checkedShopping.length})
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        clearCheckedShoppingItems(
-                          pairId,
-                          checkedShopping.map((i) => i.id)
-                        )
-                      }
-                      className="text-xs font-semibold text-rose-600 hover:underline dark:text-rose-400 cursor-pointer"
-                    >
-                      Clear bought
-                    </button>
-                  </div>
-                  <div className="space-y-1">
-                    {checkedShopping.map((item) => (
-                      <div
-                        key={item.id}
-                        className="flex items-center justify-between gap-2 rounded-xl px-2 py-1.5 opacity-70"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => toggleShoppingItemChecked(pairId, item.id, false, '')}
-                          className="flex min-h-[38px] min-w-0 flex-1 items-center gap-3 text-left cursor-pointer"
-                        >
-                          <CheckCircle2 className="h-5 w-5 shrink-0 text-teal-500" />
-                          <span className="truncate text-sm text-slate-500 line-through dark:text-slate-400">
-                            {item.name}
-                            {item.checkedByName ? ` · ${item.checkedByName}` : ''}
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => deleteShoppingItem(pairId, item.id)}
-                          aria-label={`Delete ${item.name}`}
-                          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:text-rose-500 cursor-pointer"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* TAB 2: DATE & DAY-OFF IDEAS (COUPLE BUCKET LIST) */}
+      {/* TAB 1: DATE & DAY-OFF IDEAS */}
       {activeTab === 'ideas' && (
         <div className="space-y-4">
-          {/* Interactive Randomizer / Matcher */}
           {unfinishedIdeas.length > 0 && (
             <div className="hero-aurora-amber rounded-2xl border border-amber-400/30 bg-amber-500/[0.06] p-4 flex flex-wrap items-center justify-between gap-3">
               <div className="min-w-0">
-                <p className="text-xs font-semibold text-amber-700 dark:text-amber-300">
-                  Not sure what to do next time you’re both off?
-                </p>
                 {pickedIdea ? (
-                  <p className="font-display mt-1 text-base font-bold text-slate-900 dark:text-white">
+                  <p className="font-display text-base font-bold text-slate-900 dark:text-white">
                     Try: {pickedIdea.title}
                     {pickedIdea.notes ? ` — ${pickedIdea.notes}` : ''}
                   </p>
                 ) : (
-                  <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-300">
-                    Let ShiftLife pick an idea that fits your next free window together.
+                  <p className="text-xs text-slate-600 dark:text-slate-300">
+                    Pick an idea for your next free window together.
                   </p>
                 )}
               </div>
               <button
                 type="button"
                 onClick={handlePickIdeaForNextWindow}
-                className="tap-press flex min-h-[42px] items-center gap-1.5 rounded-xl bg-amber-500 px-4 text-xs font-semibold text-slate-950 hover:bg-amber-400 cursor-pointer shrink-0"
+                className="tap-press flex min-h-[40px] items-center gap-1.5 rounded-xl bg-amber-500 px-3.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 cursor-pointer shrink-0"
               >
                 <Dices className="h-4 w-4" />
-                <span>{pickedIdea ? 'Pick another' : 'Pick an idea'}</span>
+                <span>{pickedIdea ? 'Pick another' : 'Pick idea'}</span>
               </button>
             </div>
           )}
@@ -542,7 +247,7 @@ export const TogetherHubPanel: React.FC<Props> = ({
                 value={ideaTitle}
                 onChange={(e) => setIdeaTitle(e.target.value)}
                 maxLength={120}
-                placeholder="Add a date or day-off idea (e.g. Coastal drive, ramen spot)…"
+                placeholder="Add a date or day-off idea..."
                 className="min-h-[44px] flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-amber-500 focus:outline-none dark:border-slate-700 dark:bg-[#081020] dark:text-white"
               />
               <select
@@ -583,14 +288,14 @@ export const TogetherHubPanel: React.FC<Props> = ({
               value={ideaNotes}
               onChange={(e) => setIdeaNotes(e.target.value)}
               maxLength={200}
-              placeholder="Optional note (e.g. needs booking, sunny weather)…"
+              placeholder="Optional note..."
               className="min-h-[42px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-xs text-slate-900 placeholder:text-slate-400 dark:border-slate-700 dark:bg-[#081020] dark:text-white"
             />
           </form>
 
           {coupleIdeas.length === 0 ? (
             <p className="rounded-2xl bg-slate-50 px-4 py-6 text-center text-sm text-slate-500 dark:bg-[#081020]/70 dark:text-slate-400">
-              Save restaurants, walks, films, or day trips you want to do when your shifts align.
+              Save restaurants, walks, or day trips for when you’re both off.
             </p>
           ) : (
             <div className="space-y-2">
@@ -625,7 +330,7 @@ export const TogetherHubPanel: React.FC<Props> = ({
                       </p>
                       <p className="text-xs text-slate-500 dark:text-slate-400">
                         {IDEA_CATEGORIES.find((c) => c.value === idea.category)?.label} ·{' '}
-                        {IDEA_DURATIONS.find((d) => d.value === idea.durationBucket)?.label} · by{' '}
+                        {IDEA_DURATIONS.find((d) => d.value === idea.durationBucket)?.label} ·{' '}
                         {idea.addedByName}
                         {idea.notes ? ` · ${idea.notes}` : ''}
                       </p>
@@ -646,7 +351,7 @@ export const TogetherHubPanel: React.FC<Props> = ({
         </div>
       )}
 
-      {/* TAB 3: SHARED HOME BOARD (NOTES, CHORES & COUNTDOWNS) */}
+      {/* TAB 2: HOME BOARD */}
       {activeTab === 'board' && (
         <div className="space-y-4">
           <form onSubmit={handleAddNote} className="space-y-2.5">
@@ -656,7 +361,7 @@ export const TogetherHubPanel: React.FC<Props> = ({
                 value={noteText}
                 onChange={(e) => setNoteText(e.target.value)}
                 maxLength={240}
-                placeholder="e.g. Green bin out tonight, Parcel arriving, Holiday countdown…"
+                placeholder="Handover note, chore, or reminder..."
                 className="min-h-[44px] flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-[#081020] dark:text-white"
               />
               <select
@@ -691,7 +396,7 @@ export const TogetherHubPanel: React.FC<Props> = ({
 
           {sortedNotes.length === 0 ? (
             <p className="rounded-2xl bg-slate-50 px-4 py-6 text-center text-sm text-slate-500 dark:bg-[#081020]/70 dark:text-slate-400">
-              Leave quick shift-handover notes, household chores, or shared holiday countdowns for each other.
+              Post shift handover notes or household chores here.
             </p>
           ) : (
             <div className="space-y-2">
@@ -775,127 +480,6 @@ export const TogetherHubPanel: React.FC<Props> = ({
               })}
             </div>
           )}
-        </div>
-      )}
-
-      {/* TAB 4: OPT-IN SHARED BILLS & SHARED SAVINGS GOALS */}
-      {activeTab === 'money' && (
-        <div className="space-y-5">
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            Only bills and savings goals you or {partnerFirstName} explicitly chose to share from My Money appear here. Everything else in My Money stays private.
-          </p>
-
-          {/* Shared Bills */}
-          <div className="space-y-2">
-            <h3 className="text-xs font-semibold text-slate-600 dark:text-slate-300">
-              Shared bills ({sharedBills.length})
-            </h3>
-            {sharedBills.length === 0 ? (
-              <p className="text-sm text-slate-500 dark:text-slate-400 py-2">
-                No bills shared yet. Share an individual bill from My Money → Bills.
-              </p>
-            ) : (
-              <div className="divide-y divide-slate-900/[0.06] dark:divide-white/[0.06]">
-                {sharedBills.map((sb) => (
-                  <div key={sb.id} className="py-2.5 flex items-center justify-between gap-3">
-                    <button
-                      type="button"
-                      onClick={() => toggleSharedBillPaid(pairId, sb.id, !sb.isPaid)}
-                      className="tap-press flex items-center gap-2.5 text-left min-w-0 flex-1 cursor-pointer"
-                    >
-                      {sb.isPaid ? (
-                        <CheckCircle2 className="h-5 w-5 text-teal-500 shrink-0" />
-                      ) : (
-                        <Circle className="h-5 w-5 text-slate-400 shrink-0" />
-                      )}
-                      <div className="min-w-0">
-                        <p
-                          className={`text-sm font-medium truncate ${
-                            sb.isPaid
-                              ? 'line-through text-slate-400 dark:text-slate-500'
-                              : 'text-slate-900 dark:text-slate-100'
-                          }`}
-                        >
-                          {sb.title}
-                        </p>
-                        <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                          {sb.category} · Added by {sb.addedByName}
-                          {sb.splitMode === '50_50'
-                            ? ` · Each: ${formatCurrencyAmount(getMyBillShareAmount(sb), currency)}`
-                            : ''}
-                        </p>
-                      </div>
-                    </button>
-                    <span className="text-sm font-semibold text-slate-900 dark:text-white tabular-nums shrink-0">
-                      {formatCurrencyAmount(sb.amount, currency)}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {/* Shared Savings Goals */}
-          <div className="space-y-2.5 pt-3 border-t border-slate-900/[0.06] dark:border-white/[0.06]">
-            <h3 className="text-xs font-semibold text-slate-600 dark:text-slate-300">
-              Shared savings goals ({sharedSavingsGoals.length})
-            </h3>
-            {sharedSavingsGoals.length === 0 ? (
-              <p className="text-sm text-slate-500 dark:text-slate-400 py-2">
-                No savings goals shared yet. Share an individual goal from My Money → Savings.
-              </p>
-            ) : (
-              <div className="space-y-3">
-                {sharedSavingsGoals.map((goal) => {
-                  const pct =
-                    goal.targetAmount > 0
-                      ? Math.min(100, Math.round((goal.currentAmount / goal.targetAmount) * 100))
-                      : 0;
-                  return (
-                    <div
-                      key={goal.id}
-                      className="rounded-2xl bg-slate-50 dark:bg-[#081020] border border-slate-200/70 dark:border-white/[0.06] p-3.5 space-y-2.5"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-sm font-semibold text-slate-900 dark:text-white">
-                          {goal.title}
-                        </span>
-                        <span className="text-xs font-semibold text-teal-600 dark:text-teal-300 tabular-nums">
-                          {formatCurrencyAmount(goal.currentAmount, currency)} /{' '}
-                          {formatCurrencyAmount(goal.targetAmount, currency)} ({pct}%)
-                        </span>
-                      </div>
-                      <div className="h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-                        <div
-                          className="h-full rounded-full bg-teal-500 transition-all duration-300"
-                          style={{ width: `${pct}%` }}
-                        />
-                      </div>
-                      <div className="flex items-center gap-2">
-                        {[25, 50].map((amt) => (
-                          <button
-                            key={amt}
-                            type="button"
-                            onClick={() =>
-                              updateSharedSavingsGoalAmount(
-                                pairId,
-                                goal.id,
-                                goal.currentAmount + amt
-                              )
-                            }
-                            className="tap-press min-h-[36px] px-3 rounded-xl bg-teal-500/15 hover:bg-teal-500/25 text-xs font-semibold text-teal-700 dark:text-teal-300 tabular-nums cursor-pointer"
-                          >
-                            +{currencySym}
-                            {amt}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
         </div>
       )}
     </section>

@@ -1,11 +1,15 @@
 import React, { useState } from 'react';
-import { Download, Trash2, LogOut, X, ShieldCheck } from 'lucide-react';
-import type { CurrencyCode, ThemePreference, UserAccount } from '../types';
+import { Download, Info, Lock, LogOut, ShieldCheck, Sparkles, Trash2, Users, X } from 'lucide-react';
+import type { ThemePreference, UserAccount } from '../types';
 import {
   deleteAccountAndAllData,
   exportAllUserData,
   updateUserAccount,
 } from '../services/firestoreService';
+import { PWAInstallButton } from './PWAInstallButton';
+import { SharedBadge } from './SharedBadge';
+
+export const APP_VERSION = '2.0';
 
 interface Props {
   account: UserAccount;
@@ -14,19 +18,17 @@ interface Props {
   onThemePreferenceChanged: (pref: ThemePreference) => void;
 }
 
+type SettingsTab = 'general' | 'app_info';
+
 export const AccountModal: React.FC<Props> = ({
   account,
   onClose,
   onSignOut,
   onThemePreferenceChanged,
 }) => {
+  const [activeTab, setActiveTab] = useState<SettingsTab>('general');
   const [displayName, setDisplayName] = useState(account.displayName);
   const [workPattern, setWorkPattern] = useState(account.workPattern);
-  const [currency, setCurrency] = useState<CurrencyCode>(account.currency);
-  const [defaultHourlyRate, setDefaultHourlyRate] = useState(String(account.defaultHourlyRate));
-  const [overtimeMultiplier, setOvertimeMultiplier] = useState(
-    String(account.overtimeMultiplier)
-  );
   const [themePreference, setThemePreference] = useState<ThemePreference>(
     account.themePreference
   );
@@ -47,10 +49,10 @@ export const AccountModal: React.FC<Props> = ({
       await updateUserAccount(account.uid, {
         displayName,
         workPattern,
-        currency,
-        defaultHourlyRate: parseFloat(defaultHourlyRate) || 0,
-        overtimeMultiplier: parseFloat(overtimeMultiplier) || 1.5,
         themePreference,
+        currency: account.currency,
+        defaultHourlyRate: account.defaultHourlyRate,
+        overtimeMultiplier: account.overtimeMultiplier,
       });
       onThemePreferenceChanged(themePreference);
       setSavedNotice(true);
@@ -99,214 +101,279 @@ export const AccountModal: React.FC<Props> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-sm p-0 sm:p-4">
-      <div className="w-full max-w-lg max-h-[92vh] overflow-y-auto rounded-t-3xl sm:rounded-3xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#111726] p-6 space-y-6">
-        <div className="flex items-center justify-between pb-4 border-b border-slate-200/70 dark:border-white/[0.07]">
+      <div className="w-full max-w-lg max-h-[92vh] overflow-y-auto rounded-t-3xl sm:rounded-3xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#111726] p-6 space-y-5">
+        <div className="flex items-center justify-between pb-3 border-b border-slate-200/70 dark:border-white/[0.07]">
           <div>
             <h2 className="text-lg font-bold text-slate-900 dark:text-slate-50">
-              Account &amp; privacy
+              Settings
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">{account.email}</p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close account settings"
+            aria-label="Close settings"
             className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        {/* Profile & Preferences */}
-        <form onSubmit={(e) => void handleSave(e)} className="space-y-4">
-          <div>
-            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-              Display name (shown to linked partner)
-            </label>
-            <input
-              required
-              maxLength={80}
-              value={displayName}
-              onChange={(e) => setDisplayName(e.target.value)}
-              className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3.5 text-sm text-slate-900 dark:text-slate-100"
-            />
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                Schedule label
-              </label>
-              <input
-                maxLength={60}
-                value={workPattern}
-                onChange={(e) => setWorkPattern(e.target.value)}
-                placeholder="e.g. Flexible shifts, Rota"
-                className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3.5 text-sm text-slate-900 dark:text-slate-100"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                Theme
-              </label>
-              <select
-                value={themePreference}
-                onChange={(e) => setThemePreference(e.target.value as ThemePreference)}
-                className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm text-slate-900 dark:text-slate-100"
-              >
-                <option value="dark">Dark</option>
-                <option value="light">Light</option>
-                <option value="system">System</option>
-              </select>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-3 gap-3">
-            <div>
-              <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
-                Currency
-              </label>
-              <select
-                value={currency}
-                onChange={(e) => setCurrency(e.target.value as CurrencyCode)}
-                className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm text-slate-900 dark:text-slate-100"
-              >
-                <option value="GBP">GBP</option>
-                <option value="USD">USD</option>
-                <option value="EUR">EUR</option>
-                <option value="AUD">AUD</option>
-                <option value="CAD">CAD</option>
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
-                Default rate
-              </label>
-              <input
-                type="number"
-                min="0"
-                max="10000"
-                step="0.5"
-                value={defaultHourlyRate}
-                onChange={(e) => setDefaultHourlyRate(e.target.value)}
-                className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
-              />
-            </div>
-            <div>
-              <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
-                OT mult
-              </label>
-              <input
-                type="number"
-                min="1"
-                max="5"
-                step="0.25"
-                value={overtimeMultiplier}
-                onChange={(e) => setOvertimeMultiplier(e.target.value)}
-                className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
-              />
-            </div>
-          </div>
-
-          <div className="flex items-center justify-between gap-3">
-            <span className="text-xs text-amber-600 dark:text-amber-400 font-medium">
-              {savedNotice ? 'Preferences saved' : ''}
-            </span>
-            <button
-              type="submit"
-              disabled={saving}
-              className="min-h-[44px] px-5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-sm font-bold cursor-pointer disabled:opacity-60"
-            >
-              {saving ? 'Saving...' : 'Save preferences'}
-            </button>
-          </div>
-        </form>
-
-        {/* Data Export & Sign Out */}
-        <div className="pt-4 border-t border-slate-200/70 dark:border-white/[0.07] space-y-3">
-          <div className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300">
-            <ShieldCheck className="w-4 h-4 text-amber-500" />
-            <span>Your data</span>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <button
-              type="button"
-              disabled={exporting}
-              onClick={() => void handleExportJson()}
-              className="min-h-[44px] px-4 rounded-xl border border-slate-200 dark:border-white/[0.1] text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-white/[0.05] text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
-            >
-              <Download className="w-4 h-4" />
-              <span>{exporting ? 'Exporting...' : 'Export data (JSON)'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onSignOut}
-              className="min-h-[44px] px-4 rounded-xl border border-slate-200 dark:border-white/[0.1] text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-white/[0.05] text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
-            >
-              <LogOut className="w-4 h-4" />
-              <span>Sign out</span>
-            </button>
-          </div>
+        {/* 2-Tab Switcher: General | App info */}
+        <div
+          role="tablist"
+          aria-label="Settings tabs"
+          className="grid grid-cols-2 p-1 rounded-2xl bg-slate-100 dark:bg-[#0B0F1A] border border-slate-200/80 dark:border-white/[0.06]"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'general'}
+            onClick={() => setActiveTab('general')}
+            className={`min-h-[40px] rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
+              activeTab === 'general'
+                ? 'bg-white dark:bg-[#1B2942] text-slate-900 dark:text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
+          >
+            General
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'app_info'}
+            onClick={() => setActiveTab('app_info')}
+            className={`min-h-[40px] rounded-xl text-xs font-semibold transition-colors cursor-pointer inline-flex items-center justify-center gap-1.5 ${
+              activeTab === 'app_info'
+                ? 'bg-white dark:bg-[#1B2942] text-slate-900 dark:text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
+          >
+            <Info className="w-3.5 h-3.5" />
+            <span>App info</span>
+          </button>
         </div>
 
-        {/* Account Deletion */}
-        <div className="pt-4 border-t border-slate-200/70 dark:border-white/[0.07] space-y-3">
-          {!deleteStep ? (
-            <button
-              type="button"
-              onClick={() => setDeleteStep(true)}
-              className="min-h-[44px] px-4 rounded-xl border border-rose-300 dark:border-rose-500/40 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 text-sm font-semibold inline-flex items-center gap-2 cursor-pointer"
-            >
-              <Trash2 className="w-4 h-4" />
-              <span>Delete account and all data</span>
-            </button>
-          ) : (
-            <div className="rounded-2xl border border-rose-500/40 bg-rose-50 dark:bg-rose-500/10 p-4 space-y-3">
-              <p className="text-sm font-semibold text-rose-950 dark:text-rose-200">
-                Permanently delete your ShiftLife account?
-              </p>
-              <p className="text-xs text-rose-900/80 dark:text-rose-300/80 leading-relaxed">
-                This immediately unlinks any partner, deletes all shifts, patterns, overrides, and
-                private records, and removes your ShiftLife account. Type <strong>DELETE</strong>{' '}
-                to confirm.
-              </p>
-              <input
-                value={deleteConfirmText}
-                onChange={(e) => setDeleteConfirmText(e.target.value)}
-                placeholder="Type DELETE"
-                className="w-full min-h-[44px] rounded-xl border border-rose-300 dark:border-rose-500/40 bg-white dark:bg-[#0B0F1A] px-3.5 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
-              />
-              <div className="flex items-center gap-2 justify-end">
+        {activeTab === 'general' ? (
+          <div className="space-y-6">
+            {/* Profile & Preferences */}
+            <form onSubmit={(e) => void handleSave(e)} className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                  Display name
+                </label>
+                <input
+                  required
+                  maxLength={80}
+                  value={displayName}
+                  onChange={(e) => setDisplayName(e.target.value)}
+                  className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3.5 text-sm text-slate-900 dark:text-slate-100"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                    Schedule label
+                  </label>
+                  <input
+                    maxLength={60}
+                    value={workPattern}
+                    onChange={(e) => setWorkPattern(e.target.value)}
+                    placeholder="e.g. 4 on 4 off, Rota"
+                    className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3.5 text-sm text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                    Theme
+                  </label>
+                  <select
+                    value={themePreference}
+                    onChange={(e) => setThemePreference(e.target.value as ThemePreference)}
+                    className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="dark">Dark</option>
+                    <option value="light">Light</option>
+                    <option value="system">System</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-xs text-amber-600 dark:text-amber-400 font-medium">
+                  {savedNotice ? 'Saved' : ''}
+                </span>
                 <button
-                  type="button"
-                  onClick={() => {
-                    setDeleteStep(false);
-                    setDeleteConfirmText('');
-                  }}
-                  className="min-h-[44px] px-4 rounded-xl border border-slate-200 dark:border-white/[0.1] text-sm font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
+                  type="submit"
+                  disabled={saving}
+                  className="min-h-[44px] px-5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-sm font-bold cursor-pointer disabled:opacity-60"
                 >
-                  Cancel
+                  {saving ? 'Saving...' : 'Save'}
                 </button>
+              </div>
+            </form>
+
+            {/* Data Export & Sign Out */}
+            <div className="pt-4 border-t border-slate-200/70 dark:border-white/[0.07] space-y-3">
+              <div className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300">
+                <ShieldCheck className="w-4 h-4 text-amber-500" />
+                <span>Account &amp; data</span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <button
                   type="button"
-                  disabled={deleting || deleteConfirmText.trim().toUpperCase() !== 'DELETE'}
-                  onClick={() => void handleDeleteAccount()}
-                  className="min-h-[44px] px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
+                  disabled={exporting}
+                  onClick={() => void handleExportJson()}
+                  className="min-h-[44px] px-4 rounded-xl border border-slate-200 dark:border-white/[0.1] text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-white/[0.05] text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
                 >
-                  {deleting ? 'Deleting...' : 'Confirm delete'}
+                  <Download className="w-4 h-4" />
+                  <span>{exporting ? 'Exporting...' : 'Export data (JSON)'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onSignOut}
+                  className="min-h-[44px] px-4 rounded-xl border border-slate-200 dark:border-white/[0.1] text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-white/[0.05] text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <LogOut className="w-4 h-4" />
+                  <span>Sign out</span>
                 </button>
               </div>
             </div>
-          )}
 
-          {errorMsg && (
-            <p className="text-xs text-rose-600 dark:text-rose-400" role="alert">
-              {errorMsg}
-            </p>
-          )}
-        </div>
+            {/* Account Deletion */}
+            <div className="pt-4 border-t border-slate-200/70 dark:border-white/[0.07] space-y-3">
+              {!deleteStep ? (
+                <button
+                  type="button"
+                  onClick={() => setDeleteStep(true)}
+                  className="min-h-[44px] px-4 rounded-xl border border-rose-300 dark:border-rose-500/40 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 text-sm font-semibold inline-flex items-center gap-2 cursor-pointer"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  <span>Delete account and all data</span>
+                </button>
+              ) : (
+                <div className="rounded-2xl border border-rose-500/40 bg-rose-50 dark:bg-rose-500/10 p-4 space-y-3">
+                  <p className="text-sm font-semibold text-rose-950 dark:text-rose-200">
+                    Permanently delete your ShiftLife account?
+                  </p>
+                  <p className="text-xs text-rose-900/80 dark:text-rose-300/80 leading-relaxed">
+                    Unlinks any partner and permanently deletes all shifts, leave, trips, private
+                    records, and hidden v1 money data. Type <strong>DELETE</strong> to confirm.
+                  </p>
+                  <input
+                    value={deleteConfirmText}
+                    onChange={(e) => setDeleteConfirmText(e.target.value)}
+                    placeholder="Type DELETE"
+                    className="w-full min-h-[44px] rounded-xl border border-rose-300 dark:border-rose-500/40 bg-white dark:bg-[#0B0F1A] px-3.5 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
+                  />
+                  <div className="flex items-center gap-2 justify-end">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDeleteStep(false);
+                        setDeleteConfirmText('');
+                      }}
+                      className="min-h-[44px] px-4 rounded-xl border border-slate-200 dark:border-white/[0.1] text-sm font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={deleting || deleteConfirmText.trim().toUpperCase() !== 'DELETE'}
+                      onClick={() => void handleDeleteAccount()}
+                      className="min-h-[44px] px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
+                    >
+                      {deleting ? 'Deleting...' : 'Confirm delete'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {errorMsg && (
+                <p className="text-xs text-rose-600 dark:text-rose-400" role="alert">
+                  {errorMsg}
+                </p>
+              )}
+            </div>
+          </div>
+        ) : (
+          /* APP INFO & CONSOLIDATED PRIVACY TAB */
+          <div className="space-y-4">
+            <div className="rounded-2xl border border-slate-200/80 dark:border-white/[0.08] bg-slate-50 dark:bg-[#0B0F1A] p-4 flex items-center justify-between gap-3">
+              <div>
+                <p className="font-display text-base font-bold text-slate-900 dark:text-white">
+                  ShiftLife
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Rota, Time Off &amp; Together planner
+                </p>
+              </div>
+              <span className="rounded-xl bg-amber-500/15 px-3 py-1.5 text-xs font-bold tabular-nums text-amber-700 dark:text-amber-300">
+                Version {APP_VERSION}
+              </span>
+            </div>
+
+            <PWAInstallButton />
+
+            <div className="space-y-3 pt-1">
+              <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                Privacy &amp; sharing
+              </h3>
+
+              <div className="rounded-2xl border border-slate-200/80 dark:border-white/[0.07] bg-slate-50/70 dark:bg-[#0B0F1A]/80 p-3.5 space-y-1.5">
+                <div className="flex items-center gap-2 text-xs font-semibold text-slate-900 dark:text-white">
+                  <Lock className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                  <span>Private by default</span>
+                </div>
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                  Your shifts, overtime hours, sleep, wellbeing, tasks, habits, goals, leave
+                  balance, and private trips belong only to your account. Nobody else can read or
+                  change them.
+                </p>
+              </div>
+
+              <div className="rounded-2xl border border-slate-200/80 dark:border-white/[0.07] bg-slate-50/70 dark:bg-[#0B0F1A]/80 p-3.5 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-slate-900 dark:text-white">
+                    <Users className="w-3.5 h-3.5 text-teal-500 shrink-0" />
+                    <span>Shared with your linked partner</span>
+                  </div>
+                  <SharedBadge />
+                </div>
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                  When linked, your partner sees only what you choose to share: shift availability,
+                  the live grocery list, shared plans, ideas, home board, and any trip or leave
+                  dates you explicitly mark as shared. Unlinking revokes access immediately.
+                </p>
+              </div>
+
+              <div className="rounded-2xl border border-slate-200/80 dark:border-white/[0.07] bg-slate-50/70 dark:bg-[#0B0F1A]/80 p-3.5 space-y-1.5">
+                <div className="flex items-center gap-2 text-xs font-semibold text-slate-900 dark:text-white">
+                  <Sparkles className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                  <span>Optional AI day-off assistant</span>
+                </div>
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                  Off until you enable it in You → Insights. It uses only your schedule and what
+                  your partner already shares, and never changes anything without your confirmation.
+                </p>
+              </div>
+
+              <div className="rounded-2xl border border-slate-200/80 dark:border-white/[0.07] bg-slate-50/70 dark:bg-[#0B0F1A]/80 p-3.5 space-y-1">
+                <p className="text-xs font-semibold text-slate-900 dark:text-white">
+                  Money data from v1
+                </p>
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                  My Money has been replaced by Time Off in v2.0. Any earlier money records stay
+                  privately stored in your account (not deleted) and remain included in JSON export
+                  and account deletion.
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

@@ -37,6 +37,7 @@ import {
   getIsoDateInTimeZone,
 } from '../utils/rotaEngine';
 import { getShiftColorStyle, SHIFT_COLORS } from '../utils/shiftColors';
+import { InfoTip } from './InfoTip';
 
 interface Props {
   uid: string;
@@ -885,8 +886,12 @@ export const ShiftSetupView: React.FC<Props> = ({
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                  Cycle start date (Day 1)
+                <label className="flex items-center gap-1 text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                  <span>Cycle start date (Day 1)</span>
+                  <InfoTip
+                    label="About Cycle start date"
+                    text="Pick any date where Day 1 of your repeating rota starts. ShiftLife projects your pattern forwards and backwards from this anchor date."
+                  />
                 </label>
                 <input
                   type="date"

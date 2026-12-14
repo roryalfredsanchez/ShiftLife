@@ -618,7 +618,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'ownerId', 'unit', 'annualAllowance', 'carriedOver',
-          'leaveYearStartMonth', 'leaveYearStartDay', 'updatedAt'
+          'leaveYearStartMonth', 'leaveYearStartDay', 'ukRegion', 'updatedAt'
         ])
         && data.ownerId == uid
         && isValidId(data.ownerId)
@@ -627,6 +627,106 @@ service cloud.firestore {
         && data.carriedOver is number && data.carriedOver >= -500 && data.carriedOver <= 1000
         && data.leaveYearStartMonth is number && data.leaveYearStartMonth >= 1 && data.leaveYearStartMonth <= 12
         && data.leaveYearStartDay is number && data.leaveYearStartDay >= 1 && data.leaveYearStartDay <= 28
+        && (!('ukRegion' in data) || data.ukRegion in ['england-and-wales', 'scotland', 'northern-ireland'])
+        && data.updatedAt is timestamp;
+    }
+
+    // Tier A (strictly owner-only): private annual leave request record.
+    function isValidLeaveRequest(data, uid) {
+      return data.keys().hasAll([
+          'ownerId', 'title', 'startDate', 'endDate', 'deductionAmount',
+          'status', 'note', 'sharedEventId', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'title', 'startDate', 'endDate', 'deductionAmount',
+          'status', 'note', 'sharedEventId', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == uid
+        && isValidId(data.ownerId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
+        && isValidDateStr(data.startDate)
+        && isValidDateStr(data.endDate)
+        && data.endDate >= data.startDate
+        && data.deductionAmount is number && data.deductionAmount >= 0 && data.deductionAmount <= 1000
+        && data.status in ['planned', 'requested', 'approved', 'declined']
+        && data.note is string && data.note.size() <= 400
+        && data.sharedEventId is string && data.sharedEventId.size() <= 128
+        && (data.sharedEventId.size() == 0 || isValidId(data.sharedEventId))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Tier A (strictly owner-only): private trip countdown & holiday packing checklist.
+    function isValidTrip(data, uid) {
+      return data.keys().hasAll([
+          'ownerId', 'title', 'destination', 'startDate', 'endDate',
+          'notes', 'checklist', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'title', 'destination', 'startDate', 'endDate',
+          'notes', 'checklist', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == uid
+        && isValidId(data.ownerId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
+        && data.destination is string && data.destination.size() <= 100
+        && isValidDateStr(data.startDate)
+        && isValidDateStr(data.endDate)
+        && data.endDate >= data.startDate
+        && data.notes is string && data.notes.size() <= 600
+        && data.checklist is list
+        && data.checklist.size() <= 30
+        && (
+          data.checklist.size() == 0
+          || (
+            data.checklist[0] is string
+            && data.checklist[0].size() >= 3 && data.checklist[0].size() <= 140
+            && data.checklist[0].matches('^[01]:.{1,138}$')
+            && data.checklist[data.checklist.size() - 1] is string
+            && data.checklist[data.checklist.size() - 1].size() >= 3
+            && data.checklist[data.checklist.size() - 1].size() <= 140
+            && data.checklist[data.checklist.size() - 1].matches('^[01]:.{1,138}$')
+          )
+        )
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Tier C (active partnership collaborative): opt-in shared trip countdown & holiday checklist.
+    function isValidSharedTrip(data, pid) {
+      return data.keys().hasAll([
+          'pairId', 'addedByUid', 'addedByName', 'title', 'destination',
+          'startDate', 'endDate', 'notes', 'checklist', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'pairId', 'addedByUid', 'addedByName', 'title', 'destination',
+          'startDate', 'endDate', 'notes', 'checklist', 'createdAt', 'updatedAt'
+        ])
+        && data.pairId == pid
+        && isValidPairId(data.pairId)
+        && isValidId(data.addedByUid)
+        && data.addedByName is string && data.addedByName.size() >= 1 && data.addedByName.size() <= 80
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
+        && data.destination is string && data.destination.size() <= 100
+        && isValidDateStr(data.startDate)
+        && isValidDateStr(data.endDate)
+        && data.endDate >= data.startDate
+        && data.notes is string && data.notes.size() <= 600
+        && data.checklist is list
+        && data.checklist.size() <= 30
+        && (
+          data.checklist.size() == 0
+          || (
+            data.checklist[0] is string
+            && data.checklist[0].size() >= 3 && data.checklist[0].size() <= 140
+            && data.checklist[0].matches('^[01]:.{1,138}$')
+            && data.checklist[data.checklist.size() - 1] is string
+            && data.checklist[data.checklist.size() - 1].size() >= 3
+            && data.checklist[data.checklist.size() - 1].size() <= 140
+            && data.checklist[data.checklist.size() - 1].matches('^[01]:.{1,138}$')
+          )
+        )
+        && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
@@ -1443,9 +1543,61 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'unit', 'annualAllowance', 'carriedOver',
-            'leaveYearStartMonth', 'leaveYearStartDay', 'updatedAt'
+            'leaveYearStartMonth', 'leaveYearStartDay', 'ukRegion', 'updatedAt'
           ]);
         allow delete: if isVerifiedOwner(uid) && isValidId(uid) && docId == 'current';
+      }
+
+      // -----------------------------------------------------------------------
+      // TIER A (STRICTLY PRIVATE — OWNER ONLY): ANNUAL LEAVE REQUESTS
+      // -----------------------------------------------------------------------
+      match /leaveRequests/{requestId} {
+        allow get: if isOwner(uid) && isValidId(uid) && isValidId(requestId);
+        allow list: if isOwner(uid) && isValidId(uid) && existing().ownerId == uid;
+        allow create: if isVerifiedOwner(uid)
+          && isValidId(uid)
+          && isValidId(requestId)
+          && isValidLeaveRequest(incoming(), uid)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isVerifiedOwner(uid)
+          && isValidId(uid)
+          && isValidId(requestId)
+          && isValidLeaveRequest(incoming(), uid)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'startDate', 'endDate', 'deductionAmount',
+            'status', 'note', 'sharedEventId', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(uid) && isValidId(uid) && isValidId(requestId);
+      }
+
+      // -----------------------------------------------------------------------
+      // TIER A (STRICTLY PRIVATE — OWNER ONLY): TRIP COUNTDOWNS & CHECKLISTS
+      // -----------------------------------------------------------------------
+      match /trips/{tripId} {
+        allow get: if isOwner(uid) && isValidId(uid) && isValidId(tripId);
+        allow list: if isOwner(uid) && isValidId(uid) && existing().ownerId == uid;
+        allow create: if isVerifiedOwner(uid)
+          && isValidId(uid)
+          && isValidId(tripId)
+          && isValidTrip(incoming(), uid)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isVerifiedOwner(uid)
+          && isValidId(uid)
+          && isValidId(tripId)
+          && isValidTrip(incoming(), uid)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'destination', 'startDate', 'endDate',
+            'notes', 'checklist', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(uid) && isValidId(uid) && isValidId(tripId);
       }
 
       // -----------------------------------------------------------------------
@@ -1927,6 +2079,52 @@ service cloud.firestore {
           && isActivePartnershipMember(pid);
         allow delete: if isVerifiedUser()
           && isValidId(goalId)
+          && isActivePartnershipMember(pid)
+          && (
+            existing().addedByUid == request.auth.uid
+            || !existsAfter(/databases/$(database)/documents/partnerships/$(pid))
+          );
+      }
+
+      // -----------------------------------------------------------------------
+      // OPT-IN SHARED TRIPS & HOLIDAY CHECKLISTS (ACTIVE LINKED PARTNERS ONLY)
+      // -----------------------------------------------------------------------
+      match /sharedTrips/{tripId} {
+        allow get: if isValidId(tripId) && isActivePartnershipMember(pid);
+        allow list: if existing().pairId == pid && isActivePartnershipMember(pid);
+        allow create: if isVerifiedUser()
+          && isValidId(tripId)
+          && isValidSharedTrip(incoming(), pid)
+          && incoming().addedByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isActivePartnershipMember(pid);
+        allow update: if isVerifiedUser()
+          && isValidId(tripId)
+          && isValidSharedTrip(incoming(), pid)
+          && incoming().pairId == existing().pairId
+          && incoming().addedByUid == existing().addedByUid
+          && incoming().addedByName == existing().addedByName
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            (
+              existing().addedByUid == request.auth.uid
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'title', 'destination', 'startDate', 'endDate',
+                'notes', 'checklist', 'updatedAt'
+              ])
+            )
+            || (
+              existing().addedByUid != request.auth.uid
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'checklist', 'updatedAt'
+              ])
+            )
+          )
+          && isActivePartnershipMember(pid);
+        allow delete: if isVerifiedUser()
+          && isValidId(tripId)
           && isActivePartnershipMember(pid)
           && (
             existing().addedByUid == request.auth.uid

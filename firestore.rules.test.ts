@@ -2741,6 +2741,505 @@ describe('ShiftLife Firestore Security Rules — Privacy & Isolation Suite', () 
     expect(engine.db.has(`partnerships/${pid}/sharedSavingsGoals/ss_alice_old`)).toBe(false);
     expect(engine.db.has(`partnerships/${pid}/sharedBills/sb_bob_old`)).toBe(false);
   });
+
+  it('31. Enforces Tier A owner-only leaveAllowance.ukRegion and leaveRequests (linked partner & outsider denied)', () => {
+    linkAliceAndBob('SHFT-V200-3101');
+
+    // Alice can set leaveAllowance with valid ukRegion
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/leaveAllowance/current`, ALICE, {
+        ownerId: ALICE.uid,
+        unit: 'days',
+        annualAllowance: 28,
+        carriedOver: 3,
+        leaveYearStartMonth: 4,
+        leaveYearStartDay: 1,
+        ukRegion: 'scotland',
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Invalid ukRegion rejected
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}/leaveAllowance/current`, ALICE, {
+        ukRegion: 'wales-only-invalid',
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // Valid ukRegion update allowed
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}/leaveAllowance/current`, ALICE, {
+        ukRegion: 'northern-ireland',
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Owner creates private leaveRequest
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/leaveRequests/lvr_01`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'Easter week off',
+        startDate: '2026-04-07',
+        endDate: '2026-04-10',
+        deductionAmount: 4,
+        status: 'requested',
+        note: 'Waiting for roster manager',
+        sharedEventId: '',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Reject invalid leaveRequest payloads (endDate < startDate, negative deduction, invalid status, shadow field)
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/leaveRequests/lvr_bad_dates`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'Backwards dates',
+        startDate: '2026-04-10',
+        endDate: '2026-04-07',
+        deductionAmount: 2,
+        status: 'planned',
+        note: '',
+        sharedEventId: '',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(false);
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/leaveRequests/lvr_bad_amt`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'Negative',
+        startDate: '2026-04-07',
+        endDate: '2026-04-08',
+        deductionAmount: -2,
+        status: 'planned',
+        note: '',
+        sharedEventId: '',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(false);
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/leaveRequests/lvr_bad_status`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'Bad status',
+        startDate: '2026-04-07',
+        endDate: '2026-04-08',
+        deductionAmount: 1,
+        status: 'auto_approved',
+        note: '',
+        sharedEventId: '',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(false);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}/leaveRequests/lvr_01`, ALICE, {
+        status: 'approved',
+        salaryImpact: 900,
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // Unverified Alice cannot create/update/delete leaveRequests
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}/leaveRequests/lvr_01`, UNVERIFIED_ALICE, {
+        status: 'approved',
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // Linked partner Bob and unrelated Charlie are 100% DENIED get/list/create/update/delete on leaveRequests & leaveAllowance
+    for (const actor of [BOB, CHARLIE]) {
+      expect(engine.canGet(`users/${ALICE.uid}/leaveRequests/lvr_01`, actor)).toBe(false);
+      expect(engine.canList(`users/${ALICE.uid}/leaveRequests`, actor)).toBe(false);
+      expect(
+        engine.canUpdate(`users/${ALICE.uid}/leaveRequests/lvr_01`, actor, {
+          status: 'declined',
+          updatedAt: now,
+        })
+      ).toBe(false);
+      expect(engine.canDelete(`users/${ALICE.uid}/leaveRequests/lvr_01`, actor)).toBe(false);
+      expect(engine.canGet(`users/${ALICE.uid}/leaveAllowance/current`, actor)).toBe(false);
+    }
+
+    // Verified Alice can update status & delete her own leaveRequest
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}/leaveRequests/lvr_01`, ALICE, {
+        status: 'approved',
+        updatedAt: now,
+      })
+    ).toBe(true);
+    expect(engine.canDelete(`users/${ALICE.uid}/leaveRequests/lvr_01`, ALICE)).toBe(true);
+  });
+
+  it('32. Enforces Tier A owner-only private trips & checklist validation', () => {
+    linkAliceAndBob('SHFT-V200-3201');
+
+    // Alice creates a private trip with valid encoded checklist
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/trips/trp_01`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'Cornwall Surf Week',
+        destination: 'Newquay',
+        startDate: '2026-07-10',
+        endDate: '2026-07-17',
+        notes: 'Cottage ref #441',
+        checklist: ['1:Wetsuit', '0:Suncream'],
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Reject malformed checklist items (missing 0:/1: prefix) or >30 items or inverted dates
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}/trips/trp_01`, ALICE, {
+        checklist: ['Passports without prefix'],
+        updatedAt: now,
+      })
+    ).toBe(false);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}/trips/trp_01`, ALICE, {
+        checklist: Array.from({ length: 31 }, (_, i) => `0:Item ${i + 1}`),
+        updatedAt: now,
+      })
+    ).toBe(false);
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/trips/trp_bad_dates`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'Bad dates',
+        destination: '',
+        startDate: '2026-07-20',
+        endDate: '2026-07-10',
+        notes: '',
+        checklist: [],
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // Linked partner Bob and unrelated Charlie are 100% DENIED on private trips
+    for (const actor of [BOB, CHARLIE]) {
+      expect(engine.canGet(`users/${ALICE.uid}/trips/trp_01`, actor)).toBe(false);
+      expect(engine.canList(`users/${ALICE.uid}/trips`, actor)).toBe(false);
+      expect(
+        engine.canUpdate(`users/${ALICE.uid}/trips/trp_01`, actor, {
+          checklist: ['1:Hacked'],
+          updatedAt: now,
+        })
+      ).toBe(false);
+      expect(engine.canDelete(`users/${ALICE.uid}/trips/trp_01`, actor)).toBe(false);
+    }
+
+    // Verified Alice can update checklist and delete
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}/trips/trp_01`, ALICE, {
+        checklist: ['1:Wetsuit', '1:Suncream'],
+        updatedAt: now,
+      })
+    ).toBe(true);
+    expect(engine.canDelete(`users/${ALICE.uid}/trips/trp_01`, ALICE)).toBe(true);
+  });
+
+  it('33. Enforces opt-in sharedTrips least-privilege collaboration, atomic share/unshare, and unlink revocation for sharedTrips & live Groceries', () => {
+    const pid = linkAliceAndBob('SHFT-V200-3301');
+
+    // Alice creates a private trip, then atomically shares it to partnerships/{pid}/sharedTrips
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/trips/trp_move`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'Lisbon Long Weekend',
+        destination: 'Lisbon',
+        startDate: '2026-09-12',
+        endDate: '2026-09-15',
+        notes: 'Early flight',
+        checklist: ['0:Passports', '0:Travel adapter'],
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Atomic shareTripWithPartner batch succeeds for Alice
+    expect(
+      engine.canCommitBatch(ALICE, [
+        { type: 'delete', path: `users/${ALICE.uid}/trips/trp_move` },
+        {
+          type: 'create',
+          path: `partnerships/${pid}/sharedTrips/strp_lisbon`,
+          data: {
+            pairId: pid,
+            addedByUid: ALICE.uid,
+            addedByName: 'Alice',
+            title: 'Lisbon Long Weekend',
+            destination: 'Lisbon',
+            startDate: '2026-09-12',
+            endDate: '2026-09-15',
+            notes: 'Early flight',
+            checklist: ['0:Passports', '0:Travel adapter'],
+            createdAt: now,
+            updatedAt: now,
+          },
+        },
+      ])
+    ).toBe(true);
+
+    // Seed a live shared grocery item too
+    expect(
+      engine.canCreate(`partnerships/${pid}/shoppingItems/shp_milk`, ALICE, {
+        pairId: pid,
+        addedByUid: ALICE.uid,
+        addedByName: 'Alice',
+        name: 'Oat milk',
+        quantity: '2',
+        category: 'dairy',
+        checked: false,
+        checkedByName: '',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Active partner Bob CAN read sharedTrip, CAN tick off checklist, and CAN tick off live grocery item
+    expect(engine.canGet(`partnerships/${pid}/sharedTrips/strp_lisbon`, BOB)).toBe(true);
+    expect(engine.canList(`partnerships/${pid}/sharedTrips`, BOB)).toBe(true);
+    expect(
+      engine.canUpdate(`partnerships/${pid}/sharedTrips/strp_lisbon`, BOB, {
+        checklist: ['1:Passports', '0:Travel adapter'],
+        updatedAt: now,
+      })
+    ).toBe(true);
+    expect(
+      engine.canUpdate(`partnerships/${pid}/shoppingItems/shp_milk`, BOB, {
+        checked: true,
+        checkedByName: 'Bob',
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Least privilege: Bob CANNOT edit Alice's sharedTrip title/dates/notes or delete it standalone while linked
+    expect(
+      engine.canUpdate(`partnerships/${pid}/sharedTrips/strp_lisbon`, BOB, {
+        title: 'Cancelled by Bob',
+        updatedAt: now,
+      })
+    ).toBe(false);
+    expect(
+      engine.canUpdate(`partnerships/${pid}/sharedTrips/strp_lisbon`, BOB, {
+        startDate: '2026-10-01',
+        endDate: '2026-10-05',
+        updatedAt: now,
+      })
+    ).toBe(false);
+    expect(engine.canDelete(`partnerships/${pid}/sharedTrips/strp_lisbon`, BOB)).toBe(false);
+
+    // Outsider Charlie is 100% DENIED read/list/write/delete on sharedTrips AND shoppingItems
+    expect(engine.canGet(`partnerships/${pid}/sharedTrips/strp_lisbon`, CHARLIE)).toBe(false);
+    expect(engine.canList(`partnerships/${pid}/sharedTrips`, CHARLIE)).toBe(false);
+    expect(
+      engine.canUpdate(`partnerships/${pid}/sharedTrips/strp_lisbon`, CHARLIE, {
+        checklist: ['1:Stolen'],
+        updatedAt: now,
+      })
+    ).toBe(false);
+    expect(engine.canGet(`partnerships/${pid}/shoppingItems/shp_milk`, CHARLIE)).toBe(false);
+    expect(engine.canList(`partnerships/${pid}/shoppingItems`, CHARLIE)).toBe(false);
+    expect(
+      engine.canUpdate(`partnerships/${pid}/shoppingItems/shp_milk`, CHARLIE, {
+        checked: false,
+        checkedByName: '',
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // Bob performs atomic unlink batch (cleans up shoppingItems + Alice's sharedTrip + partnerships/{pid})
+    expect(
+      engine.canCommitBatch(BOB, [
+        { type: 'delete', path: `partnerships/${pid}/shoppingItems/shp_milk` },
+        { type: 'delete', path: `partnerships/${pid}/sharedTrips/strp_lisbon` },
+        { type: 'delete', path: `partnerships/${pid}` },
+      ])
+    ).toBe(true);
+
+    // Immediately after unlink: ZERO docs survive under partnerships/{pid} and BOTH Bob & Alice cannot read/write live Groceries or sharedTrips
+    const leftovers = Array.from(engine.db.keys()).filter(
+      (k) => k === `partnerships/${pid}` || k.startsWith(`partnerships/${pid}/`)
+    );
+    expect(leftovers).toEqual([]);
+    expect(
+      engine.canCreate(`partnerships/${pid}/shoppingItems/shp_after_unlink`, BOB, {
+        pairId: pid,
+        addedByUid: BOB.uid,
+        addedByName: 'Bob',
+        name: 'Bread',
+        quantity: '1',
+        category: 'pantry',
+        checked: false,
+        checkedByName: '',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(false);
+    expect(
+      engine.canCreate(`partnerships/${pid}/sharedTrips/strp_after_unlink`, ALICE, {
+        pairId: pid,
+        addedByUid: ALICE.uid,
+        addedByName: 'Alice',
+        title: 'Post unlink',
+        destination: '',
+        startDate: '2026-10-01',
+        endDate: '2026-10-02',
+        notes: '',
+        checklist: [],
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(false);
+  });
+
+  it('34. Preserves hidden v1 Money collections strictly owner-only for export & deletion (partner & outsider denied)', () => {
+    linkAliceAndBob('SHFT-V200-3401');
+
+    // Seed Alice's hidden v1 Money data (paySettings, moneyEntries, budgets, savingsGoals)
+    engine.seed(`users/${ALICE.uid}/paySettings/current`, {
+      ownerId: ALICE.uid,
+      payMode: 'hourly',
+      hourlyRate: 22.5,
+      annualSalary: 0,
+      isNetPayEntered: false,
+      monthlyNetPay: 0,
+      overtimeMultiplier: 1.5,
+      nightPremiumRate: 3.5,
+      weekendPremiumRate: 2.0,
+      bankHolidayMultiplier: 2.0,
+      currency: 'GBP',
+      updatedAt: now,
+    });
+    engine.seed(`users/${ALICE.uid}/savingsGoals/sav_hidden`, {
+      ownerId: ALICE.uid,
+      title: 'Emergency fund',
+      targetAmount: 5000,
+      currentAmount: 2400,
+      monthlyContribution: 300,
+      targetDate: '2027-06-01',
+      notes: 'Preserved from v1',
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    // Owner Alice can still read/export and delete her hidden Money records
+    expect(engine.canGet(`users/${ALICE.uid}/paySettings/current`, ALICE)).toBe(true);
+    expect(engine.canGet(`users/${ALICE.uid}/moneyEntries/mon_01`, ALICE)).toBe(true);
+    expect(engine.canGet(`users/${ALICE.uid}/budgets/bud_01`, ALICE)).toBe(true);
+    expect(engine.canGet(`users/${ALICE.uid}/savingsGoals/sav_hidden`, ALICE)).toBe(true);
+
+    // Linked partner Bob and unrelated Charlie remain 100% DENIED on all hidden Money collections
+    for (const actor of [BOB, CHARLIE]) {
+      expect(engine.canGet(`users/${ALICE.uid}/paySettings/current`, actor)).toBe(false);
+      expect(engine.canList(`users/${ALICE.uid}/moneyEntries`, actor)).toBe(false);
+      expect(engine.canGet(`users/${ALICE.uid}/moneyEntries/mon_01`, actor)).toBe(false);
+      expect(engine.canList(`users/${ALICE.uid}/budgets`, actor)).toBe(false);
+      expect(engine.canList(`users/${ALICE.uid}/savingsGoals`, actor)).toBe(false);
+      expect(engine.canGet(`users/${ALICE.uid}/savingsGoals/sav_hidden`, actor)).toBe(false);
+      expect(engine.canDelete(`users/${ALICE.uid}/savingsGoals/sav_hidden`, actor)).toBe(false);
+    }
+  });
+
+  it('35. Full v2.0 account deletion cleans up leaveRequests, trips, leaveAllowance, hidden Money docs, partnership, and root user doc', () => {
+    const inviteCode = 'SHFT-V200-3501';
+    const pid = linkAliceAndBob(inviteCode);
+
+    // Seed v2.0 + preserved v1 docs for Alice
+    engine.seed(`users/${ALICE.uid}/leaveAllowance/current`, {
+      ownerId: ALICE.uid,
+      unit: 'days',
+      annualAllowance: 28,
+      carriedOver: 0,
+      leaveYearStartMonth: 4,
+      leaveYearStartDay: 1,
+      ukRegion: 'england-and-wales',
+      updatedAt: now,
+    });
+    engine.seed(`users/${ALICE.uid}/leaveRequests/lvr_del`, {
+      ownerId: ALICE.uid,
+      title: 'Autumn leave',
+      startDate: '2026-10-12',
+      endDate: '2026-10-16',
+      deductionAmount: 4,
+      status: 'approved',
+      note: '',
+      sharedEventId: '',
+      createdAt: now,
+      updatedAt: now,
+    });
+    engine.seed(`users/${ALICE.uid}/trips/trp_del`, {
+      ownerId: ALICE.uid,
+      title: 'Lake District',
+      destination: 'Windermere',
+      startDate: '2026-10-12',
+      endDate: '2026-10-15',
+      notes: '',
+      checklist: ['0:Boots'],
+      createdAt: now,
+      updatedAt: now,
+    });
+    engine.seed(`users/${ALICE.uid}/paySettings/current`, {
+      ownerId: ALICE.uid,
+      payMode: 'salaried',
+      hourlyRate: 0,
+      annualSalary: 38000,
+      isNetPayEntered: false,
+      monthlyNetPay: 0,
+      overtimeMultiplier: 1.5,
+      nightPremiumRate: 0,
+      weekendPremiumRate: 0,
+      bankHolidayMultiplier: 1.5,
+      currency: 'GBP',
+      updatedAt: now,
+    });
+    engine.seed(`partnerships/${pid}/sharedTrips/strp_del`, {
+      pairId: pid,
+      addedByUid: ALICE.uid,
+      addedByName: 'Alice',
+      title: 'Shared getaway',
+      destination: 'Bath',
+      startDate: '2026-11-01',
+      endDate: '2026-11-03',
+      notes: '',
+      checklist: ['0:Train tickets'],
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    // Step 1: Atomic partnership teardown removes sharedTrips & partnership
+    expect(
+      engine.canCommitBatch(ALICE, [
+        { type: 'delete', path: `partnerships/${pid}/sharedTrips/strp_del` },
+        { type: 'delete', path: `partnerships/${pid}` },
+      ])
+    ).toBe(true);
+    expect(engine.canDelete(`partnerInvites/${inviteCode}`, ALICE)).toBe(true);
+
+    // Step 2: Alice deletes every single personal document (including v2 Time Off + hidden v1 Money)
+    const aliceAllDocs = Array.from(engine.db.keys()).filter(
+      (k) => k === `users/${ALICE.uid}` || k.startsWith(`users/${ALICE.uid}/`)
+    );
+    // Delete subdocs first, then root user doc last
+    const ordered = [
+      ...aliceAllDocs.filter((k) => k !== `users/${ALICE.uid}`),
+      `users/${ALICE.uid}`,
+    ];
+    for (const p of ordered) {
+      expect(engine.canDelete(p, ALICE), `Alice must delete ${p}`).toBe(true);
+    }
+
+    const remainingAlice = Array.from(engine.db.keys()).filter(
+      (k) => k === `users/${ALICE.uid}` || k.startsWith(`users/${ALICE.uid}/`)
+    );
+    expect(remainingAlice).toEqual([]);
+    expect(engine.db.has(`partnerships/${pid}`)).toBe(false);
+    expect(engine.db.has(`partnerships/${pid}/sharedTrips/strp_del`)).toBe(false);
+  });
 });
 
 

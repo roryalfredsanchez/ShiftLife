@@ -1,21 +1,15 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
-  CalendarCheck,
-  Check,
   ChevronLeft,
   ChevronRight,
   Clock,
-  Lock,
   Pencil,
   Plus,
-  Settings2,
   Trash2,
   X,
 } from 'lucide-react';
 import type {
   DayOverride,
-  LeaveAllowanceConfig,
-  LeaveAllowanceUnit,
   ManualShift,
   OvertimeCompensation,
   OvertimeLog,
@@ -24,29 +18,17 @@ import type {
   RotaPattern,
   ShiftType,
 } from '../types';
-import {
-  deleteDayOverride,
-  deleteOvertimeLog,
-  saveAnnualLeaveBatch,
-  saveLeaveAllowance,
-  saveOvertimeLog,
-} from '../services/firestoreService';
+import { deleteOvertimeLog, saveOvertimeLog } from '../services/firestoreService';
 import {
   addDays,
   computeWallClockShiftMetrics,
   DEFAULT_TIME_ZONE,
-  diffDays,
   formatMinutesAsHours,
   getIsoDateInTimeZone,
-  indexShiftTypes,
   parseIsoDate,
-  resolveBasePatternShiftForDate,
 } from '../utils/rotaEngine';
 import {
   computeHoursSummaryForRange,
-  computeLeaveBalanceSummary,
-  DEFAULT_LEAVE_ALLOWANCE,
-  formatLeaveAmount,
   getMonthRange,
   getWeekRange,
   getYearRange,
@@ -62,30 +44,11 @@ interface Props {
   dayOverrides: DayOverride[];
   manualShifts: ManualShift[];
   partnerShifts: PartnerShift[];
-  leaveAllowance: LeaveAllowanceConfig | null;
   overtimeLogs: OvertimeLog[];
   isOnline: boolean;
-  onInspectDate: (dateIso: string) => void;
 }
 
-type SectionTab = 'hours' | 'leave' | 'overtime';
-
-const MONTH_OPTIONS = [
-  { value: 1, label: 'January' },
-  { value: 2, label: 'February' },
-  { value: 3, label: 'March' },
-  { value: 4, label: 'April' },
-  { value: 5, label: 'May' },
-  { value: 6, label: 'June' },
-  { value: 7, label: 'July' },
-  { value: 8, label: 'August' },
-  { value: 9, label: 'September' },
-  { value: 10, label: 'October' },
-  { value: 11, label: 'November' },
-  { value: 12, label: 'December' },
-];
-
-const MULTIPLIER_PRESETS = [1.0, 1.25, 1.5, 2.0];
+type SectionTab = 'hours' | 'overtime';
 
 function formatReadableDate(iso: string): string {
   const [y, m, d] = iso.split('-').map(Number);
@@ -115,10 +78,8 @@ export const HoursAndLeaveView: React.FC<Props> = ({
   dayOverrides,
   manualShifts,
   partnerShifts,
-  leaveAllowance,
   overtimeLogs,
   isOnline,
-  onInspectDate,
 }) => {
   const timeZone =
     homeTimeZone || rotaConfig?.timeZone || rotaPatterns[0]?.timeZone || DEFAULT_TIME_ZONE;
@@ -200,123 +161,9 @@ export const HoursAndLeaveView: React.FC<Props> = ({
     [todayIso, periodBounds]
   );
 
-  // --- ANNUAL LEAVE TAB STATE ---
-  const [leaveYearOffset, setLeaveYearOffset] = useState<number>(0);
-  const [showAllowanceEditor, setShowAllowanceEditor] = useState<boolean>(false);
-  const [alUnit, setAlUnit] = useState<LeaveAllowanceUnit>(
-    leaveAllowance?.unit ?? DEFAULT_LEAVE_ALLOWANCE.unit
-  );
-  const [alAnnual, setAlAnnual] = useState<string>(
-    String(leaveAllowance?.annualAllowance ?? DEFAULT_LEAVE_ALLOWANCE.annualAllowance)
-  );
-  const [alCarried, setAlCarried] = useState<string>(
-    String(leaveAllowance?.carriedOver ?? DEFAULT_LEAVE_ALLOWANCE.carriedOver)
-  );
-  const [alStartMonth, setAlStartMonth] = useState<number>(
-    leaveAllowance?.leaveYearStartMonth ?? DEFAULT_LEAVE_ALLOWANCE.leaveYearStartMonth
-  );
-  const [alStartDay, setAlStartDay] = useState<number>(
-    leaveAllowance?.leaveYearStartDay ?? DEFAULT_LEAVE_ALLOWANCE.leaveYearStartDay
-  );
-  const [savingAllowance, setSavingAllowance] = useState(false);
-  const [allowanceMessage, setAllowanceMessage] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!leaveAllowance) return;
-    setAlUnit(leaveAllowance.unit);
-    setAlAnnual(String(leaveAllowance.annualAllowance));
-    setAlCarried(String(leaveAllowance.carriedOver));
-    setAlStartMonth(leaveAllowance.leaveYearStartMonth);
-    setAlStartDay(leaveAllowance.leaveYearStartDay);
-  }, [leaveAllowance]);
-
-  // Quick Book Annual Leave form
-  const [bookStartDate, setBookStartDate] = useState<string>(todayIso);
-  const [bookEndDate, setBookEndDate] = useState<string>(todayIso);
-  const [skipRestDays, setSkipRestDays] = useState<boolean>(true);
-  const [bookNote, setBookNote] = useState<string>('');
-  const [bookingLeave, setBookingLeave] = useState(false);
-  const [bookMessage, setBookMessage] = useState<string | null>(null);
-
-  const leaveSummary = useMemo(
-    () =>
-      computeLeaveBalanceSummary({
-        todayIso,
-        allowanceConfig: leaveAllowance,
-        dayOverrides,
-        rotaConfig,
-        rotaPatterns,
-        shiftTypes,
-        yearOffset: leaveYearOffset,
-      }),
-    [todayIso, leaveAllowance, dayOverrides, rotaConfig, rotaPatterns, shiftTypes, leaveYearOffset]
-  );
-
-  const shiftTypesById = useMemo(() => indexShiftTypes(shiftTypes), [shiftTypes]);
-
-  const candidateLeaveDates = useMemo(() => {
-    if (!bookStartDate) return [];
-    const end = bookEndDate && bookEndDate >= bookStartDate ? bookEndDate : bookStartDate;
-    const span = Math.min(60, diffDays(bookStartDate, end) + 1);
-    const hasAnyPattern =
-      rotaPatterns.some((p) => p.cycleDays.length > 0) ||
-      Boolean(rotaConfig && rotaConfig.cycleDays.length > 0);
-    const dates: string[] = [];
-    for (let i = 0; i < span; i++) {
-      const d = addDays(bookStartDate, i);
-      if (skipRestDays && hasAnyPattern) {
-        const base = resolveBasePatternShiftForDate(d, rotaConfig, shiftTypesById, rotaPatterns);
-        if (!base) continue;
-      }
-      dates.push(d);
-    }
-    return dates;
-  }, [bookStartDate, bookEndDate, skipRestDays, rotaConfig, rotaPatterns, shiftTypesById]);
-
-  const handleSaveAllowance = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!isOnline) return;
-    setSavingAllowance(true);
-    setAllowanceMessage(null);
-    try {
-      await saveLeaveAllowance(uid, {
-        unit: alUnit,
-        annualAllowance: Number(alAnnual) || 0,
-        carriedOver: Number(alCarried) || 0,
-        leaveYearStartMonth: alStartMonth,
-        leaveYearStartDay: alStartDay,
-      });
-      setShowAllowanceEditor(false);
-      setAllowanceMessage('Allowance saved.');
-      setTimeout(() => setAllowanceMessage(null), 3500);
-    } catch (err) {
-      setAllowanceMessage(err instanceof Error ? err.message : 'Unable to save allowance.');
-    } finally {
-      setSavingAllowance(false);
-    }
-  };
-
-  const handleBookLeave = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!isOnline || candidateLeaveDates.length === 0) return;
-    setBookingLeave(true);
-    setBookMessage(null);
-    try {
-      const count = await saveAnnualLeaveBatch(uid, candidateLeaveDates, bookNote.trim());
-      setBookNote('');
-      setBookMessage(
-        `Booked ${count} annual leave ${count === 1 ? 'day' : 'days'}.`
-      );
-      setTimeout(() => setBookMessage(null), 4000);
-    } catch (err) {
-      setBookMessage(err instanceof Error ? err.message : 'Unable to book annual leave.');
-    } finally {
-      setBookingLeave(false);
-    }
-  };
-
-  // --- OVERTIME TAB STATE ---
+  // --- OVERTIME TAB STATE (HOURS ONLY) ---
   const [editingOtId, setEditingOtId] = useState<string | null>(null);
+  const [editingOtMultiplier, setEditingOtMultiplier] = useState<number>(1);
   const [otDate, setOtDate] = useState<string>(todayIso);
   const [otLabel, setOtLabel] = useState<string>('Overtime');
   const [otInputMode, setOtInputMode] = useState<'duration' | 'times'>('duration');
@@ -325,7 +172,6 @@ export const HoursAndLeaveView: React.FC<Props> = ({
   const [otStartTime, setOtStartTime] = useState<string>('07:00');
   const [otEndTime, setOtEndTime] = useState<string>('11:00');
   const [otCompensation, setOtCompensation] = useState<OvertimeCompensation>('paid');
-  const [otMultiplier, setOtMultiplier] = useState<number>(1.5);
   const [otNote, setOtNote] = useState<string>('');
   const [savingOt, setSavingOt] = useState(false);
   const [otError, setOtError] = useState<string | null>(null);
@@ -363,7 +209,6 @@ export const HoursAndLeaveView: React.FC<Props> = ({
       }
     }
 
-    // Also include single-day overtime overrides in month/year totals
     for (const ov of dayOverrides) {
       if (ov.overrideType !== 'overtime' || !ov.startTime || !ov.endTime) continue;
       const { naiveMinutes } = computeWallClockShiftMetrics(ov.startTime, ov.endTime);
@@ -387,6 +232,7 @@ export const HoursAndLeaveView: React.FC<Props> = ({
 
   const resetOtForm = () => {
     setEditingOtId(null);
+    setEditingOtMultiplier(1);
     setOtDate(todayIso);
     setOtLabel('Overtime');
     setOtInputMode('duration');
@@ -395,13 +241,13 @@ export const HoursAndLeaveView: React.FC<Props> = ({
     setOtStartTime('07:00');
     setOtEndTime('11:00');
     setOtCompensation('paid');
-    setOtMultiplier(1.5);
     setOtNote('');
     setOtError(null);
   };
 
   const startEditOt = (log: OvertimeLog) => {
     setEditingOtId(log.id);
+    setEditingOtMultiplier(log.multiplier || 1);
     setOtDate(log.date);
     setOtLabel(log.label);
     if (log.startTime && log.endTime) {
@@ -414,7 +260,6 @@ export const HoursAndLeaveView: React.FC<Props> = ({
       setOtMins(String(log.minutes % 60));
     }
     setOtCompensation(log.compensation);
-    setOtMultiplier(log.multiplier);
     setOtNote(log.note);
     setOtError(null);
   };
@@ -439,12 +284,12 @@ export const HoursAndLeaveView: React.FC<Props> = ({
         startTime: otInputMode === 'times' ? otStartTime : '',
         endTime: otInputMode === 'times' ? otEndTime : '',
         minutes: computedOtMinutes,
-        multiplier: otMultiplier,
+        multiplier: editingOtId ? editingOtMultiplier : 1,
         compensation: otCompensation,
         note: otNote.trim(),
       });
-      setOtSavedBanner(editingOtId ? 'Overtime updated.' : 'Overtime logged.');
-      setTimeout(() => setOtSavedBanner(null), 3500);
+      setOtSavedBanner(editingOtId ? 'Updated.' : 'Logged.');
+      setTimeout(() => setOtSavedBanner(null), 3000);
       resetOtForm();
     } catch (err) {
       setOtError(err instanceof Error ? err.message : 'Unable to save overtime.');
@@ -453,36 +298,27 @@ export const HoursAndLeaveView: React.FC<Props> = ({
     }
   };
 
-  // Stacked progress bar percentages for Annual Leave
-  const leaveProgress = useMemo(() => {
-    const denom = Math.max(1, leaveSummary.totalEntitlement);
-    const takenPct = Math.min(100, Math.max(0, (leaveSummary.taken / denom) * 100));
-    const bookedPct = Math.min(100 - takenPct, Math.max(0, (leaveSummary.booked / denom) * 100));
-    return { takenPct, bookedPct };
-  }, [leaveSummary]);
-
   return (
-    <div className="space-y-6">
-      {/* Page Title & Clean 3-Way Segmented Switcher */}
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+    <div className="space-y-5">
+      {/* Compact Header & 2-Way Switcher */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900 dark:text-slate-50">
-            Hours &amp; leave
-          </h1>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Hours worked, annual leave balance, and private overtime logs
+          <h2 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-50">
+            Hours &amp; overtime
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Worked hours and overtime tracked in hours
           </p>
         </div>
 
         <div
           role="tablist"
-          aria-label="Hours and leave sections"
-          className="grid grid-cols-3 p-1 rounded-2xl bg-slate-200/70 dark:bg-[#111B2E] border border-slate-200/80 dark:border-white/[0.06]"
+          aria-label="Hours sections"
+          className="grid grid-cols-2 p-1 rounded-2xl bg-slate-200/70 dark:bg-[#111B2E] border border-slate-200/80 dark:border-white/[0.06]"
         >
           {(
             [
               { id: 'hours', label: 'Hours' },
-              { id: 'leave', label: 'Annual leave' },
               { id: 'overtime', label: 'Overtime' },
             ] as const
           ).map((t) => {
@@ -494,7 +330,7 @@ export const HoursAndLeaveView: React.FC<Props> = ({
                 type="button"
                 aria-selected={active}
                 onClick={() => setActiveTab(t.id)}
-                className={`min-h-[42px] px-3.5 rounded-xl text-xs sm:text-sm font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                className={`min-h-[40px] px-4 rounded-xl text-xs sm:text-sm font-medium transition-colors cursor-pointer whitespace-nowrap ${
                   active
                     ? 'bg-white dark:bg-[#1B2942] text-slate-900 dark:text-slate-50 shadow-sm'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -507,12 +343,9 @@ export const HoursAndLeaveView: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* ===================================================================== */}
-      {/* TAB 1: HOURS WORKED (WEEK / MONTH / YEAR)                             */}
-      {/* ===================================================================== */}
+      {/* TAB 1: HOURS WORKED */}
       {activeTab === 'hours' && (
         <div className="space-y-5">
-          {/* Period Switcher + Navigation */}
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="inline-grid grid-cols-3 p-1 rounded-xl bg-slate-200/60 dark:bg-[#111B2E] border border-slate-200/80 dark:border-white/[0.06] self-start">
               {(['week', 'month', 'year'] as const).map((m) => (
@@ -565,13 +398,10 @@ export const HoursAndLeaveView: React.FC<Props> = ({
             </div>
           </div>
 
-          {/* Main Hours Readout Card */}
           <section className="rounded-3xl border border-slate-200/80 dark:border-white/[0.07] bg-white dark:bg-[#111B2E] p-5 sm:p-6 space-y-6">
             <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
               <div>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Total paid hours worked
-                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">Total hours worked</p>
                 <p className="text-4xl sm:text-5xl font-semibold tracking-tight font-mono-tabular text-slate-900 dark:text-slate-50 mt-1">
                   {formatMinutesAsHours(hoursSummary.totalWorkedMinutes)}
                 </p>
@@ -594,7 +424,6 @@ export const HoursAndLeaveView: React.FC<Props> = ({
               </div>
             </div>
 
-            {/* Clean Proportional Bar Breakdown */}
             <div className="pt-2">
               <div
                 className={`grid gap-2 items-end h-44 ${
@@ -656,7 +485,6 @@ export const HoursAndLeaveView: React.FC<Props> = ({
               </div>
             </div>
 
-            {/* Quiet Unboxed Period Metrics */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 pt-5 border-t border-slate-100 dark:border-white/[0.06]">
               <div>
                 <p className="text-xs text-slate-500 dark:text-slate-400">Working days</p>
@@ -680,7 +508,7 @@ export const HoursAndLeaveView: React.FC<Props> = ({
                   {hoursSummary.annualLeaveDays}
                 </p>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  {hoursSummary.annualLeaveDays === 1 ? 'day' : 'days'} in period
+                  {hoursSummary.annualLeaveDays === 1 ? 'day' : 'days'}
                 </p>
               </div>
               <div>
@@ -689,7 +517,7 @@ export const HoursAndLeaveView: React.FC<Props> = ({
                   {hoursSummary.sicknessDays}
                 </p>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  {hoursSummary.sicknessDays === 1 ? 'day' : 'days'} in period
+                  {hoursSummary.sicknessDays === 1 ? 'day' : 'days'}
                 </p>
               </div>
             </div>
@@ -697,379 +525,9 @@ export const HoursAndLeaveView: React.FC<Props> = ({
         </div>
       )}
 
-      {/* ===================================================================== */}
-      {/* TAB 2: ANNUAL LEAVE ALLOWANCE & BALANCE                               */}
-      {/* ===================================================================== */}
-      {activeTab === 'leave' && (
-        <div className="space-y-5">
-          {/* Balance Hero Card */}
-          <section className="rounded-3xl border border-slate-200/80 dark:border-white/[0.07] bg-white dark:bg-[#111B2E] p-5 sm:p-6 space-y-5">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setLeaveYearOffset((v) => v - 1)}
-                  aria-label="Previous leave year"
-                  className="min-h-[40px] min-w-[40px] rounded-xl border border-slate-200 dark:border-white/[0.08] flex items-center justify-center text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 cursor-pointer"
-                >
-                  <ChevronLeft className="w-4 h-4" />
-                </button>
-                <span className="text-sm font-medium font-mono-tabular text-slate-800 dark:text-slate-200 px-1">
-                  {leaveSummary.leaveYearLabel}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setLeaveYearOffset((v) => v + 1)}
-                  aria-label="Next leave year"
-                  className="min-h-[40px] min-w-[40px] rounded-xl border border-slate-200 dark:border-white/[0.08] flex items-center justify-center text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 cursor-pointer"
-                >
-                  <ChevronRight className="w-4 h-4" />
-                </button>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setShowAllowanceEditor((v) => !v)}
-                className="min-h-[42px] px-3.5 rounded-xl border border-slate-200 dark:border-white/[0.1] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/[0.05] inline-flex items-center gap-1.5 cursor-pointer self-start sm:self-auto"
-              >
-                <Settings2 className="w-3.5 h-3.5 text-amber-500" />
-                <span>{showAllowanceEditor ? 'Close settings' : 'Edit allowance'}</span>
-              </button>
-            </div>
-
-            <div>
-              <p className="text-xs text-slate-500 dark:text-slate-400">Remaining balance</p>
-              <p
-                className={`text-4xl sm:text-5xl font-semibold tracking-tight font-mono-tabular mt-1 ${
-                  leaveSummary.remaining < 0
-                    ? 'text-rose-600 dark:text-rose-400'
-                    : 'text-slate-900 dark:text-slate-50'
-                }`}
-              >
-                {formatLeaveAmount(leaveSummary.remaining, leaveSummary.unit)}
-              </p>
-              <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1.5 font-mono-tabular">
-                {formatLeaveAmount(leaveSummary.totalEntitlement, leaveSummary.unit)} entitlement
-                {leaveSummary.carriedOver !== 0
-                  ? ` (${leaveSummary.annualAllowance} + ${leaveSummary.carriedOver} carried)`
-                  : ''}{' '}
-                · {formatLeaveAmount(leaveSummary.taken, leaveSummary.unit)} taken ·{' '}
-                {formatLeaveAmount(leaveSummary.booked, leaveSummary.unit)} booked ahead
-              </p>
-            </div>
-
-            {/* Single Calm Stacked Usage Bar */}
-            <div className="space-y-2">
-              <div className="h-3 rounded-full bg-slate-100 dark:bg-white/[0.07] overflow-hidden flex">
-                {leaveProgress.takenPct > 0 && (
-                  <div
-                    style={{ width: `${leaveProgress.takenPct}%` }}
-                    className="h-full bg-slate-500 dark:bg-slate-400 transition-all"
-                  />
-                )}
-                {leaveProgress.bookedPct > 0 && (
-                  <div
-                    style={{ width: `${leaveProgress.bookedPct}%` }}
-                    className="h-full bg-teal-500 dark:bg-teal-400 transition-all"
-                  />
-                )}
-              </div>
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
-                <div className="flex items-center gap-4">
-                  <span className="inline-flex items-center gap-1.5">
-                    <span className="w-2.5 h-2.5 rounded-full bg-slate-500 dark:bg-slate-400" />
-                    Taken ({leaveSummary.takenDaysCount})
-                  </span>
-                  <span className="inline-flex items-center gap-1.5">
-                    <span className="w-2.5 h-2.5 rounded-full bg-teal-500 dark:bg-teal-400" />
-                    Booked ({leaveSummary.bookedDaysCount})
-                  </span>
-                </div>
-                <span className="inline-flex items-center gap-1 text-slate-400 dark:text-slate-500">
-                  <Lock className="w-3 h-3" />
-                  Private to you
-                </span>
-              </div>
-            </div>
-
-            {allowanceMessage && (
-              <p className="text-xs font-medium text-teal-600 dark:text-teal-400">
-                {allowanceMessage}
-              </p>
-            )}
-
-            {/* Collapsible Allowance Settings Form */}
-            {showAllowanceEditor && (
-              <form
-                onSubmit={(e) => void handleSaveAllowance(e)}
-                className="pt-5 border-t border-slate-100 dark:border-white/[0.06] space-y-4"
-              >
-                <div className="grid grid-cols-2 gap-2">
-                  {(['days', 'hours'] as const).map((u) => (
-                    <button
-                      key={u}
-                      type="button"
-                      onClick={() => setAlUnit(u)}
-                      className={`min-h-[42px] rounded-xl text-xs font-semibold border cursor-pointer capitalize ${
-                        alUnit === u
-                          ? 'bg-amber-500 text-slate-950 border-transparent'
-                          : 'border-slate-200 dark:border-white/[0.1] text-slate-600 dark:text-slate-300'
-                      }`}
-                    >
-                      Track in {u}
-                    </button>
-                  ))}
-                </div>
-
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                  <div>
-                    <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
-                      Annual allowance ({alUnit})
-                    </label>
-                    <input
-                      type="number"
-                      step="0.5"
-                      min={0}
-                      max={3000}
-                      required
-                      value={alAnnual}
-                      onChange={(e) => setAlAnnual(e.target.value)}
-                      className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B1220] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
-                      Carried over ({alUnit})
-                    </label>
-                    <input
-                      type="number"
-                      step="0.5"
-                      min={-500}
-                      max={1000}
-                      value={alCarried}
-                      onChange={(e) => setAlCarried(e.target.value)}
-                      className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B1220] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
-                      Leave year starts
-                    </label>
-                    <select
-                      value={alStartMonth}
-                      onChange={(e) => setAlStartMonth(Number(e.target.value))}
-                      className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B1220] px-3 text-sm text-slate-900 dark:text-slate-100"
-                    >
-                      {MONTH_OPTIONS.map((m) => (
-                        <option key={m.value} value={m.value}>
-                          {m.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
-                      Day of month
-                    </label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={28}
-                      value={alStartDay}
-                      onChange={(e) =>
-                        setAlStartDay(Math.max(1, Math.min(28, Number(e.target.value) || 1)))
-                      }
-                      className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B1220] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
-                    />
-                  </div>
-                </div>
-
-                {alUnit === 'hours' && (
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    In hours mode, each annual leave day deducts the paid hours of the shift it
-                    replaces (or 8h when no pattern shift is scheduled).
-                  </p>
-                )}
-
-                <button
-                  type="submit"
-                  disabled={savingAllowance || !isOnline}
-                  className="min-h-[44px] px-5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-sm font-semibold inline-flex items-center gap-2 cursor-pointer disabled:opacity-50"
-                >
-                  <Check className="w-4 h-4" />
-                  <span>{savingAllowance ? 'Saving...' : 'Save allowance'}</span>
-                </button>
-              </form>
-            )}
-          </section>
-
-          {/* Book Annual Leave Form + Booked Dates List */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-            <form
-              onSubmit={(e) => void handleBookLeave(e)}
-              className="lg:col-span-5 rounded-3xl border border-slate-200/80 dark:border-white/[0.07] bg-white dark:bg-[#111B2E] p-5 space-y-4"
-            >
-              <div>
-                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50 flex items-center gap-2">
-                  <CalendarCheck className="w-4 h-4 text-teal-500" />
-                  <span>Book annual leave</span>
-                </h2>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Marks days as annual leave without altering your underlying rota pattern.
-                </p>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
-                    From
-                  </label>
-                  <input
-                    type="date"
-                    required
-                    value={bookStartDate}
-                    onChange={(e) => {
-                      setBookStartDate(e.target.value);
-                      if (bookEndDate < e.target.value) setBookEndDate(e.target.value);
-                    }}
-                    className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B1220] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
-                    To
-                  </label>
-                  <input
-                    type="date"
-                    min={bookStartDate}
-                    value={bookEndDate}
-                    onChange={(e) => setBookEndDate(e.target.value)}
-                    className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B1220] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
-                  />
-                </div>
-              </div>
-
-              <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={skipRestDays}
-                  onChange={(e) => setSkipRestDays(e.target.checked)}
-                  className="rounded border-slate-300 dark:border-slate-600 accent-teal-500"
-                />
-                <span>Only book scheduled working shifts (skip pattern days off)</span>
-              </label>
-
-              <div>
-                <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
-                  Private note (optional)
-                </label>
-                <input
-                  maxLength={200}
-                  value={bookNote}
-                  onChange={(e) => setBookNote(e.target.value)}
-                  placeholder="e.g. Summer holiday"
-                  className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B1220] px-3 text-sm text-slate-900 dark:text-slate-100"
-                />
-              </div>
-
-              {bookMessage && (
-                <p className="text-xs font-medium text-teal-600 dark:text-teal-400">
-                  {bookMessage}
-                </p>
-              )}
-
-              <button
-                type="submit"
-                disabled={bookingLeave || !isOnline || candidateLeaveDates.length === 0}
-                className="w-full min-h-[46px] rounded-2xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
-              >
-                <Plus className="w-4 h-4" />
-                <span>
-                  {bookingLeave
-                    ? 'Booking...'
-                    : candidateLeaveDates.length === 0
-                      ? 'No working shifts in range'
-                      : `Book ${candidateLeaveDates.length} ${candidateLeaveDates.length === 1 ? 'day' : 'days'}`}
-                </span>
-              </button>
-            </form>
-
-            <div className="lg:col-span-7 rounded-3xl border border-slate-200/80 dark:border-white/[0.07] bg-white dark:bg-[#111B2E] p-5 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
-                  Booked &amp; taken dates
-                </h2>
-                <span className="text-xs font-mono-tabular text-slate-500 dark:text-slate-400">
-                  {leaveSummary.entries.length}{' '}
-                  {leaveSummary.entries.length === 1 ? 'day' : 'days'}
-                </span>
-              </div>
-
-              {leaveSummary.entries.length === 0 ? (
-                <div className="rounded-2xl border border-dashed border-slate-200 dark:border-white/[0.1] p-6 text-center">
-                  <p className="text-sm text-slate-600 dark:text-slate-300">
-                    No annual leave recorded in this leave year yet.
-                  </p>
-                </div>
-              ) : (
-                <div className="divide-y divide-slate-100 dark:divide-white/[0.06]">
-                  {leaveSummary.entries.map((entry) => (
-                    <div
-                      key={entry.date}
-                      className="py-3 flex items-center justify-between gap-3 first:pt-1 last:pb-1"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => onInspectDate(entry.date)}
-                        className="text-left min-w-0 flex-1 cursor-pointer group"
-                      >
-                        <div className="flex flex-wrap items-baseline gap-x-2">
-                          <span className="text-sm font-medium text-slate-900 dark:text-slate-100 group-hover:text-teal-600 dark:group-hover:text-teal-400 transition-colors">
-                            {formatReadableDate(entry.date)}
-                          </span>
-                          <span
-                            className={`text-xs ${
-                              entry.isTaken
-                                ? 'text-slate-400 dark:text-slate-500'
-                                : 'text-teal-600 dark:text-teal-400'
-                            }`}
-                          >
-                            {entry.isTaken ? 'Taken' : 'Booked'}
-                          </span>
-                        </div>
-                        <p className="text-xs text-slate-500 dark:text-slate-400 font-mono-tabular truncate mt-0.5">
-                          {leaveSummary.unit === 'hours'
-                            ? `${entry.hoursEquivalent}h`
-                            : `1 day (${entry.hoursEquivalent}h)`}
-                          {entry.baseShiftName ? ` · replaces ${entry.baseShiftName}` : ''}
-                          {entry.note ? ` · ${entry.note}` : ''}
-                        </p>
-                      </button>
-
-                      <button
-                        type="button"
-                        disabled={!isOnline}
-                        onClick={() => void deleteDayOverride(uid, entry.date)}
-                        aria-label={`Remove annual leave on ${entry.date}`}
-                        className="min-h-[42px] min-w-[42px] flex items-center justify-center rounded-xl text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer disabled:opacity-40 shrink-0"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ===================================================================== */}
-      {/* TAB 3: OVERTIME LOGGING (STRICTLY PRIVATE TO OWNER)                   */}
-      {/* ===================================================================== */}
+      {/* TAB 2: OVERTIME (HOURS ONLY) */}
       {activeTab === 'overtime' && (
         <div className="space-y-5">
-          {/* Quiet Summary Strip */}
           <section className="rounded-3xl border border-slate-200/80 dark:border-white/[0.07] bg-white dark:bg-[#111B2E] p-5 sm:p-6">
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
               <div>
@@ -1079,15 +537,13 @@ export const HoursAndLeaveView: React.FC<Props> = ({
                 </p>
               </div>
               <div>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  {todayParts.year} total
-                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">{todayParts.year} total</p>
                 <p className="text-2xl sm:text-3xl font-semibold font-mono-tabular text-slate-900 dark:text-slate-50 mt-0.5">
                   {formatMinutesAsHours(overtimeTotals.yearMins)}
                 </p>
               </div>
               <div>
-                <p className="text-xs text-slate-500 dark:text-slate-400">Paid overtime</p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">Extra hours</p>
                 <p className="text-2xl sm:text-3xl font-semibold font-mono-tabular text-amber-600 dark:text-amber-400 mt-0.5">
                   {formatMinutesAsHours(overtimeTotals.yearPaidMins)}
                 </p>
@@ -1099,23 +555,18 @@ export const HoursAndLeaveView: React.FC<Props> = ({
                 </p>
               </div>
             </div>
-            <p className="text-xs text-slate-400 dark:text-slate-500 mt-4 inline-flex items-center gap-1.5">
-              <Lock className="w-3.5 h-3.5" />
-              <span>Private to your account — never shown to your partner.</span>
-            </p>
           </section>
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-            {/* Log / Edit Overtime Form */}
             <form
               onSubmit={(e) => void handleSaveOvertime(e)}
               className="lg:col-span-5 rounded-3xl border border-slate-200/80 dark:border-white/[0.07] bg-white dark:bg-[#111B2E] p-5 space-y-4"
             >
               <div className="flex items-center justify-between gap-2">
-                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50 flex items-center gap-2">
+                <h3 className="text-base font-semibold text-slate-900 dark:text-slate-50 flex items-center gap-2">
                   <Clock className="w-4 h-4 text-amber-500" />
                   <span>{editingOtId ? 'Edit overtime' : 'Log overtime'}</span>
-                </h2>
+                </h3>
                 {editingOtId && (
                   <button
                     type="button"
@@ -1156,7 +607,6 @@ export const HoursAndLeaveView: React.FC<Props> = ({
                 </div>
               </div>
 
-              {/* Duration vs Start/End mode */}
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
@@ -1178,7 +628,7 @@ export const HoursAndLeaveView: React.FC<Props> = ({
                       : 'border-slate-200 dark:border-white/[0.1] text-slate-600 dark:text-slate-300'
                   }`}
                 >
-                  Start &amp; end time
+                  Start &amp; end
                 </button>
               </div>
 
@@ -1238,63 +688,40 @@ export const HoursAndLeaveView: React.FC<Props> = ({
                 </div>
               )}
 
-              {/* Paid vs TOIL & Rate Multiplier */}
-              <div className="space-y-2.5">
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setOtCompensation('paid')}
-                    className={`min-h-[40px] rounded-xl text-xs font-medium border cursor-pointer ${
-                      otCompensation === 'paid'
-                        ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40'
-                        : 'border-slate-200 dark:border-white/[0.1] text-slate-600 dark:text-slate-300'
-                    }`}
-                  >
-                    Paid overtime
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setOtCompensation('toil')}
-                    className={`min-h-[40px] rounded-xl text-xs font-medium border cursor-pointer ${
-                      otCompensation === 'toil'
-                        ? 'bg-teal-500/15 text-teal-700 dark:text-teal-300 border-teal-500/40'
-                        : 'border-slate-200 dark:border-white/[0.1] text-slate-600 dark:text-slate-300'
-                    }`}
-                  >
-                    Time off in lieu (TOIL)
-                  </button>
-                </div>
-
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs text-slate-500 dark:text-slate-400">Rate</span>
-                  <div className="flex items-center gap-1.5">
-                    {MULTIPLIER_PRESETS.map((m) => (
-                      <button
-                        key={m}
-                        type="button"
-                        onClick={() => setOtMultiplier(m)}
-                        className={`min-h-[36px] px-2.5 rounded-lg text-xs font-mono-tabular border cursor-pointer ${
-                          otMultiplier === m
-                            ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-950 border-transparent'
-                            : 'border-slate-200 dark:border-white/[0.1] text-slate-600 dark:text-slate-300'
-                        }`}
-                      >
-                        {m}x
-                      </button>
-                    ))}
-                  </div>
-                </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setOtCompensation('paid')}
+                  className={`min-h-[40px] rounded-xl text-xs font-medium border cursor-pointer ${
+                    otCompensation === 'paid'
+                      ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40'
+                      : 'border-slate-200 dark:border-white/[0.1] text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  Overtime hours
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setOtCompensation('toil')}
+                  className={`min-h-[40px] rounded-xl text-xs font-medium border cursor-pointer ${
+                    otCompensation === 'toil'
+                      ? 'bg-teal-500/15 text-teal-700 dark:text-teal-300 border-teal-500/40'
+                      : 'border-slate-200 dark:border-white/[0.1] text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  TOIL
+                </button>
               </div>
 
               <div>
                 <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
-                  Private note (optional)
+                  Note (optional)
                 </label>
                 <input
                   maxLength={300}
                   value={otNote}
                   onChange={(e) => setOtNote(e.target.value)}
-                  placeholder="Approved by manager, payroll ref..."
+                  placeholder="Optional note"
                   className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B1220] px-3 text-sm text-slate-900 dark:text-slate-100"
                 />
               </div>
@@ -1321,17 +748,16 @@ export const HoursAndLeaveView: React.FC<Props> = ({
                     ? 'Saving...'
                     : editingOtId
                       ? `Update (${formatMinutesAsHours(computedOtMinutes)})`
-                      : `Log ${formatMinutesAsHours(computedOtMinutes)} overtime`}
+                      : `Log ${formatMinutesAsHours(computedOtMinutes)}`}
                 </span>
               </button>
             </form>
 
-            {/* Overtime History List */}
             <div className="lg:col-span-7 rounded-3xl border border-slate-200/80 dark:border-white/[0.07] bg-white dark:bg-[#111B2E] p-5 space-y-3">
               <div className="flex items-center justify-between gap-2">
-                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
+                <h3 className="text-base font-semibold text-slate-900 dark:text-slate-50">
                   Overtime log
-                </h2>
+                </h3>
                 <span className="text-xs font-mono-tabular text-slate-500 dark:text-slate-400">
                   {sortedOvertimeLogs.length}{' '}
                   {sortedOvertimeLogs.length === 1 ? 'entry' : 'entries'}
@@ -1341,11 +767,7 @@ export const HoursAndLeaveView: React.FC<Props> = ({
               {sortedOvertimeLogs.length === 0 ? (
                 <div className="rounded-2xl border border-dashed border-slate-200 dark:border-white/[0.1] p-6 text-center">
                   <p className="text-sm text-slate-600 dark:text-slate-300">
-                    No overtime entries logged yet.
-                  </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                    Log extra hours after a shift or extra cover days to keep your hours totals
-                    accurate.
+                    No overtime logged yet.
                   </p>
                 </div>
               ) : (
@@ -1363,8 +785,8 @@ export const HoursAndLeaveView: React.FC<Props> = ({
                           <span className="text-sm font-semibold font-mono-tabular text-amber-600 dark:text-amber-400">
                             {formatMinutesAsHours(log.minutes)}
                           </span>
-                          <span className="text-xs text-slate-500 dark:text-slate-400 font-mono-tabular">
-                            {log.compensation === 'toil' ? 'TOIL' : `${log.multiplier}x paid`}
+                          <span className="text-xs text-slate-500 dark:text-slate-400">
+                            {log.compensation === 'toil' ? 'TOIL' : 'Hours'}
                           </span>
                         </div>
                         <p className="text-xs text-slate-500 dark:text-slate-400 font-mono-tabular mt-0.5 truncate">
