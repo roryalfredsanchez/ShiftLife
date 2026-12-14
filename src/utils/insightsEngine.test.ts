@@ -644,5 +644,78 @@ describe('DST clock changes, different time zones, and multi-day trips', () => {
     // Partner finishes at 08:00 UTC + 30m travel = 08:30 London
     expect(res.together.nextTogether?.startTimeLabel).toBe('08:30');
   });
+
+  it('falls back to partnerRotaPatterns timeZone when partnerAvailability has not been saved yet', () => {
+    const partnership: Partnership = {
+      pairId: 'u1_u2',
+      userA: 'u1',
+      userB: 'u2',
+      members: ['u1', 'u2'],
+      userADisplayName: 'Alex Taylor',
+      userBDisplayName: 'Maya Chen',
+      inviteCode: 'TZ-7777',
+      status: 'active',
+    };
+
+    // User in Europe/London (GMT, UTC+0) is completely off on 2026-12-12.
+    // Partner in America/New_York (EST, UTC-5) has NO partnerAvailability doc, only a V3 rotaPattern in America/New_York
+    // plus a manual shift 09:00–17:00 EST (= 14:00–22:00 GMT in London).
+    // With default 30m travel buffer before shift, partner becomes busy at 13:30 GMT ->
+    // First together window on Dec 12 in London is 07:00–13:30 GMT! (If partner had wrongly defaulted to London, busy would start 08:30!)
+    const res = computeShiftLifeInsights(
+      makeBaseInput({
+        nowMs: Date.parse('2026-12-12T06:00:00Z'),
+        homeTimeZone: 'Europe/London',
+        rotaConfig: null,
+        partnership,
+        partnerDisplayName: 'Maya Chen',
+        partnerAvailability: null,
+        partnerRotaConfig: null,
+        partnerRotaPatterns: [
+          {
+            id: 'pat_maya_ny',
+            ownerId: 'u2',
+            patternName: 'NY Base',
+            effectiveFrom: '2026-12-01',
+            effectiveTo: '',
+            cycleStartDate: '2026-12-01',
+            cycleDays: ['st_off'],
+            timeZone: 'America/New_York',
+          },
+        ],
+        partnerShiftTypes: [
+          {
+            id: 'st_off',
+            ownerId: 'u2',
+            name: 'Off',
+            code: 'OFF',
+            isOff: true,
+            startTime: '',
+            endTime: '',
+            unpaidBreakMinutes: 0,
+            color: 'teal',
+          },
+        ],
+        partnerManualShifts: [
+          {
+            id: 'ms_maya',
+            ownerId: 'u2',
+            date: '2026-12-12',
+            title: 'NY Clinic',
+            code: 'D',
+            startTime: '09:00',
+            endTime: '17:00',
+            unpaidBreakMinutes: 0,
+            color: 'sky',
+          },
+        ],
+      })
+    );
+
+    expect(res.together.isLinked).toBe(true);
+    expect(res.together.nextTogether).not.toBeNull();
+    expect(res.together.nextTogether?.startTimeLabel).toBe('07:00');
+    expect(res.together.nextTogether?.endTimeLabel).toBe('13:30');
+  });
 });
 

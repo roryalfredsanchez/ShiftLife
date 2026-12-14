@@ -271,7 +271,7 @@ function extractEventTimeOnDate(
   const startIso = getIsoDateInTimeZone(sMs, timeZone);
   const eMs = parseUtcOrLocalTimestamp(endAt, timeZone);
   const hasValidEnd = !Number.isNaN(eMs) && eMs > sMs;
-  const endIso = hasValidEnd ? getIsoDateInTimeZone(eMs - 60_000, timeZone) : startIso;
+  const endIso = hasValidEnd ? getIsoDateInTimeZone(eMs - 1, timeZone) : startIso;
 
   if (targetDate < startIso || targetDate > endIso) return null;
 
@@ -422,7 +422,11 @@ export function computeShiftLifeInsights(input: ComputeInsightsInput): ShiftLife
         manualShifts: input.partnerManualShifts,
         partnerShifts: input.partnerShifts,
         buffers: partnerBuffers,
-        homeTimeZone: input.partnerAvailability?.homeTimeZone || homeTimeZone,
+        homeTimeZone:
+          input.partnerAvailability?.homeTimeZone ||
+          input.partnerRotaConfig?.timeZone ||
+          input.partnerRotaPatterns[0]?.timeZone ||
+          homeTimeZone,
       },
     });
 

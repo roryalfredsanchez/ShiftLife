@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { DayOverride, RotaConfig, ShiftType } from '../types';
+import type { DayOverride, RotaConfig, RotaPattern, ShiftType } from '../types';
 import {
   addDays,
   computeDashboardSummary,
@@ -689,6 +689,59 @@ describe('ShiftLife Rota Engine — Overnight Shifts & UK Clock Changes (Europe/
     expect(togetherUkNy!.startTimeLabel).toBe('19:00');
     expect(togetherUkNy!.endTimeLabel).toBe('22:00');
     expect(togetherUkNy!.durationMinutes).toBe(180);
+  });
+
+  it('uses V3+ rotaPatterns and homeTimeZone (without legacy rotaConfig) for non-UK cross-timezone together windows', () => {
+    // User in America/New_York (EDT, UTC-4) with V3 rotaPattern only (rotaConfig: null), off on 2026-06-10.
+    // Partner in Australia/Sydney (AEST, UTC+10) with V3 rotaPattern only, working 22:00–06:00 AEST on 2026-06-10
+    // (= 12:00Z–20:00Z = 08:00–16:00 EDT in New York).
+    // User's daytime window on 2026-06-10 in NY is 07:00–22:00 EDT; Partner blocks 08:00–16:00 EDT ->
+    // Together window is 16:00–22:00 EDT (360m)!
+    const nyPattern: RotaPattern = {
+      id: 'pat_ny_off',
+      ownerId: OWNER_ID,
+      patternName: 'NY Off',
+      effectiveFrom: '2026-06-01',
+      effectiveTo: '',
+      cycleStartDate: '2026-06-10',
+      cycleDays: ['st_off'],
+      timeZone: 'America/New_York',
+    };
+    const sydPattern: RotaPattern = {
+      id: 'pat_syd_night',
+      ownerId: 'partner_syd',
+      patternName: 'Sydney Night',
+      effectiveFrom: '2026-06-01',
+      effectiveTo: '',
+      cycleStartDate: '2026-06-10',
+      cycleDays: ['st_night', 'st_off', 'st_off', 'st_off'],
+      timeZone: 'Australia/Sydney',
+    };
+
+    const ny0900 = resolveWallClockToUtcMs('2026-06-10', '09:00', 'America/New_York');
+    const together = computeNextTogetherWindow(
+      ny0900,
+      {
+        rotaConfig: null,
+        rotaPatterns: [nyPattern],
+        shiftTypes: [OFF],
+        dayOverrides: [],
+        manualShifts: [],
+      },
+      {
+        rotaConfig: null,
+        rotaPatterns: [sydPattern],
+        shiftTypes: [NIGHT, OFF],
+        manualShifts: [],
+      },
+      3
+    );
+
+    expect(together).not.toBeNull();
+    expect(together!.date).toBe('2026-06-10');
+    expect(together!.startTimeLabel).toBe('16:00');
+    expect(together!.endTimeLabel).toBe('22:00');
+    expect(together!.durationMinutes).toBe(360);
   });
 });
 

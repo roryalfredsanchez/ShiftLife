@@ -214,7 +214,11 @@ export function collectPersonBusyIntervals(
   rangeStartIso: string,
   dayCount: number
 ): BusyInterval[] {
-  const personTz = schedule.homeTimeZone || schedule.rotaConfig?.timeZone || DEFAULT_TIME_ZONE;
+  const personTz =
+    schedule.homeTimeZone ||
+    schedule.rotaConfig?.timeZone ||
+    schedule.rotaPatterns?.[0]?.timeZone ||
+    DEFAULT_TIME_ZONE;
   const travelBeforeMs = schedule.buffers.travelBeforeMinutes * MS_PER_MINUTE;
   const travelAfterMs = schedule.buffers.travelAfterMinutes * MS_PER_MINUTE;
   const nightSleepMs = schedule.buffers.nightShiftSleepMinutes * MS_PER_MINUTE;
@@ -749,14 +753,26 @@ export function buildCombinedCalendarDays(params: {
   const partnerMerged = mergeSimpleIntervals(partnerDetailed);
   const combinedBusy = mergeSimpleIntervals([...myMerged, ...partnerMerged]);
 
-  // Index shared events by home date
+  // Index shared events across every covered home date (supports multi-day holidays/trips)
   const eventsByDate = new Map<string, Array<SharedEvent & { ownerLabel: string }>>();
   for (const ev of params.mergedSharedEvents) {
-    const ms = parseUtcOrLocalTimestamp(ev.startAt, tz);
-    const iso = Number.isNaN(ms) ? ev.startAt.slice(0, 10) : getIsoDateInTimeZone(ms, tz);
-    const list = eventsByDate.get(iso) ?? [];
-    list.push(ev);
-    eventsByDate.set(iso, list);
+    const startMs = parseUtcOrLocalTimestamp(ev.startAt, tz);
+    const startIso = Number.isNaN(startMs)
+      ? ev.startAt.slice(0, 10)
+      : getIsoDateInTimeZone(startMs, tz);
+    const endMs = ev.endAt ? parseUtcOrLocalTimestamp(ev.endAt, tz) : Number.NaN;
+    const endIso =
+      !Number.isNaN(startMs) && !Number.isNaN(endMs) && endMs > startMs
+        ? getIsoDateInTimeZone(endMs - 1, tz)
+        : startIso;
+    let cursorIso = startIso;
+    for (let d = 0; d < 60; d++) {
+      const list = eventsByDate.get(cursorIso) ?? [];
+      list.push(ev);
+      eventsByDate.set(cursorIso, list);
+      if (cursorIso >= endIso) break;
+      cursorIso = addDays(cursorIso, 1);
+    }
   }
 
   const days: CombinedCalendarDay[] = [];

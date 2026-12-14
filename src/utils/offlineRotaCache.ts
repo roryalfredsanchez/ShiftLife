@@ -94,8 +94,10 @@ export function loadOfflineRotaSnapshot(expectedUid?: string | null): OfflineRot
     const raw = localStorage.getItem(OFFLINE_CACHE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<OfflineRotaSnapshot>;
-    if (!parsed || typeof parsed.uid !== 'string') return null;
-    if (expectedUid && parsed.uid !== expectedUid) return null;
+    if (!parsed || typeof parsed.uid !== 'string' || parsed.uid.length === 0) return null;
+    if (expectedUid !== undefined && expectedUid !== null && parsed.uid !== expectedUid) {
+      return null;
+    }
     return {
       uid: parsed.uid,
       displayName: parsed.displayName || 'ShiftLife Member',

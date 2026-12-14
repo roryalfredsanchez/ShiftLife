@@ -392,4 +392,46 @@ describe('Version 3 — Multiple Dated Rota Patterns, Hours, Annual Leave, Overt
     expect(impact.gainedBothOffDates).toEqual(['2026-06-10', '2026-06-11']);
     expect(impact.lostBothOffDates).toEqual([]);
   });
+
+  it('counts overnight imported shifts crossing midnight as nightMinutes even without "night" in title, without misclassifying multi-day trips', () => {
+    const summary = computeHoursSummaryForRange({
+      startDate: '2026-06-08',
+      endDate: '2026-06-14',
+      periodMode: 'week',
+      rotaConfig: null,
+      rotaPatterns: [],
+      shiftTypes: [],
+      dayOverrides: [],
+      manualShifts: [],
+      partnerShifts: [
+        {
+          id: 'imp_overnight',
+          ownerId: 'u1',
+          title: 'Ward Duty',
+          kind: 'shift',
+          shiftCategory: 'day', // mislabelled as day by importer, but crosses midnight 21:00–07:00 BST
+          startAt: '2026-06-09T20:00:00.000Z',
+          endAt: '2026-06-10T06:00:00.000Z',
+          location: 'Hospital',
+        },
+        {
+          id: 'imp_trip',
+          ownerId: 'u1',
+          title: 'LHR–SIN Layover',
+          kind: 'trip',
+          shiftCategory: 'travel',
+          startAt: '2026-06-11T10:00:00.000Z',
+          endAt: '2026-06-12T18:00:00.000Z',
+          location: 'SIN',
+          isAwayFromHome: true,
+        },
+      ],
+      overtimeLogs: [],
+      timeZone: 'Europe/London',
+    });
+
+    // Overnight 10h shift (600m) counted as nightMinutes; 32h trip is NOT misclassified as night
+    expect(summary.nightMinutes).toBe(600);
+    expect(summary.importedMinutes).toBe(600 + 32 * 60);
+  });
 });

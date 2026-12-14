@@ -120,6 +120,26 @@ function buildCodeLookup(rosterCodes: RosterCode[]): Map<string, RosterCode> {
   return map;
 }
 
+function normalizeClientHHMM(
+  raw: string,
+  allowMidnight24: boolean
+): { hhmm: string; rolledNextDay: boolean } {
+  const s = (raw || '').trim();
+  if (!s) return { hhmm: '', rolledNextDay: false };
+  const m = /^(\d{1,2}):(\d{2})(?::\d{2})?$/.exec(s);
+  if (!m) return { hhmm: '', rolledNextDay: false };
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  if (allowMidnight24 && h === 24 && min === 0) {
+    return { hhmm: '00:00', rolledNextDay: true };
+  }
+  if (h < 0 || h > 23 || min < 0 || min > 59) return { hhmm: '', rolledNextDay: false };
+  return {
+    hhmm: `${String(h).padStart(2, '0')}:${String(min).padStart(2, '0')}`,
+    rolledNextDay: false,
+  };
+}
+
 /**
  * Applies a single user-taught RosterCode definition onto a draft entry,
  * updating label, times, category, away/off flags, and clearing unknown_code uncertainty.
@@ -144,7 +164,7 @@ export function applyRosterCodeToDraft(
     return true;
   });
 
-  return {
+  const nextDraft: RosterDraftItem = {
     ...draft,
     label: sanitizeSimpleLabel(rosterCode.label),
     isOff: nextIsOff,
@@ -158,6 +178,12 @@ export function applyRosterCodeToDraft(
     uncertaintyNote: nextUncertainties.length === 0 ? '' : draft.uncertaintyNote,
     selected: nextIsOff ? false : draft.selected,
   };
+
+  if (!nextIsOff && resolveDraftUtcRange(nextDraft).valid) {
+    nextDraft.selected = true;
+  }
+
+  return nextDraft;
 }
 
 /**
@@ -195,14 +221,29 @@ export function buildDraftsFromScreenshot(params: {
         : entryTzRaw
       : hintTz || homeTz;
 
+    const isOff = Boolean(raw.isOff) || raw.shiftCategory === 'off';
+    const normStart = isOff ? { hhmm: '', rolledNextDay: false } : normalizeClientHHMM(raw.startTime, false);
+    const normEnd = isOff ? { hhmm: '', rolledNextDay: false } : normalizeClientHHMM(raw.endTime, true);
+    let endDateKey = /^\d{4}-\d{2}-\d{2}$/.test(raw.endDate) ? raw.endDate : dateKey;
+
+    if (!isOff && dateKey && normStart.hhmm && normEnd.hhmm) {
+      if (
+        !endDateKey ||
+        endDateKey < dateKey ||
+        (endDateKey === dateKey && (normEnd.rolledNextDay || normEnd.hhmm <= normStart.hhmm))
+      ) {
+        endDateKey = addDays(dateKey, 1);
+      }
+    }
+
     const uncertainties = new Set<RosterUncertaintyFlag>(raw.uncertainties || []);
-    if (!dateKey || !/^\d{4}-\d{2}-\d{2}$/.test(raw.endDate || dateKey)) {
+    if (!dateKey || !/^\d{4}-\d{2}-\d{2}$/.test(endDateKey || dateKey)) {
       uncertainties.add('date');
     }
-    if (!entryTzRaw && !hintTz && !raw.isOff) {
+    if (!entryTzRaw && !hintTz && !isOff) {
       uncertainties.add('timezone');
     }
-    if (!raw.isOff && (!raw.startTime || !raw.endTime)) {
+    if (!isOff && (!normStart.hhmm || !normEnd.hhmm)) {
       uncertainties.add('time');
     }
 
@@ -217,20 +258,20 @@ export function buildDraftsFromScreenshot(params: {
       rawCode,
       label: sanitizeSimpleLabel(raw.label || rawCode || 'Duty'),
       startDate: dateKey,
-      startTime: raw.isOff ? '' : raw.startTime,
-      endDate: /^\d{4}-\d{2}-\d{2}$/.test(raw.endDate) ? raw.endDate : dateKey,
-      endTime: raw.isOff ? '' : raw.endTime,
+      startTime: normStart.hhmm,
+      endDate: endDateKey,
+      endTime: normEnd.hhmm,
       timeZone: resolvedTz,
       kind: raw.kind === 'trip' || raw.isAwayFromHome ? 'trip' : 'shift',
-      shiftCategory: raw.isOff ? 'off' : raw.shiftCategory,
-      isOff: Boolean(raw.isOff) || raw.shiftCategory === 'off',
+      shiftCategory: isOff ? 'off' : raw.shiftCategory,
+      isOff,
       isAwayFromHome: Boolean(raw.isAwayFromHome) || raw.kind === 'trip',
       uncertainties: Array.from(uncertainties),
       uncertaintyNote: raw.uncertaintyNote || '',
       matchStatus: 'new',
       externalUid,
       docId,
-      selected: !raw.isOff,
+      selected: !isOff,
     };
 
     // Apply user-taught roster code automatically if matched
@@ -242,6 +283,12 @@ export function buildDraftsFromScreenshot(params: {
       if (!draft.uncertainties.includes('unknown_code')) {
         draft.uncertainties.push('unknown_code');
       }
+    }
+
+    // Do not auto-select incomplete rows (missing date/time) so valid shifts can still be saved immediately.
+    // Once the user enters times or teaches the code, the row is automatically selected.
+    if (!draft.isOff && !resolveDraftUtcRange(draft).valid) {
+      draft = { ...draft, selected: false };
     }
 
     return draft;

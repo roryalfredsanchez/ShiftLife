@@ -311,4 +311,95 @@ describe('Together Availability Engine — Travel, Post-Night Sleep, Crew Trips 
     expect(insights.nextTogetherWindow?.endUtcMs).toBe(Date.parse('2026-03-29T14:00:00.000Z'));
     expect(insights.nextTogetherWindow?.durationMinutes).toBe(90);
   });
+
+  it('shows multi-day shared holidays across every covered day on the Combined Calendar and respects rotaPatterns timeZone fallback', () => {
+    const days = buildCombinedCalendarDays({
+      startDateIso: '2026-07-10',
+      dayCount: 5,
+      todayIso: '2026-07-10',
+      homeTimeZone: 'Europe/London',
+      mySchedule: {
+        rotaConfig: null,
+        rotaPatterns: [
+          {
+            id: 'pat_lon',
+            ownerId: 'u_me',
+            patternName: 'Off',
+            effectiveFrom: '2026-07-01',
+            effectiveTo: '',
+            cycleStartDate: '2026-07-10',
+            cycleDays: ['st_off'],
+            timeZone: 'Europe/London',
+          },
+        ],
+        shiftTypes: [OFF_TYPE],
+        manualShifts: [],
+        partnerShifts: [],
+        buffers: { travelBeforeMinutes: 0, travelAfterMinutes: 0, nightShiftSleepMinutes: 0 },
+      },
+      partnerSchedule: {
+        rotaConfig: null,
+        rotaPatterns: [
+          {
+            id: 'pat_ny',
+            ownerId: 'u_partner',
+            patternName: 'NY Pattern',
+            effectiveFrom: '2026-07-01',
+            effectiveTo: '',
+            cycleStartDate: '2026-07-10',
+            cycleDays: ['st_off'],
+            timeZone: 'America/New_York',
+          },
+        ],
+        shiftTypes: [OFF_TYPE],
+        manualShifts: [
+          {
+            id: 'ms_ny',
+            ownerId: 'u_partner',
+            date: '2026-07-11',
+            title: 'NY Morning',
+            code: 'D',
+            startTime: '09:00',
+            endTime: '17:00',
+            unpaidBreakMinutes: 0,
+            color: 'sky',
+          },
+        ],
+        partnerShifts: [],
+        buffers: { travelBeforeMinutes: 0, travelAfterMinutes: 0, nightShiftSleepMinutes: 0 },
+      },
+      mergedSharedEvents: [
+        {
+          id: 'ev_holiday',
+          ownerId: 'u_me',
+          ownerLabel: 'You',
+          title: 'Cornwall Weekend',
+          kind: 'event',
+          startAt: '2026-07-10T15:00:00.000Z',
+          endAt: '2026-07-12T17:00:00.000Z',
+          location: 'St Ives',
+          sharedNote: '',
+          completed: false,
+        },
+      ],
+    });
+
+    // Multi-day shared event appears on Fri Jul 10, Sat Jul 11, AND Sun Jul 12, but NOT Mon Jul 13
+    expect(days.find((d) => d.date === '2026-07-10')?.sharedEvents.map((e) => e.id)).toEqual([
+      'ev_holiday',
+    ]);
+    expect(days.find((d) => d.date === '2026-07-11')?.sharedEvents.map((e) => e.id)).toEqual([
+      'ev_holiday',
+    ]);
+    expect(days.find((d) => d.date === '2026-07-12')?.sharedEvents.map((e) => e.id)).toEqual([
+      'ev_holiday',
+    ]);
+    expect(days.find((d) => d.date === '2026-07-13')?.sharedEvents).toEqual([]);
+
+    // Partner's manual shift on Jul 11 (09:00–17:00 EDT = 14:00–22:00 BST) resolved via rotaPatterns[0].timeZone
+    const jul11 = days.find((d) => d.date === '2026-07-11');
+    expect(jul11?.partnerPrimaryBlocks.length).toBeGreaterThan(0);
+    // Partner's 09:00 EDT = 14:00 BST -> leftPct = 14/24 * 100 = 58.33% (NOT 09:00 BST = 37.5%)
+    expect(jul11!.partnerPrimaryBlocks[0].leftPct).toBeCloseTo((14 / 24) * 100, 1);
+  });
 });

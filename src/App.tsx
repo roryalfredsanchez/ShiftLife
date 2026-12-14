@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
 import {
   collection,
@@ -293,11 +293,14 @@ export default function App() {
     }
   };
 
+  const prevUidRef = useRef<string | null>(null);
+
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (user) => {
       setFirebaseUser(user);
       setAuthReady(true);
       if (!user) {
+        prevUidRef.current = null;
         const persistedOffline = !navigator.onLine ? loadOfflineRotaSnapshot() : null;
         if (persistedOffline) {
           setOfflineSnapshot(persistedOffline);
@@ -306,6 +309,11 @@ export default function App() {
           resetSensitiveState(false);
         }
       } else {
+        // Prevent any cross-account state bleed if Firebase switches directly from User A to User B
+        if (prevUidRef.current && prevUidRef.current !== user.uid) {
+          resetSensitiveState(false);
+        }
+        prevUidRef.current = user.uid;
         const cachedForUser = loadOfflineRotaSnapshot(user.uid);
         if (cachedForUser) {
           setOfflineSnapshot(cachedForUser);
@@ -955,7 +963,11 @@ export default function App() {
   }, [authReady, uid, activePairId]);
 
   const overridesByDate = useMemo(() => indexOverrides(dayOverrides), [dayOverrides]);
-  const homeTimeZone = myAvailability?.homeTimeZone || rotaConfig?.timeZone || DEFAULT_TIME_ZONE;
+  const homeTimeZone =
+    myAvailability?.homeTimeZone ||
+    rotaConfig?.timeZone ||
+    rotaPatterns[0]?.timeZone ||
+    DEFAULT_TIME_ZONE;
 
   const handleToggleTheme = () => {
     setThemePref(darkMode ? 'light' : 'dark');
@@ -1374,6 +1386,7 @@ export default function App() {
           {section === 'hours' && (
             <HoursAndLeaveView
               uid={effectiveUid}
+              homeTimeZone={homeTimeZone}
               shiftTypes={shiftTypes}
               rotaConfig={rotaConfig}
               rotaPatterns={rotaPatterns}
@@ -1590,7 +1603,7 @@ export default function App() {
       {rosterImportModal.open && firebaseUser && (
         <RosterImportModal
           uid={firebaseUser.uid}
-          homeTimeZone={myAvailability?.homeTimeZone || rotaConfig?.timeZone || 'Europe/London'}
+          homeTimeZone={homeTimeZone}
           existingPartnerShifts={shifts}
           rosterCodes={rosterCodes}
           initialTab={rosterImportModal.initialTab}

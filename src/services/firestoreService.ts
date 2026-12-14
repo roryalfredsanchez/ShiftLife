@@ -3,12 +3,15 @@ import {
   collection,
   deleteDoc,
   doc,
+  type DocumentData,
   getDoc,
   getDocs,
   limit,
   query,
+  type QueryDocumentSnapshot,
   serverTimestamp,
   setDoc,
+  startAfter,
   Timestamp,
   updateDoc,
   where,
@@ -2156,18 +2159,107 @@ export async function confirmPartnerInviteAtomically(
   }
 }
 
-const PARTNERSHIP_SUBCOLLECTIONS = [
+const SHARED_DELETE_PARTNERSHIP_SUBS = [
   'shoppingItems',
   'coupleIdeas',
   'householdNotes',
+] as const;
+
+const CREATOR_ONLY_DELETE_PARTNERSHIP_SUBS = [
   'sharedBills',
   'sharedSavingsGoals',
 ] as const;
 
-const CREATOR_ONLY_DELETE_PARTNERSHIP_SUBS = new Set<string>([
-  'sharedBills',
-  'sharedSavingsGoals',
-]);
+async function teardownPartnershipWithSharedCleanup(
+  pairId: string,
+  actorUid: string
+): Promise<void> {
+  // 1. Delete shared hub items where either active partner may delete
+  for (const sub of SHARED_DELETE_PARTNERSHIP_SUBS) {
+    try {
+      await deleteQueryInChunks(() =>
+        query(collection(db, 'partnerships', pairId, sub), where('pairId', '==', pairId), limit(400))
+      );
+    } catch {
+      // Proceed unconditionally to revoke partnership access
+    }
+  }
+
+  // 2. Delete actor's own sharedBills & sharedSavingsGoals in paginated chunks
+  if (actorUid) {
+    for (const sub of CREATOR_ONLY_DELETE_PARTNERSHIP_SUBS) {
+      try {
+        await deleteQueryInChunks(
+          (cursor) =>
+            cursor
+              ? query(
+                  collection(db, 'partnerships', pairId, sub),
+                  where('pairId', '==', pairId),
+                  startAfter(cursor),
+                  limit(400)
+                )
+              : query(
+                  collection(db, 'partnerships', pairId, sub),
+                  where('pairId', '==', pairId),
+                  limit(400)
+                ),
+          (data) => data.addedByUid === actorUid
+        );
+      } catch {
+        // Continue to atomic teardown
+      }
+    }
+  }
+
+  // 3. Collect remaining partner-created sharedBills & sharedSavingsGoals and delete them
+  // atomically in the SAME writeBatch as partnerships/{pairId} so no stale docs survive re-link.
+  const remainingRefs: Array<ReturnType<typeof doc>> = [];
+  const MAX_ATOMIC_PARTNER_DOCS = 490;
+  for (const sub of CREATOR_ONLY_DELETE_PARTNERSHIP_SUBS) {
+    if (remainingRefs.length >= MAX_ATOMIC_PARTNER_DOCS) break;
+    try {
+      const cap = MAX_ATOMIC_PARTNER_DOCS - remainingRefs.length;
+      const snap = await getDocs(
+        query(
+          collection(db, 'partnerships', pairId, sub),
+          where('pairId', '==', pairId),
+          limit(cap)
+        )
+      );
+      for (const d of snap.docs) {
+        remainingRefs.push(d.ref);
+      }
+    } catch {
+      // Fall back to direct partnership deletion below
+    }
+  }
+
+  const partnershipRef = doc(db, 'partnerships', pairId);
+  if (remainingRefs.length > 0) {
+    try {
+      const batch = writeBatch(db);
+      for (const ref of remainingRefs) {
+        batch.delete(ref);
+      }
+      batch.delete(partnershipRef);
+      await batch.commit();
+      return;
+    } catch (batchErr: unknown) {
+      const code = (batchErr as { code?: string })?.code;
+      if (code === 'not-found') return;
+      // Fall through to standalone partnership delete so access revocation NEVER fails
+    }
+  }
+
+  try {
+    await deleteDoc(partnershipRef);
+  } catch (delErr: unknown) {
+    const code = (delErr as { code?: string })?.code;
+    if (code !== 'not-found') {
+      throw delErr;
+    }
+  }
+}
 
 export async function unlinkPartnershipImmediately(
   pairId: string,
@@ -2175,37 +2267,7 @@ export async function unlinkPartnershipImmediately(
 ): Promise<void> {
   try {
     const actorUid = currentUid || auth.currentUser?.uid || '';
-    // Best-effort cleanup of shared hub items while partnership membership is still active;
-    // for creator-owned sharedBills and sharedSavingsGoals, delete only items created by
-    // the current user so batch commits never fail on the partner's items.
-    // Isolate errors so partnership deletion (instant access revocation) ALWAYS runs.
-    for (const sub of PARTNERSHIP_SUBCOLLECTIONS) {
-      try {
-        const filterFn =
-          actorUid && CREATOR_ONLY_DELETE_PARTNERSHIP_SUBS.has(sub)
-            ? (data: Record<string, unknown>) => data.addedByUid === actorUid
-            : undefined;
-        await deleteQueryInChunks(
-          () =>
-            query(
-              collection(db, 'partnerships', pairId, sub),
-              where('pairId', '==', pairId),
-              limit(400)
-            ),
-          filterFn
-        );
-      } catch {
-        // Proceed unconditionally to revoke partnership access
-      }
-    }
-    try {
-      await deleteDoc(doc(db, 'partnerships', pairId));
-    } catch (delErr: unknown) {
-      const code = (delErr as { code?: string })?.code;
-      if (code !== 'not-found') {
-        throw delErr;
-      }
-    }
+    await teardownPartnershipWithSharedCleanup(pairId, actorUid);
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `partnerships/${pairId}`);
   }
@@ -3002,21 +3064,26 @@ export async function exportAllUserData(uid: string): Promise<Record<string, unk
 }
 
 async function deleteQueryInChunks(
-  buildQuery: () => ReturnType<typeof query>,
+  buildQuery: (cursor?: QueryDocumentSnapshot<unknown, DocumentData>) => ReturnType<typeof query>,
   docFilter?: (data: Record<string, unknown>) => boolean
 ): Promise<void> {
   const MAX_ITERATIONS = 50; // Safety ceiling (20,000 docs per collection)
+  let cursor: QueryDocumentSnapshot<unknown, DocumentData> | undefined;
   for (let i = 0; i < MAX_ITERATIONS; i++) {
-    const snap = await getDocs(buildQuery());
+    const snap = await getDocs(buildQuery(docFilter ? cursor : undefined));
     if (snap.empty) return;
     const docsToDelete = docFilter
       ? snap.docs.filter((d) => docFilter(d.data() as Record<string, unknown>))
       : snap.docs;
-    if (docsToDelete.length === 0) return;
-    const batch = writeBatch(db);
-    docsToDelete.forEach((d) => batch.delete(d.ref));
-    await batch.commit();
-    if (snap.docs.length < 400 || docFilter) return;
+    if (docsToDelete.length > 0) {
+      const batch = writeBatch(db);
+      docsToDelete.forEach((d) => batch.delete(d.ref));
+      await batch.commit();
+    }
+    if (snap.docs.length < 400) return;
+    if (docFilter) {
+      cursor = snap.docs[snap.docs.length - 1];
+    }
   }
 }
 
@@ -3044,37 +3111,12 @@ export async function deleteAccountAndAllData(uid: string): Promise<void> {
   }
 
   try {
-    // 1. Delete ALL active partnership subcollections + partnerships first so partner access stops immediately
+    // 1. Delete ALL active partnership subcollections + partnerships atomically first so partner access stops immediately
     const activePSnap = await getDocs(
       query(collection(db, 'partnerships'), where('members', 'array-contains', uid), limit(20))
     );
     for (const pDoc of activePSnap.docs) {
-      for (const sub of PARTNERSHIP_SUBCOLLECTIONS) {
-        try {
-          const filterFn = CREATOR_ONLY_DELETE_PARTNERSHIP_SUBS.has(sub)
-            ? (data: Record<string, unknown>) => data.addedByUid === uid
-            : undefined;
-          await deleteQueryInChunks(
-            () =>
-              query(
-                collection(db, 'partnerships', pDoc.id, sub),
-                where('pairId', '==', pDoc.id),
-                limit(400)
-              ),
-            filterFn
-          );
-        } catch {
-          // Ensure partnership deletion still proceeds immediately
-        }
-      }
-      try {
-        await deleteDoc(pDoc.ref);
-      } catch (delErr: unknown) {
-        const code = (delErr as { code?: string })?.code;
-        if (code !== 'not-found') {
-          throw delErr;
-        }
-      }
+      await teardownPartnershipWithSharedCleanup(pDoc.id, uid);
     }
 
     // 2. Delete ALL invites created by this user AND revoke any awaiting_confirmation invites they accepted

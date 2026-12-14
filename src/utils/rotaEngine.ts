@@ -1358,6 +1358,7 @@ export interface ScheduleInputsForTogether {
   dayOverrides?: DayOverride[];
   manualShifts: ManualShift[];
   partnerShifts?: PartnerShift[];
+  homeTimeZone?: string;
 }
 
 function formatUtcMsAsHHMM(utcMs: number, timeZone: string): string {
@@ -1389,7 +1390,10 @@ function collectBusyIntervalsForSchedule(
 ): Array<{ start: number; end: number }> {
   const intervals: Array<{ start: number; end: number }> = [];
   const scheduleTz =
-    schedule.rotaConfig?.timeZone || schedule.rotaPatterns?.[0]?.timeZone || DEFAULT_TIME_ZONE;
+    schedule.homeTimeZone ||
+    schedule.rotaConfig?.timeZone ||
+    schedule.rotaPatterns?.[0]?.timeZone ||
+    DEFAULT_TIME_ZONE;
   const scheduleTodayIso = getIsoDateInTimeZone(nowMs, scheduleTz);
   const typesMap = indexShiftTypes(schedule.shiftTypes);
   const overridesMap = indexOverrides(schedule.dayOverrides ?? []);
@@ -1405,7 +1409,8 @@ function collectBusyIntervalsForSchedule(
       typesMap,
       overridesMap,
       manualMap,
-      schedule.rotaPatterns ?? []
+      schedule.rotaPatterns ?? [],
+      scheduleTz
     );
     for (const sh of raw.allShifts) {
       intervals.push({ start: sh.startUtcMs, end: sh.endUtcMs });
@@ -1453,7 +1458,11 @@ export function findUpcomingTogetherWindows(
   lookaheadDays: number = 30,
   minWindowMinutes: number = 90
 ): TogetherWindow[] {
-  const timeZone = mySchedule.rotaConfig?.timeZone || DEFAULT_TIME_ZONE;
+  const timeZone =
+    mySchedule.homeTimeZone ||
+    mySchedule.rotaConfig?.timeZone ||
+    mySchedule.rotaPatterns?.[0]?.timeZone ||
+    DEFAULT_TIME_ZONE;
   const todayIso = getIsoDateInTimeZone(nowMs, timeZone);
 
   const combinedBusy = mergeIntervals([

@@ -75,10 +75,21 @@ const BASE_SCHEDULE: WellbeingScheduleInput = {
 };
 
 describe('wellbeingEngine', () => {
-  it('accurately computes sleep duration across midnight and daytime recovery sleeps', () => {
+  it('accurately computes sleep duration across midnight, daytime recovery sleeps, and UK/US DST clock changes', () => {
     expect(calculateSleepDurationHours('23:00', '06:30')).toBe(7.5);
     expect(calculateSleepDurationHours('08:00', '14:00')).toBe(6);
     expect(calculateSleepDurationHours('22:30', '05:00')).toBe(6.5);
+
+    // UK Spring Forward (2026-03-29): 23:00 GMT -> 07:00 BST = 7 real hours
+    expect(calculateSleepDurationHours('23:00', '07:00', '2026-03-29', 'Europe/London')).toBe(7);
+    // UK Spring Forward post-midnight sleep (00:30 GMT -> 07:30 BST = 6 real hours)
+    expect(calculateSleepDurationHours('00:30', '07:30', '2026-03-29', 'Europe/London')).toBe(6);
+    // UK Fall Back (2026-10-25): 23:00 BST -> 07:00 GMT = 9 real hours
+    expect(calculateSleepDurationHours('23:00', '07:00', '2026-10-25', 'Europe/London')).toBe(9);
+    // US Eastern Spring Forward (2026-03-08): 23:00 EST -> 07:00 EDT = 7 real hours
+    expect(calculateSleepDurationHours('23:00', '07:00', '2026-03-08', 'America/New_York')).toBe(7);
+    // Non-DST normal night in Europe/London
+    expect(calculateSleepDurationHours('23:00', '07:00', '2026-12-14', 'Europe/London')).toBe(8);
   });
 
   it('correlates sleep logs by shift type including post-night daytime recovery sleep', () => {

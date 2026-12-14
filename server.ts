@@ -635,6 +635,92 @@ async function parseRosterScreenshotWithGemini(params: {
   const allowedUnc = new Set(['date', 'time', 'timezone', 'unknown_code']);
   const allowedCat = new Set(['day', 'night', 'swing', 'on_call', 'travel', 'off']);
 
+  const normalizeIsoDate = (raw: unknown): string => {
+    if (typeof raw !== 'string') return '';
+    const m = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(raw.trim());
+    if (!m) return '';
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+    if (month < 1 || month > 12 || day < 1 || day > 31) return '';
+    const probe = new Date(Date.UTC(year, month - 1, day));
+    if (
+      probe.getUTCFullYear() !== year ||
+      probe.getUTCMonth() + 1 !== month ||
+      probe.getUTCDate() !== day
+    ) {
+      return '';
+    }
+    return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  };
+
+  const addIsoDay = (isoDate: string): string => {
+    const [y, m, d] = isoDate.split('-').map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d + 1));
+    return `${String(dt.getUTCFullYear()).padStart(4, '0')}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
+  };
+
+  const normalizeTime = (
+    raw: unknown,
+    allowMidnight24: boolean
+  ): { hhmm: string; rolledNextDay: boolean } => {
+    if (typeof raw !== 'string') return { hhmm: '', rolledNextDay: false };
+    const s = raw.trim().toUpperCase().replace(/\s+/g, ' ');
+    if (!s) return { hhmm: '', rolledNextDay: false };
+
+    // 12-hour AM/PM formats like "7:30 PM", "7pm", "12:00 AM"
+    const ampm = /^(\d{1,2})(?::(\d{2}))?(?::\d{2})?\s*(AM|PM)$/.exec(s);
+    if (ampm) {
+      let h = Number(ampm[1]);
+      const m = Number(ampm[2] ?? '0');
+      if (h >= 1 && h <= 12 && m >= 0 && m <= 59) {
+        if (ampm[3] === 'AM') {
+          if (h === 12) h = 0;
+        } else if (h !== 12) {
+          h += 12;
+        }
+        return {
+          hhmm: `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`,
+          rolledNextDay: false,
+        };
+      }
+    }
+
+    // 24-hour colon format: "7:00", "07:00", "07:00:00", "24:00", optionally trailing "Z"/"L"
+    const colon = /^(\d{1,2}):(\d{2})(?::\d{2})?\s*[ZL]?$/.exec(s);
+    if (colon) {
+      const h = Number(colon[1]);
+      const m = Number(colon[2]);
+      if (allowMidnight24 && h === 24 && m === 0) {
+        return { hhmm: '00:00', rolledNextDay: true };
+      }
+      if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+        return {
+          hhmm: `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`,
+          rolledNextDay: false,
+        };
+      }
+    }
+
+    // Compact 4-digit aviation/shift format: "0700", "1930Z", "2400"
+    const compact = /^(\d{2})(\d{2})\s*[ZL]?$/.exec(s);
+    if (compact) {
+      const h = Number(compact[1]);
+      const m = Number(compact[2]);
+      if (allowMidnight24 && h === 24 && m === 0) {
+        return { hhmm: '00:00', rolledNextDay: true };
+      }
+      if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+        return {
+          hhmm: `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`,
+          rolledNextDay: false,
+        };
+      }
+    }
+
+    return { hhmm: '', rolledNextDay: false };
+  };
+
   const cleanEntries = Array.isArray(parsed.entries)
     ? parsed.entries.slice(0, 120).map((e) => {
         const rawCode = String(e.rawCode || '')
@@ -643,22 +729,12 @@ async function parseRosterScreenshotWithGemini(params: {
           .replace(/[^A-Z0-9_/+\-. ]/g, '')
           .slice(0, 24);
         const label = sanitizeSimpleServerLabel(String(e.label || rawCode || 'Duty'));
-        const startDate =
-          typeof e.startDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(e.startDate.trim())
-            ? e.startDate.trim()
-            : '';
-        const endDate =
-          typeof e.endDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(e.endDate.trim())
-            ? e.endDate.trim()
-            : startDate;
-        const startTime =
-          typeof e.startTime === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(e.startTime.trim())
-            ? e.startTime.trim()
-            : '';
-        const endTime =
-          typeof e.endTime === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(e.endTime.trim())
-            ? e.endTime.trim()
-            : '';
+        const startDate = normalizeIsoDate(e.startDate);
+        let endDate = normalizeIsoDate(e.endDate) || startDate;
+        const startNorm = normalizeTime(e.startTime, false);
+        const endNorm = normalizeTime(e.endTime, true);
+        const startTime = startNorm.hhmm;
+        const endTime = endNorm.hhmm;
         const detectedTimeZone = String(e.detectedTimeZone || '').trim().slice(0, 60);
         const kind = e.kind === 'trip' ? 'trip' : 'shift';
         const shiftCategory =
@@ -669,6 +745,15 @@ async function parseRosterScreenshotWithGemini(params: {
               : kind === 'trip'
                 ? 'travel'
                 : 'day';
+        const isOff = Boolean(e.isOff) || shiftCategory === 'off';
+        if (!isOff && startDate && startTime && endTime) {
+          if (
+            endDate < startDate ||
+            (endDate === startDate && (endNorm.rolledNextDay || endTime <= startTime))
+          ) {
+            endDate = addIsoDay(startDate);
+          }
+        }
         const uncertainties = Array.isArray(e.uncertainties)
           ? Array.from(
               new Set(
@@ -690,7 +775,7 @@ async function parseRosterScreenshotWithGemini(params: {
           detectedTimeZone,
           kind,
           shiftCategory,
-          isOff: Boolean(e.isOff) || shiftCategory === 'off',
+          isOff,
           isAwayFromHome: Boolean(e.isAwayFromHome) || kind === 'trip',
           uncertainties,
           uncertaintyNote,
@@ -735,11 +820,7 @@ async function startServer() {
 
     const mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim().toLowerCase() : '';
     const imageBase64Raw = typeof req.body?.imageBase64 === 'string' ? req.body.imageBase64.trim() : '';
-    const homeTimeZone =
-      typeof req.body?.homeTimeZone === 'string' &&
-      /^[A-Za-z0-9_/+-]{1,60}$/.test(req.body.homeTimeZone.trim())
-        ? req.body.homeTimeZone.trim()
-        : 'Europe/London';
+    const homeTimeZone = resolveValidIanaTimeZone(req.body?.homeTimeZone, 'Europe/London');
     const referenceYearMonth =
       typeof req.body?.referenceYearMonth === 'string' &&
       /^\d{4}-\d{2}$/.test(req.body.referenceYearMonth.trim())
@@ -1225,15 +1306,21 @@ async function startServer() {
         },
       });
 
-      const response = await Promise.race([
-        geminiPromise,
-        new Promise<never>((_, reject) =>
-          setTimeout(
-            () => reject(new Error('Planning took too long. Please try again in a moment.')),
-            GEMINI_PLAN_TIMEOUT_MS
-          )
-        ),
-      ]);
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      let response: Awaited<typeof geminiPromise>;
+      try {
+        response = await Promise.race([
+          geminiPromise,
+          new Promise<never>((_, reject) => {
+            timeoutId = setTimeout(
+              () => reject(new Error('Planning took too long. Please try again in a moment.')),
+              GEMINI_PLAN_TIMEOUT_MS
+            );
+          }),
+        ]);
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+      }
 
       const rawText = response.text;
       if (!rawText) {

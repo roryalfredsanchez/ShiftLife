@@ -18,6 +18,7 @@ import {
   indexShiftTypes,
   parseTimeHHMM,
   resolveRotaDay,
+  resolveWallClockToUtcMs,
 } from './rotaEngine';
 import { formatUtcInHomeTimeHHMM, parseUtcOrLocalTimestamp } from './togetherEngine';
 
@@ -102,12 +103,29 @@ export const SLEEP_BUCKET_META: Record<
 
 /**
  * Calculates sleep duration in hours between HH:MM bedtime and wakeTime,
- * cleanly handling overnight sleep crossing midnight.
+ * cleanly handling overnight sleep crossing midnight and DST clock changes when
+ * wake date (`dateIso`) and IANA `timeZone` are provided.
  */
-export function calculateSleepDurationHours(bedtime: string, wakeTime: string): number {
+export function calculateSleepDurationHours(
+  bedtime: string,
+  wakeTime: string,
+  dateIso?: string,
+  timeZone?: string
+): number {
   const startMin = parseTimeToMinutes(bedtime);
   const endMin = parseTimeToMinutes(wakeTime);
   if (startMin === null || endMin === null) return 7;
+
+  if (dateIso && /^\d{4}-\d{2}-\d{2}$/.test(dateIso) && timeZone) {
+    const startDate = endMin <= startMin ? addDays(dateIso, -1) : dateIso;
+    const startMs = resolveWallClockToUtcMs(startDate, bedtime, timeZone, true);
+    const endMs = resolveWallClockToUtcMs(dateIso, wakeTime, timeZone, false);
+    if (!Number.isNaN(startMs) && !Number.isNaN(endMs) && endMs > startMs) {
+      const hours = Math.round(((endMs - startMs) / 3_600_000) * 10) / 10;
+      return Math.max(0.5, Math.min(24, hours));
+    }
+  }
+
   let diff = endMin - startMin;
   if (diff <= 0) {
     diff += 24 * 60;
@@ -148,7 +166,7 @@ export function classifyShiftBucketForDate(
     const endMs = parseUtcOrLocalTimestamp(ps.endAt, tz);
     if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs <= startMs) continue;
     const startDate = getIsoDateInTimeZone(startMs, tz);
-    const endDate = getIsoDateInTimeZone(endMs - 60_000, tz);
+    const endDate = getIsoDateInTimeZone(endMs - 1, tz);
     const isMultiDayTrip =
       ps.kind === 'trip' || ps.isAwayFromHome || ps.shiftCategory === 'travel';
     const matchesDate = isMultiDayTrip

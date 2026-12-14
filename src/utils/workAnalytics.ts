@@ -235,7 +235,9 @@ export function computeHoursSummaryForRange(params: {
 
     if (startIso < params.startDate || startIso > params.endDate) continue;
     const mins = Math.round((e - s) / 60_000);
-    const isNight = ps.shiftCategory === 'night' || /\bnight\b/i.test(ps.title);
+    const crossesMidnightShift = endIso !== startIso && mins <= 24 * 60 && !isMultiDayTrip;
+    const isNight =
+      ps.shiftCategory === 'night' || /\bnight\b/i.test(ps.title) || crossesMidnightShift;
     const prev = importedMinutesByDate.get(startIso) ?? { minutes: 0, nightMinutes: 0, count: 0 };
     prev.minutes += mins;
     if (isNight) prev.nightMinutes += mins;

@@ -249,7 +249,16 @@ export const TogetherView: React.FC<Props> = ({
   const [calendarOffsetDays, setCalendarOffsetDays] = useState(0);
 
   // Travel / sleep buffers & status settings editor
-  const homeTz = myAvailability?.homeTimeZone || myRotaConfig?.timeZone || DEFAULT_TIME_ZONE;
+  const homeTz =
+    myAvailability?.homeTimeZone ||
+    myRotaConfig?.timeZone ||
+    myRotaPatterns[0]?.timeZone ||
+    DEFAULT_TIME_ZONE;
+  const partnerHomeTz =
+    partnerAvailability?.homeTimeZone ||
+    partnerRotaConfig?.timeZone ||
+    partnerRotaPatterns[0]?.timeZone ||
+    homeTz;
   const myBuffers = useMemo(() => extractAvailabilityBuffers(myAvailability), [myAvailability]);
   const partnerBuffers = useMemo(
     () => extractAvailabilityBuffers(partnerAvailability),
@@ -270,11 +279,11 @@ export const TogetherView: React.FC<Props> = ({
 
   useEffect(() => {
     setStatusDraft(myAvailability?.status ?? 'free');
-    setTzDraft(myAvailability?.homeTimeZone || myRotaConfig?.timeZone || DEFAULT_TIME_ZONE);
+    setTzDraft(homeTz);
     setTravelBeforeDraft(myBuffers.travelBeforeMinutes);
     setTravelAfterDraft(myBuffers.travelAfterMinutes);
     setNightSleepHoursDraft(Math.round((myBuffers.nightShiftSleepMinutes / 60) * 2) / 2);
-  }, [myAvailability, myRotaConfig?.timeZone, myBuffers]);
+  }, [myAvailability, homeTz, myBuffers]);
 
   // Shared event / date plan / reminder form
   const todayIso = useMemo(() => getIsoDateInTimeZone(nowMs, homeTz), [nowMs, homeTz]);
@@ -337,6 +346,18 @@ export const TogetherView: React.FC<Props> = ({
     const t = window.setTimeout(() => setNotice(null), 5000);
     return () => window.clearTimeout(t);
   }, [notice]);
+
+  // Immediately clear partner-scoped overlays and transient forms on unlink or account switch
+  useEffect(() => {
+    setShowSwapPreviewer(false);
+    setConfirmUnlink(false);
+    setShowAddShared(false);
+    setShowPrivacyPreview(false);
+    setLookedUpInvite(null);
+    setLookupError(null);
+    setSwapError(null);
+    setSharedError(null);
+  }, [partnership?.pairId, uid]);
 
   // Auto-lookup initial ?invite= code when signed in and not yet linked
   useEffect(() => {
@@ -432,13 +453,14 @@ export const TogetherView: React.FC<Props> = ({
         manualShifts: partnerManualShifts,
         partnerShifts,
         buffers: partnerBuffers,
-        homeTimeZone: partnerAvailability?.homeTimeZone || partnerRotaConfig?.timeZone || homeTz,
+        homeTimeZone: partnerHomeTz,
       },
     });
   }, [
     partnership,
     nowMs,
     homeTz,
+    partnerHomeTz,
     myRotaConfig,
     myRotaPatterns,
     myShiftTypes,
@@ -452,7 +474,6 @@ export const TogetherView: React.FC<Props> = ({
     partnerManualShifts,
     partnerShifts,
     partnerBuffers,
-    partnerAvailability?.homeTimeZone,
   ]);
 
   const calendarStartIso = useMemo(
@@ -484,7 +505,7 @@ export const TogetherView: React.FC<Props> = ({
         manualShifts: partnerManualShifts,
         partnerShifts,
         buffers: partnerBuffers,
-        homeTimeZone: partnerAvailability?.homeTimeZone || partnerRotaConfig?.timeZone || homeTz,
+        homeTimeZone: partnerHomeTz,
       },
       mergedSharedEvents,
     });
@@ -493,6 +514,7 @@ export const TogetherView: React.FC<Props> = ({
     calendarStartIso,
     todayIso,
     homeTz,
+    partnerHomeTz,
     myRotaConfig,
     myRotaPatterns,
     myShiftTypes,
@@ -506,7 +528,6 @@ export const TogetherView: React.FC<Props> = ({
     partnerManualShifts,
     partnerShifts,
     partnerBuffers,
-    partnerAvailability?.homeTimeZone,
     mergedSharedEvents,
   ]);
 
@@ -563,7 +584,8 @@ export const TogetherView: React.FC<Props> = ({
       myShiftTypesMap,
       myOverridesMap,
       myManualMap,
-      myRotaPatterns
+      myRotaPatterns,
+      homeTz
     );
   }, [
     showSwapPreviewer,
@@ -573,6 +595,7 @@ export const TogetherView: React.FC<Props> = ({
     myOverridesMap,
     myManualMap,
     myRotaPatterns,
+    homeTz,
   ]);
 
   const swapDay2Current = useMemo(() => {
@@ -585,7 +608,8 @@ export const TogetherView: React.FC<Props> = ({
       myShiftTypesMap,
       myOverridesMap,
       myManualMap,
-      myRotaPatterns
+      myRotaPatterns,
+      homeTz
     );
   }, [
     showSwapPreviewer,
@@ -596,6 +620,7 @@ export const TogetherView: React.FC<Props> = ({
     myOverridesMap,
     myManualMap,
     myRotaPatterns,
+    homeTz,
   ]);
 
   const swapPreviewBundle = useMemo(() => {
@@ -641,7 +666,7 @@ export const TogetherView: React.FC<Props> = ({
         manualShifts: partnerManualShifts,
         partnerShifts,
         buffers: partnerBuffers,
-        homeTimeZone: partnerAvailability?.homeTimeZone || partnerRotaConfig?.timeZone || homeTz,
+        homeTimeZone: partnerHomeTz,
       },
       changes: built.map((b) => b.change),
     });
@@ -680,7 +705,7 @@ export const TogetherView: React.FC<Props> = ({
     partnerManualShifts,
     partnerShifts,
     partnerBuffers,
-    partnerAvailability?.homeTimeZone,
+    partnerHomeTz,
     myShiftTypesMap,
     offShiftType,
     uid,

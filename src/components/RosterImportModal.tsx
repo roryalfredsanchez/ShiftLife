@@ -192,6 +192,7 @@ export const RosterImportModal: React.FC<Props> = ({
   const [scanError, setScanError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const scanAbortRef = useRef<AbortController | null>(null);
+  const previewListRef = useRef<HTMLDivElement | null>(null);
 
   // Calendar (.ics) state
   const [feedUrl, setFeedUrl] = useState('');
@@ -287,9 +288,11 @@ export const RosterImportModal: React.FC<Props> = ({
     let newCount = 0;
     let updatedCount = 0;
     let unchangedCount = 0;
+    let offCount = 0;
     let needsReviewCount = 0;
     let selectedActionableCount = 0;
     let selectedInvalidCount = 0;
+    let unselectedInvalidCount = 0;
     let selectedUncertainCount = 0;
 
     for (const d of drafts) {
@@ -297,9 +300,15 @@ export const RosterImportModal: React.FC<Props> = ({
       const isRowInvalid = !d.isOff && !range.valid;
       const hasReviewFlag = d.uncertainties.length > 0 || isRowInvalid;
 
-      if (d.matchStatus === 'new') newCount++;
-      else if (d.matchStatus === 'updated') updatedCount++;
-      else unchangedCount++;
+      if (d.isOff) {
+        offCount++;
+      } else if (d.matchStatus === 'new') {
+        newCount++;
+      } else if (d.matchStatus === 'updated') {
+        updatedCount++;
+      } else {
+        unchangedCount++;
+      }
 
       if (hasReviewFlag) needsReviewCount++;
 
@@ -307,6 +316,8 @@ export const RosterImportModal: React.FC<Props> = ({
         selectedActionableCount++;
         if (isRowInvalid) selectedInvalidCount++;
         if (d.uncertainties.length > 0) selectedUncertainCount++;
+      } else if (!d.selected && isRowInvalid) {
+        unselectedInvalidCount++;
       }
     }
 
@@ -314,9 +325,11 @@ export const RosterImportModal: React.FC<Props> = ({
       newCount,
       updatedCount,
       unchangedCount,
+      offCount,
       needsReviewCount,
       selectedActionableCount,
       selectedInvalidCount,
+      unselectedInvalidCount,
       selectedUncertainCount,
     };
   }, [drafts]);
@@ -578,6 +591,7 @@ export const RosterImportModal: React.FC<Props> = ({
     setDrafts((prev) => {
       const next = prev.map((d) => {
         if (d.draftId !== draftId) return d;
+        const wasInvalid = !d.isOff && !resolveDraftUtcRange(d).valid;
         const updated = updater(d);
         // Auto-clear uncertainty flags that the user has now resolved
         const range = resolveDraftUtcRange(updated);
@@ -591,14 +605,37 @@ export const RosterImportModal: React.FC<Props> = ({
           }
           return true;
         });
+        // If an incomplete row just became valid (user filled in missing date/time), auto-select it
+        const becameValid = wasInvalid && !updated.isOff && range.valid;
+        const userExplicitlyChangedSelection = updated.selected !== d.selected;
         return {
           ...updated,
+          selected:
+            becameValid && !userExplicitlyChangedSelection ? true : updated.selected,
           uncertainties: cleanedUncertainties,
           uncertaintyNote: cleanedUncertainties.length === 0 ? '' : updated.uncertaintyNote,
         };
       });
       return recomputeDraftMatches(next, existingPartnerShifts, homeTz, false);
     });
+  };
+
+  const handleUncheckInvalidRows = () => {
+    setSaveError(null);
+    setDrafts((prev) =>
+      prev.map((d) => {
+        const range = resolveDraftUtcRange(d);
+        if (d.selected && !d.isOff && !range.valid) {
+          return { ...d, selected: false };
+        }
+        return d;
+      })
+    );
+  };
+
+  const handleShowFlaggedRows = () => {
+    setPreviewFilter('review');
+    previewListRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
   const confirmRowTimeZone = (draftId: string, nextTz?: string) => {
@@ -1350,7 +1387,7 @@ export const RosterImportModal: React.FC<Props> = ({
 
           {/* UNIFIED EDITABLE PREVIEW (shown for Screenshot or .ics) */}
           {tab !== 'codes' && drafts.length > 0 && (
-            <div className="space-y-3">
+            <div ref={previewListRef} className="space-y-3">
               {/* Reassurance & summary banner */}
               <div className="rounded-2xl border border-teal-500/30 bg-teal-500/10 px-4 py-3 text-xs text-teal-900 dark:text-teal-200">
                 <div className="flex items-start gap-2">
@@ -1894,13 +1931,101 @@ export const RosterImportModal: React.FC<Props> = ({
               </div>
             )}
 
-            {previewStats.selectedUncertainCount > 0 && !saveError && (
-              <p className="mb-2 text-xs text-amber-700 dark:text-amber-300">
-                {previewStats.selectedUncertainCount} selected{' '}
-                {previewStats.selectedUncertainCount === 1 ? 'row still has' : 'rows still have'} a
-                review flag — double-check before confirming.
-              </p>
+            {!saveError && previewStats.selectedInvalidCount > 0 && (
+              <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-200">
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>
+                    {previewStats.selectedInvalidCount} selected{' '}
+                    {previewStats.selectedInvalidCount === 1 ? 'shift needs' : 'shifts need'} a
+                    valid date and start/end time before saving.
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleShowFlaggedRows}
+                    className="rounded-lg bg-rose-500/20 px-2.5 py-1 text-xs font-semibold text-rose-900 transition hover:bg-rose-500/30 dark:text-rose-100"
+                  >
+                    Show flagged
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleUncheckInvalidRows}
+                    className="rounded-lg bg-slate-900/10 px-2.5 py-1 text-xs font-semibold text-slate-900 transition hover:bg-slate-900/20 dark:bg-white/15 dark:text-white dark:hover:bg-white/25"
+                  >
+                    Skip incomplete
+                  </button>
+                </div>
+              </div>
             )}
+
+            {!saveError &&
+              previewStats.selectedInvalidCount === 0 &&
+              previewStats.selectedActionableCount === 0 && (
+                <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                    <span>
+                      {previewStats.unselectedInvalidCount > 0
+                        ? `${previewStats.unselectedInvalidCount} ${
+                            previewStats.unselectedInvalidCount === 1 ? 'row is' : 'rows are'
+                          } missing start/end times. Fill in times or tap "Teach code" above so ShiftLife knows when ${
+                            previewStats.unselectedInvalidCount === 1 ? 'it runs' : 'they run'
+                          }.`
+                        : previewStats.unchangedCount > 0 &&
+                            previewStats.newCount === 0 &&
+                            previewStats.updatedCount === 0
+                          ? 'All detected shifts are already saved and up to date on your schedule.'
+                          : previewStats.offCount > 0 && previewStats.offCount === drafts.length
+                            ? 'All detected rows are marked as days off, so there are no working shifts to save.'
+                            : 'Tick at least one shift above to save it to your schedule.'}
+                    </span>
+                  </div>
+                  {previewStats.unselectedInvalidCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleShowFlaggedRows}
+                      className="rounded-lg bg-amber-500/20 px-2.5 py-1 text-xs font-semibold text-amber-950 transition hover:bg-amber-500/30 dark:text-amber-100"
+                    >
+                      Show rows needing times
+                    </button>
+                  )}
+                </div>
+              )}
+
+            {!saveError &&
+              previewStats.selectedInvalidCount === 0 &&
+              previewStats.selectedActionableCount > 0 &&
+              previewStats.unselectedInvalidCount > 0 && (
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-700 dark:text-amber-300">
+                  <span>
+                    {previewStats.unselectedInvalidCount} incomplete{' '}
+                    {previewStats.unselectedInvalidCount === 1 ? 'row' : 'rows'} (missing times)
+                    unchecked — you can save the {previewStats.selectedActionableCount} ready{' '}
+                    {previewStats.selectedActionableCount === 1 ? 'shift' : 'shifts'} now or teach
+                    their codes above.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleShowFlaggedRows}
+                    className="font-semibold underline underline-offset-2 hover:text-amber-900 dark:hover:text-amber-100"
+                  >
+                    Review
+                  </button>
+                </div>
+              )}
+
+            {previewStats.selectedUncertainCount > 0 &&
+              !saveError &&
+              previewStats.selectedInvalidCount === 0 &&
+              previewStats.selectedActionableCount > 0 && (
+                <p className="mb-2 text-xs text-amber-700 dark:text-amber-300">
+                  {previewStats.selectedUncertainCount} selected{' '}
+                  {previewStats.selectedUncertainCount === 1 ? 'row still has' : 'rows still have'}{' '}
+                  a review flag — double-check before confirming.
+                </p>
+              )}
 
             <div className="flex items-center justify-between gap-3">
               <button

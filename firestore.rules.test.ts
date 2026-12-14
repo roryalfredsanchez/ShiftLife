@@ -2645,6 +2645,102 @@ describe('ShiftLife Firestore Security Rules — Privacy & Isolation Suite', () 
     expect(engine.canDelete(`users/${ALICE.uid}`, ALICE)).toBe(true);
     expect(engine.db.has(`users/${ALICE.uid}`)).toBe(false);
   });
+
+  it('30. Atomic unlink batch removes partner sharedBills & sharedSavingsGoals cleanly with zero stale docs on re-link', () => {
+    const pid = linkAliceAndBob('SHFT-RELK-9901');
+
+    // Alice and Bob each share a bill and a savings goal
+    expect(
+      engine.canCreate(`partnerships/${pid}/sharedBills/sb_alice_old`, ALICE, {
+        pairId: pid,
+        addedByUid: ALICE.uid,
+        addedByName: 'Alice Mercer',
+        title: 'Pre-unlink Council Tax',
+        category: 'Housing',
+        amount: 195,
+        dueDate: '2026-12-20',
+        recurring: 'monthly',
+        splitMode: '50_50',
+        isPaid: false,
+        notes: 'Old cycle',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+    expect(
+      engine.canCreate(`partnerships/${pid}/sharedSavingsGoals/ss_alice_old`, ALICE, {
+        pairId: pid,
+        addedByUid: ALICE.uid,
+        addedByName: 'Alice Mercer',
+        title: 'Pre-unlink Holiday Pot',
+        targetAmount: 3000,
+        currentAmount: 900,
+        monthlyContribution: 250,
+        targetDate: '2027-07-01',
+        notes: 'Old plan',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+    expect(
+      engine.canCreate(`partnerships/${pid}/sharedBills/sb_bob_old`, BOB, {
+        pairId: pid,
+        addedByUid: BOB.uid,
+        addedByName: 'Bob Lin',
+        title: 'Broadband',
+        category: 'Utilities',
+        amount: 40,
+        dueDate: '2026-12-18',
+        recurring: 'monthly',
+        splitMode: '50_50',
+        isPaid: false,
+        notes: '',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // While partnership remains active, Bob STILL cannot delete Alice's shared bill or savings goal alone
+    expect(engine.canDelete(`partnerships/${pid}/sharedBills/sb_alice_old`, BOB)).toBe(false);
+    expect(engine.canDelete(`partnerships/${pid}/sharedSavingsGoals/ss_alice_old`, BOB)).toBe(
+      false
+    );
+
+    // Outsider Charlie and unverified Bob CANNOT perform an atomic teardown batch either
+    const teardownOps = [
+      { type: 'delete' as const, path: `partnerships/${pid}/sharedBills/sb_alice_old` },
+      { type: 'delete' as const, path: `partnerships/${pid}/sharedSavingsGoals/ss_alice_old` },
+      { type: 'delete' as const, path: `partnerships/${pid}/sharedBills/sb_bob_old` },
+      { type: 'delete' as const, path: `partnerships/${pid}` },
+    ];
+    expect(engine.canCommitBatch(CHARLIE, teardownOps)).toBe(false);
+    expect(
+      engine.canCommitBatch(
+        { uid: BOB.uid, token: { email: BOB.token.email, email_verified: false } },
+        teardownOps
+      )
+    ).toBe(false);
+
+    // Verified linked partner Bob CAN atomically clean up all shared bills/goals in the SAME batch that deletes partnerships/{pid}
+    expect(engine.canCommitBatch(BOB, teardownOps)).toBe(true);
+
+    // Zero orphaned docs remain under partnerships/{pid}
+    const residualShared = Array.from(engine.db.keys()).filter(
+      (k) => k === `partnerships/${pid}` || k.startsWith(`partnerships/${pid}/`)
+    );
+    expect(residualShared).toEqual([]);
+
+    // Partner access is immediately revoked
+    expect(engine.canGet(`users/${ALICE.uid}/partnerAvailability/current`, BOB)).toBe(false);
+    expect(engine.canGet(`users/${ALICE.uid}/partnerShifts/shift_01`, BOB)).toBe(false);
+
+    // If Alice and Bob later re-link with a fresh invite (same deterministic pairId), ZERO stale pre-unlink docs reappear
+    const relinkPid = linkAliceAndBob('SHFT-RELK-9902');
+    expect(relinkPid).toBe(pid);
+    expect(engine.db.has(`partnerships/${pid}/sharedBills/sb_alice_old`)).toBe(false);
+    expect(engine.db.has(`partnerships/${pid}/sharedSavingsGoals/ss_alice_old`)).toBe(false);
+    expect(engine.db.has(`partnerships/${pid}/sharedBills/sb_bob_old`)).toBe(false);
+  });
 });
 
 

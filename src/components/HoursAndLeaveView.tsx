@@ -55,6 +55,7 @@ import {
 
 interface Props {
   uid: string;
+  homeTimeZone?: string;
   shiftTypes: ShiftType[];
   rotaConfig: RotaConfig | null;
   rotaPatterns: RotaPattern[];
@@ -107,6 +108,7 @@ function formatCompactHours(minutes: number): string {
 
 export const HoursAndLeaveView: React.FC<Props> = ({
   uid,
+  homeTimeZone,
   shiftTypes,
   rotaConfig,
   rotaPatterns,
@@ -118,7 +120,8 @@ export const HoursAndLeaveView: React.FC<Props> = ({
   isOnline,
   onInspectDate,
 }) => {
-  const timeZone = rotaConfig?.timeZone || rotaPatterns[0]?.timeZone || DEFAULT_TIME_ZONE;
+  const timeZone =
+    homeTimeZone || rotaConfig?.timeZone || rotaPatterns[0]?.timeZone || DEFAULT_TIME_ZONE;
   const todayIso = getIsoDateInTimeZone(Date.now(), timeZone);
   const todayParts = parseIsoDate(todayIso);
 

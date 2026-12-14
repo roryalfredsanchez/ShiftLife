@@ -189,4 +189,90 @@ describe('rosterImport — screenshot & .ics preview, uncertainty flags, learned
     expect(rematched[0].matchStatus).toBe('updated');
     expect(rematched[0].matchedShiftId).toBe(drafts[0].docId);
   });
+
+  it('auto-rolls overnight screenshot shifts and keeps incomplete rows unselected so valid shifts can be saved immediately', () => {
+    const rawFromGemini: RawGeminiRosterEntry[] = [
+      {
+        rawCode: 'N1',
+        label: 'Night',
+        startDate: '2026-12-15',
+        startTime: '20:00',
+        endDate: '2026-12-15', // Gemini omitted +1 day on an overnight shift
+        endTime: '08:00',
+        detectedTimeZone: 'Europe/London',
+        kind: 'shift',
+        shiftCategory: 'night',
+        isOff: false,
+        isAwayFromHome: false,
+        uncertainties: [],
+        uncertaintyNote: '',
+      },
+      {
+        rawCode: 'L2',
+        label: 'Late',
+        startDate: '2026-12-16',
+        startTime: '16:00',
+        endDate: '2026-12-16',
+        endTime: '24:00', // Midnight end of day
+        detectedTimeZone: 'Europe/London',
+        kind: 'shift',
+        shiftCategory: 'swing',
+        isOff: false,
+        isAwayFromHome: false,
+        uncertainties: [],
+        uncertaintyNote: '',
+      },
+      {
+        rawCode: 'SBY',
+        label: 'SBY',
+        startDate: '2026-12-17',
+        startTime: '',
+        endDate: '2026-12-17',
+        endTime: '',
+        detectedTimeZone: '',
+        kind: 'shift',
+        shiftCategory: 'on_call',
+        isOff: false,
+        isAwayFromHome: false,
+        uncertainties: ['unknown_code', 'time'],
+        uncertaintyNote: 'Standby code without times.',
+      },
+    ];
+
+    const drafts = buildDraftsFromScreenshot({
+      rawEntries: rawFromGemini,
+      homeTimeZone: 'Europe/London',
+      rosterCodes: [],
+      existingPartnerShifts: [],
+    });
+
+    // Night shift auto-rolled to Dec 16 and selected
+    expect(drafts[0].endDate).toBe('2026-12-16');
+    expect(drafts[0].selected).toBe(true);
+
+    // 24:00 shift normalized to 00:00 next day (Dec 17) and selected
+    expect(drafts[1].endDate).toBe('2026-12-17');
+    expect(drafts[1].endTime).toBe('00:00');
+    expect(drafts[1].selected).toBe(true);
+
+    // Incomplete code row stays unchecked so Confirm & Save is NOT blocked
+    expect(drafts[2].selected).toBe(false);
+
+    // Teaching SBY fills times AND automatically selects the row for saving
+    const taught: RosterCode = {
+      id: 'rc_sby',
+      ownerId: 'u1',
+      code: 'SBY',
+      label: 'Standby',
+      isOff: false,
+      isAwayFromHome: false,
+      startTime: '06:00',
+      endTime: '18:00',
+      shiftCategory: 'on_call',
+    };
+    const applied = applyRosterCodeToDraft(drafts[2], taught);
+    expect(applied.selected).toBe(true);
+    expect(applied.startTime).toBe('06:00');
+    expect(applied.endTime).toBe('18:00');
+  });
 });

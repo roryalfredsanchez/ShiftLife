@@ -264,7 +264,7 @@ export const WellbeingView: React.FC<WellbeingViewProps> = ({
     if (opt) {
       setSleepBedtime(opt.defaultBed);
       setSleepWakeTime(opt.defaultWake);
-      setSleepHours(calculateSleepDurationHours(opt.defaultBed, opt.defaultWake));
+      setSleepHours(calculateSleepDurationHours(opt.defaultBed, opt.defaultWake, sleepDate, tz));
     }
   };
 
@@ -272,7 +272,7 @@ export const WellbeingView: React.FC<WellbeingViewProps> = ({
     setSleepBedtime(nextBed);
     setSleepWakeTime(nextWake);
     if (nextBed && nextWake) {
-      setSleepHours(calculateSleepDurationHours(nextBed, nextWake));
+      setSleepHours(calculateSleepDurationHours(nextBed, nextWake, sleepDate, tz));
     }
   };
 

@@ -1881,8 +1881,11 @@ service cloud.firestore {
           && isActivePartnershipMember(pid);
         allow delete: if isVerifiedUser()
           && isValidId(billId)
-          && existing().addedByUid == request.auth.uid
-          && isActivePartnershipMember(pid);
+          && isActivePartnershipMember(pid)
+          && (
+            existing().addedByUid == request.auth.uid
+            || !existsAfter(/databases/$(database)/documents/partnerships/$(pid))
+          );
       }
 
       // -----------------------------------------------------------------------
@@ -1924,8 +1927,11 @@ service cloud.firestore {
           && isActivePartnershipMember(pid);
         allow delete: if isVerifiedUser()
           && isValidId(goalId)
-          && existing().addedByUid == request.auth.uid
-          && isActivePartnershipMember(pid);
+          && isActivePartnershipMember(pid)
+          && (
+            existing().addedByUid == request.auth.uid
+            || !existsAfter(/databases/$(database)/documents/partnerships/$(pid))
+          );
       }
     }
   }
