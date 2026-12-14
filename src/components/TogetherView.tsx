@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  ArrowLeftRight,
   CalendarArrowUp,
   CalendarHeart,
   Check,
@@ -14,6 +15,7 @@ import {
   Pencil,
   Plane,
   Plus,
+  RotateCcw,
   SlidersHorizontal,
   Sparkles,
   Sun,
@@ -32,6 +34,7 @@ import type {
   PartnerShift,
   Partnership,
   RotaConfig,
+  RotaPattern,
   SharedEvent,
   ShiftType,
   UserAccount,
@@ -45,9 +48,11 @@ import {
   deletePartnerShiftOnly,
   lookupPartnerInvite,
   revokePartnerInvite,
+  saveShiftSwapBatch,
   toggleEventCompleted,
   unlinkPartnershipImmediately,
   updateAvailabilitySettings,
+  type DayOverrideFormInput,
 } from '../services/firestoreService';
 import {
   addDays,
@@ -55,19 +60,26 @@ import {
   formatCountdownParts,
   formatMinutesAsHours,
   getIsoDateInTimeZone,
+  indexManualShiftsByDate,
+  indexOverrides,
+  indexShiftTypes,
+  resolveRotaDay,
   resolveWallClockToUtcMs,
 } from '../utils/rotaEngine';
 import {
   buildCombinedCalendarDays,
+  computeSwapTogetherImpact,
   computeTogetherInsights,
   extractAvailabilityBuffers,
   formatUtcInHomeDateTime,
   parseUtcOrLocalTimestamp,
   type BusyReason,
+  type CandidateSwapChange,
 } from '../utils/togetherEngine';
 import { CombinedTogetherCalendar } from './CombinedTogetherCalendar';
 import { CrewDutyAndImportModal } from './CrewDutyAndImportModal';
 import { PartnerPrivacyPreview } from './PartnerPrivacyPreview';
+import { SwapImpactPreviewCard } from './SwapImpactPreviewCard';
 
 interface Props {
   uid: string;
@@ -78,11 +90,13 @@ interface Props {
   partnerDisplayName: string | null;
   partnerAvailability: PartnerAvailability | null;
   myRotaConfig: RotaConfig | null;
+  myRotaPatterns: RotaPattern[];
   myShiftTypes: ShiftType[];
   myDayOverrides: DayOverride[];
   myManualShifts: ManualShift[];
   myShifts: PartnerShift[];
   partnerRotaConfig: RotaConfig | null;
+  partnerRotaPatterns: RotaPattern[];
   partnerShiftTypes: ShiftType[];
   partnerManualShifts: ManualShift[];
   partnerShifts: PartnerShift[];
@@ -91,6 +105,7 @@ interface Props {
   myInvites: PartnerInvite[];
   acceptedInvites: PartnerInvite[];
   privateEventsCount: number;
+  overtimeLogsCount?: number;
   initialInviteCode: string | null;
   onClearInitialInvite: () => void;
   onOpenRosterImport: (tab?: 'screenshot' | 'ics' | 'codes') => void;
@@ -162,11 +177,13 @@ export const TogetherView: React.FC<Props> = ({
   partnerDisplayName,
   partnerAvailability,
   myRotaConfig,
+  myRotaPatterns,
   myShiftTypes,
   myDayOverrides,
   myManualShifts,
   myShifts,
   partnerRotaConfig,
+  partnerRotaPatterns,
   partnerShiftTypes,
   partnerManualShifts,
   partnerShifts,
@@ -175,6 +192,7 @@ export const TogetherView: React.FC<Props> = ({
   myInvites,
   acceptedInvites,
   privateEventsCount,
+  overtimeLogsCount = 0,
   initialInviteCode,
   onClearInitialInvite,
   onOpenRosterImport,
@@ -245,6 +263,44 @@ export const TogetherView: React.FC<Props> = ({
   const [sharedNote, setSharedNote] = useState('');
   const [savingShared, setSavingShared] = useState(false);
   const [sharedError, setSharedError] = useState<string | null>(null);
+
+  // Interactive Shift Swap Previewer (1-day or 2-day swap; saves NOTHING until confirmed)
+  const offShiftType = useMemo(
+    () => myShiftTypes.find((s) => s.isOff) ?? null,
+    [myShiftTypes]
+  );
+  const firstWorkingShiftType = useMemo(
+    () => myShiftTypes.find((s) => !s.isOff) ?? null,
+    [myShiftTypes]
+  );
+  const myShiftTypesMap = useMemo(() => indexShiftTypes(myShiftTypes), [myShiftTypes]);
+  const myOverridesMap = useMemo(() => indexOverrides(myDayOverrides), [myDayOverrides]);
+  const myManualMap = useMemo(() => indexManualShiftsByDate(myManualShifts), [myManualShifts]);
+
+  const [showSwapPreviewer, setShowSwapPreviewer] = useState(false);
+  const [swapDate1, setSwapDate1] = useState(todayIso);
+  const [swapTarget1, setSwapTarget1] = useState<string>('__OFF__');
+  const [swapStart1, setSwapStart1] = useState('08:00');
+  const [swapEnd1, setSwapEnd1] = useState('16:00');
+  const [swapBreak1, setSwapBreak1] = useState(30);
+
+  const [includeSecondDay, setIncludeSecondDay] = useState(false);
+  const [swapDate2, setSwapDate2] = useState(() => addDays(todayIso, 2));
+  const [swapTarget2, setSwapTarget2] = useState<string>('');
+  const [swapStart2, setSwapStart2] = useState('08:00');
+  const [swapEnd2, setSwapEnd2] = useState('16:00');
+  const [swapBreak2, setSwapBreak2] = useState(30);
+  const [savingSwap, setSavingSwap] = useState(false);
+  const [swapError, setSwapError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!swapTarget2 && firstWorkingShiftType) {
+      setSwapTarget2(firstWorkingShiftType.id);
+      setSwapStart2(firstWorkingShiftType.startTime || '08:00');
+      setSwapEnd2(firstWorkingShiftType.endTime || '16:00');
+      setSwapBreak2(firstWorkingShiftType.unpaidBreakMinutes);
+    }
+  }, [firstWorkingShiftType, swapTarget2]);
 
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -336,6 +392,7 @@ export const TogetherView: React.FC<Props> = ({
       homeTimeZone: homeTz,
       mySchedule: {
         rotaConfig: myRotaConfig,
+        rotaPatterns: myRotaPatterns,
         shiftTypes: myShiftTypes,
         dayOverrides: myDayOverrides,
         manualShifts: myManualShifts,
@@ -345,6 +402,7 @@ export const TogetherView: React.FC<Props> = ({
       },
       partnerSchedule: {
         rotaConfig: partnerRotaConfig,
+        rotaPatterns: partnerRotaPatterns,
         shiftTypes: partnerShiftTypes,
         manualShifts: partnerManualShifts,
         partnerShifts,
@@ -357,12 +415,14 @@ export const TogetherView: React.FC<Props> = ({
     nowMs,
     homeTz,
     myRotaConfig,
+    myRotaPatterns,
     myShiftTypes,
     myDayOverrides,
     myManualShifts,
     myShifts,
     myBuffers,
     partnerRotaConfig,
+    partnerRotaPatterns,
     partnerShiftTypes,
     partnerManualShifts,
     partnerShifts,
@@ -384,6 +444,7 @@ export const TogetherView: React.FC<Props> = ({
       homeTimeZone: homeTz,
       mySchedule: {
         rotaConfig: myRotaConfig,
+        rotaPatterns: myRotaPatterns,
         shiftTypes: myShiftTypes,
         dayOverrides: myDayOverrides,
         manualShifts: myManualShifts,
@@ -393,6 +454,7 @@ export const TogetherView: React.FC<Props> = ({
       },
       partnerSchedule: {
         rotaConfig: partnerRotaConfig,
+        rotaPatterns: partnerRotaPatterns,
         shiftTypes: partnerShiftTypes,
         manualShifts: partnerManualShifts,
         partnerShifts,
@@ -407,12 +469,14 @@ export const TogetherView: React.FC<Props> = ({
     todayIso,
     homeTz,
     myRotaConfig,
+    myRotaPatterns,
     myShiftTypes,
     myDayOverrides,
     myManualShifts,
     myShifts,
     myBuffers,
     partnerRotaConfig,
+    partnerRotaPatterns,
     partnerShiftTypes,
     partnerManualShifts,
     partnerShifts,
@@ -420,6 +484,229 @@ export const TogetherView: React.FC<Props> = ({
     partnerAvailability?.homeTimeZone,
     mergedSharedEvents,
   ]);
+
+  const buildCandidateSwapFromForm = (
+    dateIso: string,
+    target: string,
+    startTime: string,
+    endTime: string,
+    breakMins: number
+  ): { change: CandidateSwapChange; formInput: DayOverrideFormInput } | null => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateIso)) return null;
+    const isExplicitOff = target === '__OFF__';
+    const matchedType =
+      !isExplicitOff && target && target !== '__CUSTOM__' ? myShiftTypesMap[target] : undefined;
+    const isOff = isExplicitOff || Boolean(matchedType?.isOff);
+
+    const effStart = isOff ? '' : startTime;
+    const effEnd = isOff ? '' : endTime;
+    const effBreak = isOff ? 0 : breakMins;
+    if (!isOff && (!effStart || !effEnd)) return null;
+
+    const shiftTypeId = isExplicitOff
+      ? offShiftType?.id || ''
+      : matchedType
+        ? matchedType.id
+        : '';
+    const customLabel = isExplicitOff ? 'Swapped off' : '';
+
+    const formInput: DayOverrideFormInput = {
+      date: dateIso,
+      overrideType: 'swap',
+      shiftTypeId,
+      customLabel,
+      startTime: effStart,
+      endTime: effEnd,
+      unpaidBreakMinutes: effBreak,
+      note: '',
+    };
+
+    const override: DayOverride = {
+      id: dateIso,
+      ownerId: uid,
+      ...formInput,
+    };
+
+    return { change: { date: dateIso, override }, formInput };
+  };
+
+  const swapDay1Current = useMemo(() => {
+    if (!showSwapPreviewer || !/^\d{4}-\d{2}-\d{2}$/.test(swapDate1)) return null;
+    return resolveRotaDay(
+      swapDate1,
+      myRotaConfig,
+      myShiftTypesMap,
+      myOverridesMap,
+      myManualMap,
+      myRotaPatterns
+    );
+  }, [
+    showSwapPreviewer,
+    swapDate1,
+    myRotaConfig,
+    myShiftTypesMap,
+    myOverridesMap,
+    myManualMap,
+    myRotaPatterns,
+  ]);
+
+  const swapDay2Current = useMemo(() => {
+    if (!showSwapPreviewer || !includeSecondDay || !/^\d{4}-\d{2}-\d{2}$/.test(swapDate2)) {
+      return null;
+    }
+    return resolveRotaDay(
+      swapDate2,
+      myRotaConfig,
+      myShiftTypesMap,
+      myOverridesMap,
+      myManualMap,
+      myRotaPatterns
+    );
+  }, [
+    showSwapPreviewer,
+    includeSecondDay,
+    swapDate2,
+    myRotaConfig,
+    myShiftTypesMap,
+    myOverridesMap,
+    myManualMap,
+    myRotaPatterns,
+  ]);
+
+  const swapPreviewBundle = useMemo(() => {
+    if (!partnership || !showSwapPreviewer) return null;
+    const built: Array<{ change: CandidateSwapChange; formInput: DayOverrideFormInput }> = [];
+    const first = buildCandidateSwapFromForm(
+      swapDate1,
+      swapTarget1,
+      swapStart1,
+      swapEnd1,
+      swapBreak1
+    );
+    if (first) built.push(first);
+    if (includeSecondDay && swapDate2 !== swapDate1) {
+      const second = buildCandidateSwapFromForm(
+        swapDate2,
+        swapTarget2,
+        swapStart2,
+        swapEnd2,
+        swapBreak2
+      );
+      if (second) built.push(second);
+    }
+    if (built.length === 0) return null;
+
+    const impact = computeSwapTogetherImpact({
+      nowMs,
+      homeTimeZone: homeTz,
+      mySchedule: {
+        rotaConfig: myRotaConfig,
+        rotaPatterns: myRotaPatterns,
+        shiftTypes: myShiftTypes,
+        dayOverrides: myDayOverrides,
+        manualShifts: myManualShifts,
+        partnerShifts: myShifts,
+        buffers: myBuffers,
+        homeTimeZone: homeTz,
+      },
+      partnerSchedule: {
+        rotaConfig: partnerRotaConfig,
+        rotaPatterns: partnerRotaPatterns,
+        shiftTypes: partnerShiftTypes,
+        manualShifts: partnerManualShifts,
+        partnerShifts,
+        buffers: partnerBuffers,
+        homeTimeZone: partnerAvailability?.homeTimeZone || partnerRotaConfig?.timeZone || homeTz,
+      },
+      changes: built.map((b) => b.change),
+    });
+
+    return {
+      impact,
+      formInputs: built.map((b) => b.formInput),
+      swappedDates: built.map((b) => b.change.date),
+    };
+  }, [
+    partnership,
+    showSwapPreviewer,
+    swapDate1,
+    swapTarget1,
+    swapStart1,
+    swapEnd1,
+    swapBreak1,
+    includeSecondDay,
+    swapDate2,
+    swapTarget2,
+    swapStart2,
+    swapEnd2,
+    swapBreak2,
+    nowMs,
+    homeTz,
+    myRotaConfig,
+    myRotaPatterns,
+    myShiftTypes,
+    myDayOverrides,
+    myManualShifts,
+    myShifts,
+    myBuffers,
+    partnerRotaConfig,
+    partnerRotaPatterns,
+    partnerShiftTypes,
+    partnerManualShifts,
+    partnerShifts,
+    partnerBuffers,
+    partnerAvailability?.homeTimeZone,
+    myShiftTypesMap,
+    offShiftType,
+    uid,
+  ]);
+
+  const handleSelectSwapTarget = (slot: 1 | 2, value: string) => {
+    const matched = value !== '__OFF__' && value !== '__CUSTOM__' ? myShiftTypesMap[value] : null;
+    if (slot === 1) {
+      setSwapTarget1(value);
+      if (matched && !matched.isOff) {
+        setSwapStart1(matched.startTime || '08:00');
+        setSwapEnd1(matched.endTime || '16:00');
+        setSwapBreak1(matched.unpaidBreakMinutes);
+      }
+    } else {
+      setSwapTarget2(value);
+      if (matched && !matched.isOff) {
+        setSwapStart2(matched.startTime || '08:00');
+        setSwapEnd2(matched.endTime || '16:00');
+        setSwapBreak2(matched.unpaidBreakMinutes);
+      }
+    }
+  };
+
+  const handleConfirmSaveSwap = async () => {
+    if (!swapPreviewBundle || swapPreviewBundle.formInputs.length === 0) return;
+    setSavingSwap(true);
+    setSwapError(null);
+    try {
+      await saveShiftSwapBatch(uid, swapPreviewBundle.formInputs);
+      const count = swapPreviewBundle.formInputs.length;
+      setNotice(
+        count === 1
+          ? `Shift swap saved for ${formatShortDate(swapPreviewBundle.formInputs[0].date)}.`
+          : `Saved ${count}-day shift swap.`
+      );
+      setShowSwapPreviewer(false);
+    } catch (err) {
+      setSwapError(err instanceof Error ? err.message : 'Unable to save shift swap.');
+    } finally {
+      setSavingSwap(false);
+    }
+  };
+
+  const handleResetSwapPreview = () => {
+    setSwapDate1(todayIso);
+    setSwapTarget1('__OFF__');
+    setIncludeSecondDay(false);
+    setSwapDate2(addDays(todayIso, 2));
+    setSwapError(null);
+  };
 
   const upcomingMyDuties = useMemo(() => {
     const cutoff = nowMs - 24 * 3_600_000;
@@ -600,12 +887,14 @@ export const TogetherView: React.FC<Props> = ({
         partnerDisplayName={partnerDisplayName}
         myAvailability={myAvailability}
         myRotaConfig={myRotaConfig}
+        myRotaPatterns={myRotaPatterns}
         myShiftTypes={myShiftTypes}
         myManualShifts={myManualShifts}
         myPartnerShifts={myShifts}
         mySharedEvents={mySharedEvents}
         myDayOverrides={myDayOverrides}
         privateEventsCount={privateEventsCount}
+        overtimeLogsCount={overtimeLogsCount}
         onBack={() => setShowPrivacyPreview(false)}
       />
     );
@@ -1010,6 +1299,282 @@ export const TogetherView: React.FC<Props> = ({
               onNextRange={() => setCalendarOffsetDays((d) => d + 14)}
             />
           </div>
+
+          {/* 2B. SHIFT SWAP IMPACT PREVIEWER (1-DAY OR 2-DAY SWAP) */}
+          <section
+            aria-label="Preview a shift swap"
+            className="pt-8 border-t border-slate-900/[0.07] dark:border-white/[0.07] space-y-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base sm:text-lg font-semibold tracking-tight text-[#0F172A] dark:text-[#F1F4F8] flex items-center gap-2">
+                  <ArrowLeftRight className="w-4 h-4 text-teal-600 dark:text-teal-400" />
+                  <span>Preview a shift swap</span>
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Test swapping one or two shifts to see the effect on your time together before
+                  saving.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowSwapPreviewer((v) => !v)}
+                className="tap-press min-h-[44px] px-4 rounded-xl border border-slate-900/10 dark:border-white/10 bg-white dark:bg-[#111B2E] text-xs sm:text-sm font-medium text-[#0F172A] dark:text-[#F1F4F8] cursor-pointer"
+              >
+                {showSwapPreviewer ? 'Hide preview' : 'Try a swap'}
+              </button>
+            </div>
+
+            {showSwapPreviewer && (
+              <div className="rounded-2xl bg-white dark:bg-[#111B2E] border border-slate-900/[0.08] dark:border-white/[0.08] p-4 sm:p-5 space-y-5">
+                {/* Day 1 Swap Controls */}
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[#0F172A] dark:text-[#F1F4F8]">
+                      Day 1
+                    </span>
+                    {swapDay1Current && (
+                      <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                        Currently:{' '}
+                        <strong className="text-[#0F172A] dark:text-[#F1F4F8]">
+                          {swapDay1Current.shifts.length > 0
+                            ? `${swapDay1Current.shifts[0].label} (${swapDay1Current.shifts[0].startTime}–${swapDay1Current.shifts[0].endTime})`
+                            : swapDay1Current.label}
+                        </strong>
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                        Date
+                      </label>
+                      <input
+                        type="date"
+                        value={swapDate1}
+                        onChange={(e) => setSwapDate1(e.target.value)}
+                        className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F7FA] dark:bg-[#0B1220] border border-slate-900/10 dark:border-white/10 text-sm tabular-nums text-[#0F172A] dark:text-[#F1F4F8]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                        Swap to
+                      </label>
+                      <select
+                        value={swapTarget1}
+                        onChange={(e) => handleSelectSwapTarget(1, e.target.value)}
+                        className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F7FA] dark:bg-[#0B1220] border border-slate-900/10 dark:border-white/10 text-sm text-[#0F172A] dark:text-[#F1F4F8]"
+                      >
+                        <option value="__OFF__">Day off</option>
+                        {myShiftTypes
+                          .filter((s) => !s.isOff)
+                          .map((st) => (
+                            <option key={st.id} value={st.id}>
+                              {st.name} ({st.startTime}–{st.endTime})
+                            </option>
+                          ))}
+                        <option value="__CUSTOM__">Custom hours</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  {swapTarget1 !== '__OFF__' && (
+                    <div className="grid grid-cols-3 gap-2.5">
+                      <div>
+                        <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                          Start
+                        </label>
+                        <input
+                          type="time"
+                          value={swapStart1}
+                          onChange={(e) => setSwapStart1(e.target.value)}
+                          className="w-full min-h-[44px] px-2.5 rounded-xl bg-[#F4F7FA] dark:bg-[#0B1220] border border-slate-900/10 dark:border-white/10 text-sm tabular-nums text-[#0F172A] dark:text-[#F1F4F8]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                          End
+                        </label>
+                        <input
+                          type="time"
+                          value={swapEnd1}
+                          onChange={(e) => setSwapEnd1(e.target.value)}
+                          className="w-full min-h-[44px] px-2.5 rounded-xl bg-[#F4F7FA] dark:bg-[#0B1220] border border-slate-900/10 dark:border-white/10 text-sm tabular-nums text-[#0F172A] dark:text-[#F1F4F8]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                          Break (m)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={240}
+                          value={swapBreak1}
+                          onChange={(e) =>
+                            setSwapBreak1(Math.max(0, Math.min(240, Number(e.target.value) || 0)))
+                          }
+                          className="w-full min-h-[44px] px-2.5 rounded-xl bg-[#F4F7FA] dark:bg-[#0B1220] border border-slate-900/10 dark:border-white/10 text-sm tabular-nums text-[#0F172A] dark:text-[#F1F4F8]"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Optional Day 2 Swap Toggle (for trading Day A off for Day B on) */}
+                <div className="pt-3 border-t border-slate-900/[0.07] dark:border-white/[0.07] space-y-3">
+                  <label className="flex items-center gap-2.5 cursor-pointer select-none min-h-[36px]">
+                    <input
+                      type="checkbox"
+                      checked={includeSecondDay}
+                      onChange={(e) => setIncludeSecondDay(e.target.checked)}
+                      className="w-4 h-4 rounded accent-amber-500"
+                    />
+                    <span className="text-xs sm:text-sm font-medium text-[#0F172A] dark:text-[#F1F4F8]">
+                      Also swap a second day (e.g. pick up a shift on another day)
+                    </span>
+                  </label>
+
+                  {includeSecondDay && (
+                    <div className="space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-[#0F172A] dark:text-[#F1F4F8]">
+                          Day 2
+                        </span>
+                        {swapDay2Current && (
+                          <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                            Currently:{' '}
+                            <strong className="text-[#0F172A] dark:text-[#F1F4F8]">
+                              {swapDay2Current.shifts.length > 0
+                                ? `${swapDay2Current.shifts[0].label} (${swapDay2Current.shifts[0].startTime}–${swapDay2Current.shifts[0].endTime})`
+                                : swapDay2Current.label}
+                            </strong>
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                            Second date
+                          </label>
+                          <input
+                            type="date"
+                            value={swapDate2}
+                            onChange={(e) => setSwapDate2(e.target.value)}
+                            className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F7FA] dark:bg-[#0B1220] border border-slate-900/10 dark:border-white/10 text-sm tabular-nums text-[#0F172A] dark:text-[#F1F4F8]"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                            Swap to
+                          </label>
+                          <select
+                            value={swapTarget2 || '__CUSTOM__'}
+                            onChange={(e) => handleSelectSwapTarget(2, e.target.value)}
+                            className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F7FA] dark:bg-[#0B1220] border border-slate-900/10 dark:border-white/10 text-sm text-[#0F172A] dark:text-[#F1F4F8]"
+                          >
+                            <option value="__OFF__">Day off</option>
+                            {myShiftTypes
+                              .filter((s) => !s.isOff)
+                              .map((st) => (
+                                <option key={st.id} value={st.id}>
+                                  {st.name} ({st.startTime}–{st.endTime})
+                                </option>
+                              ))}
+                            <option value="__CUSTOM__">Custom hours</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      {swapTarget2 !== '__OFF__' && (
+                        <div className="grid grid-cols-3 gap-2.5">
+                          <div>
+                            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                              Start
+                            </label>
+                            <input
+                              type="time"
+                              value={swapStart2}
+                              onChange={(e) => setSwapStart2(e.target.value)}
+                              className="w-full min-h-[44px] px-2.5 rounded-xl bg-[#F4F7FA] dark:bg-[#0B1220] border border-slate-900/10 dark:border-white/10 text-sm tabular-nums text-[#0F172A] dark:text-[#F1F4F8]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                              End
+                            </label>
+                            <input
+                              type="time"
+                              value={swapEnd2}
+                              onChange={(e) => setSwapEnd2(e.target.value)}
+                              className="w-full min-h-[44px] px-2.5 rounded-xl bg-[#F4F7FA] dark:bg-[#0B1220] border border-slate-900/10 dark:border-white/10 text-sm tabular-nums text-[#0F172A] dark:text-[#F1F4F8]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                              Break (m)
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              max={240}
+                              value={swapBreak2}
+                              onChange={(e) =>
+                                setSwapBreak2(
+                                  Math.max(0, Math.min(240, Number(e.target.value) || 0))
+                                )
+                              }
+                              className="w-full min-h-[44px] px-2.5 rounded-xl bg-[#F4F7FA] dark:bg-[#0B1220] border border-slate-900/10 dark:border-white/10 text-sm tabular-nums text-[#0F172A] dark:text-[#F1F4F8]"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Live Impact Result */}
+                <SwapImpactPreviewCard
+                  impact={swapPreviewBundle?.impact ?? null}
+                  partnerDisplayName={partnerDisplayName}
+                  hasPartner={Boolean(partnership)}
+                  swappedDates={swapPreviewBundle?.swappedDates ?? []}
+                />
+
+                {swapError && (
+                  <p role="alert" className="text-xs text-rose-600 dark:text-rose-400">
+                    {swapError}
+                  </p>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={handleResetSwapPreview}
+                    className="tap-press min-h-[44px] px-3.5 rounded-xl border border-slate-900/10 dark:border-white/10 text-xs sm:text-sm font-medium text-slate-600 dark:text-slate-300 inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Reset preview</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={savingSwap || !swapPreviewBundle}
+                    onClick={() => void handleConfirmSaveSwap()}
+                    className="tap-press min-h-[44px] px-5 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#0B1220] text-sm font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    {savingSwap
+                      ? 'Saving swap...'
+                      : includeSecondDay && swapDate2 !== swapDate1
+                        ? 'Save 2-day swap'
+                        : 'Save swap'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </section>
 
           {/* 3. DAYS BOTH OFF + TIMES ONLY ONE OF US IS HOME */}
           <div className="pt-8 border-t border-slate-900/[0.07] dark:border-white/[0.07] grid grid-cols-1 md:grid-cols-2 gap-8">

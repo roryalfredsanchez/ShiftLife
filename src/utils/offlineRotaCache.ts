@@ -1,4 +1,4 @@
-import type { DayOverride, ManualShift, RotaConfig, ShiftType } from '../types';
+import type { DayOverride, ManualShift, RotaConfig, RotaPattern, ShiftType } from '../types';
 
 const OFFLINE_CACHE_KEY = 'shiftlife_offline_rota_v1';
 
@@ -7,6 +7,7 @@ export interface OfflineRotaSnapshot {
   displayName: string;
   shiftTypes: ShiftType[];
   rotaConfig: RotaConfig | null;
+  rotaPatterns?: RotaPattern[];
   dayOverrides: DayOverride[];
   manualShifts: ManualShift[];
   savedAt: string;
@@ -35,6 +36,17 @@ export function saveOfflineRotaSnapshot(snapshot: Omit<OfflineRotaSnapshot, 'sav
           timeZone: snapshot.rotaConfig.timeZone,
         }
       : null;
+
+    const cleanPatterns: RotaPattern[] = (snapshot.rotaPatterns ?? []).map((p) => ({
+      id: p.id,
+      ownerId: p.ownerId,
+      patternName: p.patternName,
+      effectiveFrom: p.effectiveFrom,
+      effectiveTo: p.effectiveTo,
+      cycleStartDate: p.cycleStartDate,
+      cycleDays: [...p.cycleDays],
+      timeZone: p.timeZone,
+    }));
 
     const cleanOverrides: DayOverride[] = snapshot.dayOverrides.map((ov) => ({
       id: ov.id,
@@ -66,6 +78,7 @@ export function saveOfflineRotaSnapshot(snapshot: Omit<OfflineRotaSnapshot, 'sav
       displayName: snapshot.displayName,
       shiftTypes: cleanTypes,
       rotaConfig: cleanConfig,
+      rotaPatterns: cleanPatterns,
       dayOverrides: cleanOverrides,
       manualShifts: cleanManualShifts,
       savedAt: new Date().toISOString(),
@@ -88,6 +101,7 @@ export function loadOfflineRotaSnapshot(expectedUid?: string | null): OfflineRot
       displayName: parsed.displayName || 'ShiftLife Member',
       shiftTypes: Array.isArray(parsed.shiftTypes) ? parsed.shiftTypes : [],
       rotaConfig: parsed.rotaConfig ?? null,
+      rotaPatterns: Array.isArray(parsed.rotaPatterns) ? parsed.rotaPatterns : [],
       dayOverrides: Array.isArray(parsed.dayOverrides) ? parsed.dayOverrides : [],
       manualShifts: Array.isArray(parsed.manualShifts) ? parsed.manualShifts : [],
       savedAt: parsed.savedAt || new Date().toISOString(),

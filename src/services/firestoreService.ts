@@ -24,10 +24,14 @@ import type {
   EventKind,
   Goal,
   Habit,
+  LeaveAllowanceConfig,
+  LeaveAllowanceUnit,
   LifeTask,
   ManualShift,
   MoneyEntry,
   MoneyEntryType,
+  OvertimeCompensation,
+  OvertimeLog,
   PartnerAvailability,
   PartnerInvite,
   PartnerShift,
@@ -38,6 +42,7 @@ import type {
   Recurrence,
   RosterCode,
   RotaConfig,
+  RotaPattern,
   SharedEvent,
   ShiftCategory,
   ShiftColor,
@@ -1541,6 +1546,351 @@ export async function savePatternWithShiftTypes(
   }
 }
 
+// ============================================================================
+// V3 MULTIPLE DATED ROTA PATTERNS, ANNUAL LEAVE ALLOWANCE & OVERTIME LOGS
+// ============================================================================
+
+export async function saveDatedRotaPatternWithShiftTypes(
+  uid: string,
+  input: {
+    patternId?: string;
+    patternName: string;
+    effectiveFrom: string;
+    effectiveTo: string;
+    cycleStartDate: string;
+    timeZone: string;
+    shiftTypes: EditablePatternShiftTypeInput[];
+    cycleDays: string[];
+    autoClosePrevious?: { patternId: string; effectiveTo: string } | null;
+    syncLegacyActiveConfig?: boolean;
+  }
+): Promise<string> {
+  const usedIds = new Set(input.cycleDays);
+  const relevantTypes = input.shiftTypes.filter((st) => usedIds.has(st.id));
+
+  if (relevantTypes.length === 0 || input.cycleDays.length === 0) {
+    throw new Error('Add at least one day to your repeating pattern before saving.');
+  }
+
+  const effectiveFrom = clampStr(input.effectiveFrom, 10);
+  const effectiveTo = clampStr(input.effectiveTo, 10);
+  if (effectiveTo && effectiveTo < effectiveFrom) {
+    throw new Error('End date must be on or after the start date.');
+  }
+
+  const patternId = input.patternId || makeSafeId('pat');
+  const isUpdate = Boolean(input.patternId);
+
+  try {
+    const batch = writeBatch(db);
+    const resolvedIdMap = new Map<string, string>();
+
+    for (const st of relevantTypes) {
+      const cleanName = clampStr(st.name, 40) || (st.isOff ? 'Off' : 'Shift');
+      const cleanCode =
+        clampStr(st.code.toUpperCase(), 6) ||
+        cleanName.replace(/[^a-zA-Z0-9]/g, '').slice(0, 3).toUpperCase() ||
+        'SHF';
+      const startTime = st.isOff ? '' : clampStr(st.startTime, 5);
+      const endTime = st.isOff ? '' : clampStr(st.endTime, 5);
+      const unpaidBreakMinutes = st.isOff
+        ? 0
+        : clampNum(Math.round(st.unpaidBreakMinutes), 0, 240);
+
+      const finalId = st.isExisting ? st.id : makeSafeId('st');
+      resolvedIdMap.set(st.id, finalId);
+      const stRef = doc(db, 'users', uid, 'shiftTypes', finalId);
+
+      if (st.isExisting) {
+        batch.update(stRef, {
+          name: cleanName,
+          code: cleanCode,
+          isOff: Boolean(st.isOff),
+          startTime,
+          endTime,
+          unpaidBreakMinutes,
+          color: st.color,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(stRef, {
+          ownerId: uid,
+          name: cleanName,
+          code: cleanCode,
+          isOff: Boolean(st.isOff),
+          startTime,
+          endTime,
+          unpaidBreakMinutes,
+          color: st.color,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    const finalCycleDays = input.cycleDays
+      .map((draftId) => resolvedIdMap.get(draftId) ?? draftId)
+      .filter((id) => /^[a-zA-Z0-9_-]{1,128}$/.test(id))
+      .slice(0, 84);
+
+    if (finalCycleDays.length === 0) {
+      throw new Error('Repeating pattern must include at least 1 valid shift day.');
+    }
+
+    const cleanName = clampStr(input.patternName, 80) || 'My shift pattern';
+    const cleanCycleStart = clampStr(input.cycleStartDate || effectiveFrom, 10);
+    const cleanTz = clampStr(input.timeZone, 60) || DEFAULT_TIME_ZONE;
+
+    const patternRef = doc(db, 'users', uid, 'rotaPatterns', patternId);
+    const patternFields = {
+      patternName: cleanName,
+      effectiveFrom,
+      effectiveTo,
+      cycleStartDate: cleanCycleStart,
+      cycleDays: finalCycleDays,
+      timeZone: cleanTz,
+      updatedAt: serverTimestamp(),
+    };
+
+    if (isUpdate) {
+      batch.update(patternRef, patternFields);
+    } else {
+      batch.set(patternRef, {
+        ownerId: uid,
+        ...patternFields,
+        createdAt: serverTimestamp(),
+      });
+    }
+
+    if (
+      input.autoClosePrevious &&
+      input.autoClosePrevious.patternId &&
+      input.autoClosePrevious.patternId !== patternId &&
+      input.autoClosePrevious.effectiveTo
+    ) {
+      batch.update(doc(db, 'users', uid, 'rotaPatterns', input.autoClosePrevious.patternId), {
+        effectiveTo: clampStr(input.autoClosePrevious.effectiveTo, 10),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    if (input.syncLegacyActiveConfig !== false) {
+      const rotaRef = doc(db, 'users', uid, 'rotaConfig', 'active');
+      const existingRota = await getDoc(rotaRef);
+      const rotaPayload = {
+        patternName: cleanName,
+        cycleStartDate: cleanCycleStart,
+        cycleDays: finalCycleDays,
+        timeZone: cleanTz,
+        updatedAt: serverTimestamp(),
+      };
+      if (existingRota.exists()) {
+        batch.update(rotaRef, rotaPayload);
+      } else {
+        batch.set(rotaRef, {
+          ownerId: uid,
+          ...rotaPayload,
+        });
+      }
+    }
+
+    await batch.commit();
+    return patternId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${uid}/rotaPatterns/${patternId}`);
+  }
+}
+
+export async function deleteRotaPattern(uid: string, patternId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'rotaPatterns', patternId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `users/${uid}/rotaPatterns/${patternId}`);
+  }
+}
+
+export async function saveLeaveAllowance(
+  uid: string,
+  input: {
+    unit: LeaveAllowanceUnit;
+    annualAllowance: number;
+    carriedOver: number;
+    leaveYearStartMonth: number;
+    leaveYearStartDay: number;
+  }
+): Promise<void> {
+  const ref = doc(db, 'users', uid, 'leaveAllowance', 'current');
+  const payload = {
+    unit: input.unit,
+    annualAllowance: clampNum(Number(input.annualAllowance) || 0, 0, 3000),
+    carriedOver: clampNum(Number(input.carriedOver) || 0, -500, 1000),
+    leaveYearStartMonth: clampNum(Math.round(input.leaveYearStartMonth), 1, 12),
+    leaveYearStartDay: clampNum(Math.round(input.leaveYearStartDay), 1, 28),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, payload);
+    } else {
+      await setDoc(ref, {
+        ownerId: uid,
+        ...payload,
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${uid}/leaveAllowance/current`);
+  }
+}
+
+export interface OvertimeLogFormInput {
+  id?: string;
+  date: string;
+  label: string;
+  startTime: string;
+  endTime: string;
+  minutes: number;
+  multiplier: number;
+  compensation: OvertimeCompensation;
+  note: string;
+}
+
+export async function saveOvertimeLog(uid: string, input: OvertimeLogFormInput): Promise<string> {
+  const isUpdate = Boolean(input.id);
+  const logId = input.id || makeSafeId('ot');
+  const ref = doc(db, 'users', uid, 'overtimeLogs', logId);
+  const timeRe = /^([01]\d|2[0-3]):[0-5]\d$/;
+  const fields = {
+    date: clampStr(input.date, 10),
+    label: clampStr(input.label, 60) || 'Overtime',
+    startTime: timeRe.test(input.startTime) ? input.startTime : '',
+    endTime: timeRe.test(input.endTime) ? input.endTime : '',
+    minutes: clampNum(Math.round(input.minutes), 1, 1440),
+    multiplier: clampNum(Number(input.multiplier) || 1.5, 1, 5),
+    compensation: input.compensation,
+    note: clampStr(input.note, 400),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    if (isUpdate) {
+      await updateDoc(ref, fields);
+    } else {
+      await setDoc(ref, {
+        ownerId: uid,
+        ...fields,
+        createdAt: serverTimestamp(),
+      });
+    }
+    return logId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${uid}/overtimeLogs/${logId}`);
+  }
+}
+
+export async function deleteOvertimeLog(uid: string, logId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'overtimeLogs', logId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `users/${uid}/overtimeLogs/${logId}`);
+  }
+}
+
+/**
+ * Atomically books annual leave overrides across one or more dates without breaking
+ * the underlying repeating pattern.
+ */
+export async function saveAnnualLeaveBatch(
+  uid: string,
+  dates: string[],
+  note: string
+): Promise<number> {
+  const uniqueDates = Array.from(new Set(dates.filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))));
+  if (uniqueDates.length === 0) return 0;
+
+  try {
+    const chunkSize = 200;
+    for (let i = 0; i < uniqueDates.length; i += chunkSize) {
+      const slice = uniqueDates.slice(i, i + chunkSize);
+      const existingSnaps = await Promise.all(
+        slice.map((d) => getDoc(doc(db, 'users', uid, 'dayOverrides', d)))
+      );
+      const batch = writeBatch(db);
+      slice.forEach((dateKey, idx) => {
+        const ref = doc(db, 'users', uid, 'dayOverrides', dateKey);
+        const payload = {
+          overrideType: 'annual_leave' as DayOverrideType,
+          shiftTypeId: '',
+          customLabel: 'Annual Leave',
+          startTime: '',
+          endTime: '',
+          unpaidBreakMinutes: 0,
+          note: clampStr(note, 400),
+          updatedAt: serverTimestamp(),
+        };
+        if (existingSnaps[idx].exists()) {
+          batch.update(ref, payload);
+        } else {
+          batch.set(ref, {
+            ownerId: uid,
+            date: dateKey,
+            ...payload,
+            createdAt: serverTimestamp(),
+          });
+        }
+      });
+      await batch.commit();
+    }
+    return uniqueDates.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${uid}/dayOverrides/annual_leave`);
+  }
+}
+
+/**
+ * Atomically saves one or more shift swap overrides once the user confirms from the preview.
+ */
+export async function saveShiftSwapBatch(
+  uid: string,
+  swaps: DayOverrideFormInput[]
+): Promise<void> {
+  if (swaps.length === 0) return;
+  try {
+    const snaps = await Promise.all(
+      swaps.map((s) => getDoc(doc(db, 'users', uid, 'dayOverrides', clampStr(s.date, 10))))
+    );
+    const batch = writeBatch(db);
+    swaps.forEach((input, idx) => {
+      const dateKey = clampStr(input.date, 10);
+      const ref = doc(db, 'users', uid, 'dayOverrides', dateKey);
+      const payload = {
+        overrideType: 'swap' as DayOverrideType,
+        shiftTypeId: clampStr(input.shiftTypeId, 128),
+        customLabel: clampStr(input.customLabel, 60),
+        startTime: clampStr(input.startTime, 5),
+        endTime: clampStr(input.endTime, 5),
+        unpaidBreakMinutes: clampNum(Math.round(input.unpaidBreakMinutes), 0, 240),
+        note: clampStr(input.note, 400),
+        updatedAt: serverTimestamp(),
+      };
+      if (snaps[idx].exists()) {
+        batch.update(ref, payload);
+      } else {
+        batch.set(ref, {
+          ownerId: uid,
+          date: dateKey,
+          ...payload,
+          createdAt: serverTimestamp(),
+        });
+      }
+    });
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${uid}/dayOverrides/swap_batch`);
+  }
+}
+
 export interface DayOverrideFormInput {
   date: string;
   overrideType: DayOverrideType;
@@ -1694,8 +2044,10 @@ export async function deleteManualShift(uid: string, shiftId: string): Promise<v
 
 const USER_SUBCOLLECTIONS = [
   'shiftTypes',
+  'rotaPatterns',
   'dayOverrides',
   'manualShifts',
+  'overtimeLogs',
   'rosterCodes',
   'partnerShifts',
   'privateShiftDetails',
@@ -1716,6 +2068,7 @@ export async function exportAllUserData(uid: string): Promise<Record<string, unk
     const accountSnap = await getDoc(doc(db, 'users', uid));
     const availSnap = await getDoc(doc(db, 'users', uid, 'partnerAvailability', 'current'));
     const rotaSnap = await getDoc(doc(db, 'users', uid, 'rotaConfig', 'active'));
+    const leaveSnap = await getDoc(doc(db, 'users', uid, 'leaveAllowance', 'current'));
 
     const exported: Record<string, unknown> = {
       exportedAt: new Date().toISOString(),
@@ -1723,6 +2076,7 @@ export async function exportAllUserData(uid: string): Promise<Record<string, unk
       account: accountSnap.exists() ? accountSnap.data() : null,
       availability: availSnap.exists() ? availSnap.data() : null,
       rotaConfig: rotaSnap.exists() ? rotaSnap.data() : null,
+      leaveAllowance: leaveSnap.exists() ? leaveSnap.data() : null,
     };
 
     for (const sub of USER_SUBCOLLECTIONS) {
@@ -1804,7 +2158,7 @@ export async function deleteAccountAndAllData(uid: string): Promise<void> {
       );
     }
 
-    // 4. Delete singleton subdocs (partnerAvailability/current, rotaConfig/active) & root user document
+    // 4. Delete singleton subdocs (partnerAvailability/current, rotaConfig/active, leaveAllowance/current) & root user doc
     const availRef = doc(db, 'users', uid, 'partnerAvailability', 'current');
     const availSnap = await getDoc(availRef);
     if (availSnap.exists()) {
@@ -1814,6 +2168,11 @@ export async function deleteAccountAndAllData(uid: string): Promise<void> {
     const rotaSnap = await getDoc(rotaRef);
     if (rotaSnap.exists()) {
       await deleteDoc(rotaRef);
+    }
+    const leaveRef = doc(db, 'users', uid, 'leaveAllowance', 'current');
+    const leaveSnap = await getDoc(leaveRef);
+    if (leaveSnap.exists()) {
+      await deleteDoc(leaveRef);
     }
     await deleteDoc(doc(db, 'users', uid));
     clearOfflineRotaCache();
@@ -1841,9 +2200,11 @@ export type {
   DayOverride,
   Goal,
   Habit,
+  LeaveAllowanceConfig,
   LifeTask,
   ManualShift,
   MoneyEntry,
+  OvertimeLog,
   PartnerAvailability,
   PartnerInvite,
   PartnerShift,
@@ -1853,6 +2214,7 @@ export type {
   PrivateShiftDetail,
   RosterCode,
   RotaConfig,
+  RotaPattern,
   SharedEvent,
   ShiftType,
   SleepLog,

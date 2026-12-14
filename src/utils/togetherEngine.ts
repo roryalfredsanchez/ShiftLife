@@ -5,6 +5,7 @@ import type {
   PartnerAvailability,
   PartnerShift,
   RotaConfig,
+  RotaPattern,
   SharedEvent,
   ShiftColor,
   ShiftType,
@@ -63,6 +64,7 @@ export interface BusyInterval {
 
 export interface PersonScheduleInput {
   rotaConfig: RotaConfig | null;
+  rotaPatterns?: RotaPattern[];
   shiftTypes: ShiftType[];
   dayOverrides?: DayOverride[];
   manualShifts: ManualShift[];
@@ -284,6 +286,7 @@ export function collectPersonBusyIntervals(
   const paddedCount = dayCount + 4;
 
   const hasRotaOrManual =
+    Boolean(schedule.rotaPatterns && schedule.rotaPatterns.some((p) => p.cycleDays.length > 0)) ||
     Boolean(schedule.rotaConfig && schedule.rotaConfig.cycleDays.length > 0) ||
     schedule.manualShifts.length > 0 ||
     (schedule.dayOverrides?.length ?? 0) > 0;
@@ -295,7 +298,8 @@ export function collectPersonBusyIntervals(
       schedule.rotaConfig,
       schedule.shiftTypes,
       schedule.dayOverrides ?? [],
-      schedule.manualShifts
+      schedule.manualShifts,
+      schedule.rotaPatterns ?? []
     );
     for (const day of days) {
       for (const sh of day.shifts) {
@@ -797,3 +801,263 @@ export function buildCombinedCalendarDays(params: {
 
   return days;
 }
+
+export interface SwapWindowSlice {
+  startTimeLabel: string;
+  endTimeLabel: string;
+  durationMinutes: number;
+}
+
+export interface SwapImpactDayDiff {
+  date: string;
+  beforeMinutes: number;
+  afterMinutes: number;
+  deltaMinutes: number;
+  beforeWindows: SwapWindowSlice[];
+  afterWindows: SwapWindowSlice[];
+  beforeBothOff: boolean;
+  afterBothOff: boolean;
+  becameBothOff: boolean;
+  lostBothOff: boolean;
+}
+
+export interface SwapTogetherImpact {
+  scannedDates: string[];
+  beforeTotalMinutes: number;
+  afterTotalMinutes: number;
+  deltaMinutes: number;
+  gainedBothOffDates: string[];
+  lostBothOffDates: string[];
+  dayDiffs: SwapImpactDayDiff[];
+  affectedDays: SwapImpactDayDiff[];
+  beforeNextTogether: TogetherWindow | null;
+  afterNextTogether: TogetherWindow | null;
+}
+
+export interface CandidateSwapChange {
+  date: string;
+  /** The candidate override for this date, or `null` to preview clearing an existing override */
+  override: DayOverride | null;
+}
+
+function computeNextTogetherWindowQuick(
+  nowMs: number,
+  homeTimeZone: string,
+  mySchedule: PersonScheduleInput,
+  partnerSchedule: PersonScheduleInput,
+  lookaheadDays: number = 30
+): TogetherWindow | null {
+  const todayIso = getIsoDateInTimeZone(nowMs, homeTimeZone);
+  const myMerged = mergeSimpleIntervals(
+    collectPersonBusyIntervals(mySchedule, todayIso, lookaheadDays)
+  );
+  const partnerMerged = mergeSimpleIntervals(
+    collectPersonBusyIntervals(partnerSchedule, todayIso, lookaheadDays)
+  );
+  const combinedBusy = mergeSimpleIntervals([...myMerged, ...partnerMerged]);
+
+  for (let offset = 0; offset < lookaheadDays; offset++) {
+    const dateIso = addDays(todayIso, offset);
+    const wakeStart = resolveWallClockToUtcMs(dateIso, '07:00', homeTimeZone, true);
+    const wakeEnd = resolveWallClockToUtcMs(dateIso, '23:00', homeTimeZone, true);
+    const daytimeEnd = resolveWallClockToUtcMs(dateIso, '22:00', homeTimeZone, true);
+    if (wakeEnd <= nowMs) continue;
+
+    const myDayBusy = myMerged.filter((b) => b.end > wakeStart && b.start < daytimeEnd);
+    const partnerDayBusy = partnerMerged.filter((b) => b.end > wakeStart && b.start < daytimeEnd);
+    const bothOff = myDayBusy.length === 0 && partnerDayBusy.length === 0;
+
+    const slices = subtractIntervals(wakeStart, wakeEnd, combinedBusy);
+    for (const slice of slices) {
+      if (slice.end <= nowMs) continue;
+      const isNow = slice.start <= nowMs && nowMs < slice.end;
+      const remainingMin = Math.round((slice.end - nowMs) / MS_PER_MINUTE);
+      const totalMin = Math.round((slice.end - slice.start) / MS_PER_MINUTE);
+      if (isNow ? remainingMin < 30 : totalMin < 60) continue;
+
+      return {
+        isNow,
+        date: dateIso,
+        startUtcMs: slice.start,
+        endUtcMs: slice.end,
+        startTimeLabel: formatUtcInHomeTimeHHMM(slice.start, homeTimeZone),
+        endTimeLabel: formatUtcInHomeTimeHHMM(slice.end, homeTimeZone),
+        durationMinutes: totalMin,
+        startsInMs: isNow ? 0 : Math.max(0, slice.start - nowMs),
+        remainingMs: isNow ? Math.max(0, slice.end - nowMs) : 0,
+        isFullDayOff: bothOff,
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Pure in-memory preview of how one or two proposed shift swaps change mutual free time
+ * together (including travel buffers, overnight spillover, and post-night recovery sleep
+ * on the following day). Never mutates or writes any Firestore data.
+ */
+export function computeSwapTogetherImpact(params: {
+  nowMs: number;
+  homeTimeZone: string;
+  mySchedule: PersonScheduleInput;
+  partnerSchedule: PersonScheduleInput;
+  changes: CandidateSwapChange[];
+}): SwapTogetherImpact {
+  const tz = params.homeTimeZone || DEFAULT_TIME_ZONE;
+  const validChanges = params.changes.filter((c) => /^\d{4}-\d{2}-\d{2}$/.test(c.date));
+  if (validChanges.length === 0) {
+    return {
+      scannedDates: [],
+      beforeTotalMinutes: 0,
+      afterTotalMinutes: 0,
+      deltaMinutes: 0,
+      gainedBothOffDates: [],
+      lostBothOffDates: [],
+      dayDiffs: [],
+      affectedDays: [],
+      beforeNextTogether: null,
+      afterNextTogether: null,
+    };
+  }
+
+  const sortedDates = validChanges.map((c) => c.date).sort();
+  const minDate = sortedDates[0];
+  const maxDate = sortedDates[sortedDates.length - 1];
+
+  // Scan from (minDate - 1) through (maxDate + 2) so overnight shifts and next-morning
+  // post-night sleep recovery changes are fully captured.
+  const scanStart = addDays(minDate, -1);
+  const scanEnd = addDays(maxDate, 2);
+  const spanDays = Math.min(45, diffDays(scanStart, scanEnd) + 1);
+
+  const changeByDate = new Map<string, DayOverride | null>();
+  for (const ch of validChanges) {
+    changeByDate.set(ch.date, ch.override);
+  }
+
+  const nextOverrides: DayOverride[] = (params.mySchedule.dayOverrides ?? []).filter(
+    (ov) => !changeByDate.has(ov.date)
+  );
+  for (const ch of validChanges) {
+    if (ch.override) {
+      nextOverrides.push(ch.override);
+    }
+  }
+
+  const afterMySchedule: PersonScheduleInput = {
+    ...params.mySchedule,
+    dayOverrides: nextOverrides,
+  };
+
+  const partnerMerged = mergeSimpleIntervals(
+    collectPersonBusyIntervals(params.partnerSchedule, scanStart, spanDays)
+  );
+  const myBeforeMerged = mergeSimpleIntervals(
+    collectPersonBusyIntervals(params.mySchedule, scanStart, spanDays)
+  );
+  const myAfterMerged = mergeSimpleIntervals(
+    collectPersonBusyIntervals(afterMySchedule, scanStart, spanDays)
+  );
+
+  const combinedBefore = mergeSimpleIntervals([...myBeforeMerged, ...partnerMerged]);
+  const combinedAfter = mergeSimpleIntervals([...myAfterMerged, ...partnerMerged]);
+
+  const scannedDates: string[] = [];
+  const dayDiffs: SwapImpactDayDiff[] = [];
+  const gainedBothOffDates: string[] = [];
+  const lostBothOffDates: string[] = [];
+
+  let beforeTotalMinutes = 0;
+  let afterTotalMinutes = 0;
+
+  for (let i = 0; i < spanDays; i++) {
+    const dateIso = addDays(scanStart, i);
+    scannedDates.push(dateIso);
+
+    const wakeStart = resolveWallClockToUtcMs(dateIso, '07:00', tz, true);
+    const wakeEnd = resolveWallClockToUtcMs(dateIso, '23:00', tz, true);
+    const daytimeEnd = resolveWallClockToUtcMs(dateIso, '22:00', tz, true);
+
+    const partnerDayBusy = partnerMerged.filter((b) => b.end > wakeStart && b.start < daytimeEnd);
+    const myBeforeDayBusy = myBeforeMerged.filter((b) => b.end > wakeStart && b.start < daytimeEnd);
+    const myAfterDayBusy = myAfterMerged.filter((b) => b.end > wakeStart && b.start < daytimeEnd);
+
+    const beforeBothOff = myBeforeDayBusy.length === 0 && partnerDayBusy.length === 0;
+    const afterBothOff = myAfterDayBusy.length === 0 && partnerDayBusy.length === 0;
+    const becameBothOff = !beforeBothOff && afterBothOff;
+    const lostBothOff = beforeBothOff && !afterBothOff;
+
+    if (becameBothOff) gainedBothOffDates.push(dateIso);
+    if (lostBothOff) lostBothOffDates.push(dateIso);
+
+    const toSlices = (busy: Array<{ start: number; end: number }>): SwapWindowSlice[] =>
+      subtractIntervals(wakeStart, wakeEnd, busy)
+        .map((sl) => ({
+          startTimeLabel: formatUtcInHomeTimeHHMM(sl.start, tz),
+          endTimeLabel: formatUtcInHomeTimeHHMM(sl.end, tz),
+          durationMinutes: Math.round((sl.end - sl.start) / MS_PER_MINUTE),
+        }))
+        .filter((sl) => sl.durationMinutes >= 30);
+
+    const beforeWindows = toSlices(combinedBefore);
+    const afterWindows = toSlices(combinedAfter);
+
+    const beforeMinutes = beforeWindows.reduce((sum, w) => sum + w.durationMinutes, 0);
+    const afterMinutes = afterWindows.reduce((sum, w) => sum + w.durationMinutes, 0);
+    const deltaMinutes = afterMinutes - beforeMinutes;
+
+    beforeTotalMinutes += beforeMinutes;
+    afterTotalMinutes += afterMinutes;
+
+    dayDiffs.push({
+      date: dateIso,
+      beforeMinutes,
+      afterMinutes,
+      deltaMinutes,
+      beforeWindows,
+      afterWindows,
+      beforeBothOff,
+      afterBothOff,
+      becameBothOff,
+      lostBothOff,
+    });
+  }
+
+  const affectedDays = dayDiffs.filter(
+    (d) =>
+      d.deltaMinutes !== 0 ||
+      d.becameBothOff ||
+      d.lostBothOff ||
+      changeByDate.has(d.date)
+  );
+
+  const beforeNextTogether = computeNextTogetherWindowQuick(
+    params.nowMs,
+    tz,
+    params.mySchedule,
+    params.partnerSchedule,
+    30
+  );
+  const afterNextTogether = computeNextTogetherWindowQuick(
+    params.nowMs,
+    tz,
+    afterMySchedule,
+    params.partnerSchedule,
+    30
+  );
+
+  return {
+    scannedDates,
+    beforeTotalMinutes,
+    afterTotalMinutes,
+    deltaMinutes: afterTotalMinutes - beforeTotalMinutes,
+    gainedBothOffDates,
+    lostBothOffDates,
+    dayDiffs,
+    affectedDays,
+    beforeNextTogether,
+    afterNextTogether,
+  };
+}
+

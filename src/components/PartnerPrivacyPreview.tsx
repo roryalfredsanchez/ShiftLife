@@ -6,6 +6,7 @@ import type {
   PartnerAvailability,
   PartnerShift,
   RotaConfig,
+  RotaPattern,
   SharedEvent,
   ShiftType,
 } from '../types';
@@ -21,12 +22,14 @@ interface Props {
   partnerDisplayName: string | null;
   myAvailability: PartnerAvailability | null;
   myRotaConfig: RotaConfig | null;
+  myRotaPatterns?: RotaPattern[];
   myShiftTypes: ShiftType[];
   myManualShifts: ManualShift[];
   myPartnerShifts: PartnerShift[];
   mySharedEvents: SharedEvent[];
   myDayOverrides: DayOverride[];
   privateEventsCount: number;
+  overtimeLogsCount?: number;
   onBack: () => void;
 }
 
@@ -42,12 +45,14 @@ export const PartnerPrivacyPreview: React.FC<Props> = ({
   partnerDisplayName,
   myAvailability,
   myRotaConfig,
+  myRotaPatterns = [],
   myShiftTypes,
   myManualShifts,
   myPartnerShifts,
   mySharedEvents,
   myDayOverrides,
   privateEventsCount,
+  overtimeLogsCount = 0,
   onBack,
 }) => {
   const homeTz = myAvailability?.homeTimeZone || myRotaConfig?.timeZone || DEFAULT_TIME_ZONE;
@@ -153,7 +158,26 @@ export const PartnerPrivacyPreview: React.FC<Props> = ({
             Shift times (no pay or private notes)
           </p>
 
-          {myRotaConfig ? (
+          {myRotaPatterns.length > 0 ? (
+            <div className="space-y-2">
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Saved dated rota patterns ({myRotaPatterns.length})
+              </p>
+              <ul className="space-y-1.5 text-xs text-slate-700 dark:text-slate-300 tabular-nums">
+                {[...myRotaPatterns]
+                  .sort((a, b) => a.effectiveFrom.localeCompare(b.effectiveFrom))
+                  .map((p) => (
+                    <li key={p.id}>
+                      <span className="font-medium text-[#0F172A] dark:text-[#F1F4F8]">
+                        {p.patternName}
+                      </span>{' '}
+                      · {p.cycleDays.length}-day cycle · {p.effectiveFrom} →{' '}
+                      {p.effectiveTo || 'Ongoing'}
+                    </li>
+                  ))}
+              </ul>
+            </div>
+          ) : myRotaConfig ? (
             <div className="text-sm space-y-1">
               <p className="font-medium text-[#0F172A] dark:text-[#F1F4F8]">
                 Repeating pattern: {myRotaConfig.patternName}
@@ -301,6 +325,17 @@ export const PartnerPrivacyPreview: React.FC<Props> = ({
             <li className="flex items-center gap-2">
               <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
               <span>Your account email &amp; pay settings</span>
+            </li>
+            <li className="flex items-center gap-2">
+              <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              <span>Annual leave allowance, balance &amp; leave year settings</span>
+            </li>
+            <li className="flex items-center gap-2">
+              <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              <span>
+                Overtime logs &amp; TOIL notes
+                {overtimeLogsCount > 0 ? ` (${overtimeLogsCount} hidden)` : ''}
+              </span>
             </li>
             <li className="flex items-center gap-2">
               <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />

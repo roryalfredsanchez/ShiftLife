@@ -1458,6 +1458,189 @@ describe('ShiftLife Firestore Security Rules — Privacy & Isolation Suite', () 
       })
     ).toBe(false);
   });
+
+  it('enforces Tier B read-only dated rotaPatterns and Tier A owner-only leaveAllowance and overtimeLogs', () => {
+    const pid = linkAliceAndBob('SHFT-V300-7741');
+
+    // --- 1. Dated rotaPatterns (Tier B: Owner R/W, active partner Read-Only) ---
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/rotaPatterns/pat_summer`, ALICE, {
+        ownerId: ALICE.uid,
+        patternName: '4 On / 4 Off Summer',
+        effectiveFrom: '2026-04-01',
+        effectiveTo: '2026-09-30',
+        cycleStartDate: '2026-04-01',
+        cycleDays: ['st_day', 'st_day', 'st_night', 'st_night', 'st_off', 'st_off', 'st_off', 'st_off'],
+        timeZone: 'Europe/London',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Reject effectiveTo earlier than effectiveFrom
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/rotaPatterns/pat_bad_dates`, ALICE, {
+        ownerId: ALICE.uid,
+        patternName: 'Invalid range',
+        effectiveFrom: '2026-10-01',
+        effectiveTo: '2026-09-30',
+        cycleStartDate: '2026-10-01',
+        cycleDays: ['st_day'],
+        timeZone: 'Europe/London',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // Reject shadow private/pay fields on rotaPatterns
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/rotaPatterns/pat_shadow`, ALICE, {
+        ownerId: ALICE.uid,
+        patternName: 'Shadow pay',
+        effectiveFrom: '2026-10-01',
+        effectiveTo: '',
+        cycleStartDate: '2026-10-01',
+        cycleDays: ['st_day'],
+        timeZone: 'Europe/London',
+        hourlyRate: 45,
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // Active partner Bob can read/list Alice's dated rotaPatterns, but CANNOT mutate or delete them
+    expect(engine.canGet(`users/${ALICE.uid}/rotaPatterns/pat_summer`, BOB)).toBe(true);
+    expect(engine.canList(`users/${ALICE.uid}/rotaPatterns`, BOB)).toBe(true);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}/rotaPatterns/pat_summer`, BOB, {
+        patternName: 'Tampered',
+        updatedAt: now,
+      })
+    ).toBe(false);
+    expect(engine.canDelete(`users/${ALICE.uid}/rotaPatterns/pat_summer`, BOB)).toBe(false);
+
+    // Unrelated Charlie is completely denied from reading or listing rotaPatterns
+    expect(engine.canGet(`users/${ALICE.uid}/rotaPatterns/pat_summer`, CHARLIE)).toBe(false);
+    expect(engine.canList(`users/${ALICE.uid}/rotaPatterns`, CHARLIE)).toBe(false);
+
+    // Alice can update effectiveTo to an ongoing pattern (empty string)
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}/rotaPatterns/pat_summer`, ALICE, {
+        effectiveTo: '',
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // --- 2. Annual leave allowance (Tier A: Owner-Only, docId == 'current') ---
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/leaveAllowance/current`, ALICE, {
+        ownerId: ALICE.uid,
+        unit: 'days',
+        annualAllowance: 28,
+        carriedOver: 2.5,
+        leaveYearStartMonth: 4,
+        leaveYearStartDay: 1,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Reject wrong docId
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/leaveAllowance/other`, ALICE, {
+        ownerId: ALICE.uid,
+        unit: 'days',
+        annualAllowance: 28,
+        carriedOver: 0,
+        leaveYearStartMonth: 4,
+        leaveYearStartDay: 1,
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // Linked partner Bob and unrelated Charlie are DENIED read/write/delete on leaveAllowance
+    expect(engine.canGet(`users/${ALICE.uid}/leaveAllowance/current`, BOB)).toBe(false);
+    expect(engine.canList(`users/${ALICE.uid}/leaveAllowance`, BOB)).toBe(false);
+    expect(engine.canGet(`users/${ALICE.uid}/leaveAllowance/current`, CHARLIE)).toBe(false);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}/leaveAllowance/current`, BOB, {
+        annualAllowance: 0,
+        updatedAt: now,
+      })
+    ).toBe(false);
+    expect(engine.canDelete(`users/${ALICE.uid}/leaveAllowance/current`, BOB)).toBe(false);
+
+    // Alice can read and update her leave allowance
+    expect(engine.canGet(`users/${ALICE.uid}/leaveAllowance/current`, ALICE)).toBe(true);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}/leaveAllowance/current`, ALICE, {
+        unit: 'hours',
+        annualAllowance: 224,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // --- 3. Overtime logs (Tier A: Owner-Only) ---
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/overtimeLogs/ot_01`, ALICE, {
+        ownerId: ALICE.uid,
+        date: '2026-05-12',
+        label: 'Bank holiday cover',
+        startTime: '07:00',
+        endTime: '11:00',
+        minutes: 240,
+        multiplier: 1.5,
+        compensation: 'paid',
+        note: 'Approved by ward manager',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Reject invalid minutes
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/overtimeLogs/ot_bad`, ALICE, {
+        ownerId: ALICE.uid,
+        date: '2026-05-12',
+        label: 'Bad OT',
+        startTime: '',
+        endTime: '',
+        minutes: 0,
+        multiplier: 1.5,
+        compensation: 'paid',
+        note: '',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // Linked partner Bob and unrelated Charlie are DENIED all access to overtimeLogs
+    expect(engine.canGet(`users/${ALICE.uid}/overtimeLogs/ot_01`, BOB)).toBe(false);
+    expect(engine.canList(`users/${ALICE.uid}/overtimeLogs`, BOB)).toBe(false);
+    expect(engine.canGet(`users/${ALICE.uid}/overtimeLogs/ot_01`, CHARLIE)).toBe(false);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}/overtimeLogs/ot_01`, BOB, {
+        minutes: 60,
+        updatedAt: now,
+      })
+    ).toBe(false);
+    expect(engine.canDelete(`users/${ALICE.uid}/overtimeLogs/ot_01`, BOB)).toBe(false);
+
+    // Alice can read, update, and delete her own overtime logs
+    expect(engine.canGet(`users/${ALICE.uid}/overtimeLogs/ot_01`, ALICE)).toBe(true);
+    expect(engine.canList(`users/${ALICE.uid}/overtimeLogs`, ALICE)).toBe(true);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}/overtimeLogs/ot_01`, ALICE, {
+        compensation: 'toil',
+        minutes: 300,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Unlinking instantaneously revokes Bob's read access to Alice's rotaPatterns
+    expect(engine.canDelete(`partnerships/${pid}`, BOB)).toBe(true);
+    expect(engine.canGet(`users/${ALICE.uid}/rotaPatterns/pat_summer`, BOB)).toBe(false);
+    expect(engine.canList(`users/${ALICE.uid}/rotaPatterns`, BOB)).toBe(false);
+  });
 });
 
 

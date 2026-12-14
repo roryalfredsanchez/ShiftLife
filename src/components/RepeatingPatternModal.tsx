@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
+  CalendarRange,
   Check,
   Clock,
   Moon,
@@ -13,11 +14,12 @@ import type {
   DayOverride,
   ManualShift,
   RotaConfig,
-  ShiftColor,
+  RotaPattern,
   ShiftType,
 } from '../types';
-import { savePatternWithShiftTypes } from '../services/firestoreService';
+import { saveDatedRotaPatternWithShiftTypes } from '../services/firestoreService';
 import {
+  addDays,
   computeWallClockShiftMetrics,
   DEFAULT_TIME_ZONE,
   detectPatternClashesWithManualShifts,
@@ -37,6 +39,8 @@ interface Props {
   uid: string;
   shiftTypes: ShiftType[];
   rotaConfig: RotaConfig | null;
+  rotaPatterns?: RotaPattern[];
+  editingPattern?: RotaPattern | null;
   dayOverrides: DayOverride[];
   manualShifts: ManualShift[];
   isOnline: boolean;
@@ -50,14 +54,30 @@ const TIME_ZONES = [
   { value: 'Europe/Dublin', label: 'Ireland (Europe/Dublin)' },
   { value: 'Europe/Paris', label: 'Central Europe (Europe/Paris)' },
   { value: 'America/New_York', label: 'US Eastern (America/New_York)' },
+  { value: 'America/Los_Angeles', label: 'US Pacific (America/Los_Angeles)' },
   { value: 'Australia/Sydney', label: 'Australia Eastern (Australia/Sydney)' },
+  { value: 'Pacific/Auckland', label: 'New Zealand (Pacific/Auckland)' },
+  { value: 'Asia/Tokyo', label: 'Japan (Asia/Tokyo · No DST)' },
   { value: 'UTC', label: 'UTC (No DST)' },
 ];
+
+function formatShortDate(iso: string): string {
+  const [y, m, d] = iso.split('-').map(Number);
+  if (!y || !m || !d) return iso;
+  return new Intl.DateTimeFormat('en-GB', {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'UTC',
+  }).format(new Date(Date.UTC(y, m - 1, d)));
+}
 
 export const RepeatingPatternModal: React.FC<Props> = ({
   uid,
   shiftTypes,
   rotaConfig,
+  rotaPatterns = [],
+  editingPattern = null,
   dayOverrides,
   manualShifts,
   isOnline,
@@ -65,18 +85,62 @@ export const RepeatingPatternModal: React.FC<Props> = ({
   onSaved,
   onInspectDate,
 }) => {
-  // Never pre-select a preset — users pick explicitly from equal choices
-  const [selectedPreset, setSelectedPreset] = useState<PatternPresetId | null>(null);
-  const [patternName, setPatternName] = useState<string>('');
-  const [cycleStartDate, setCycleStartDate] = useState<string>(
-    rotaConfig?.cycleStartDate || getIsoDateInTimeZone(Date.now(), DEFAULT_TIME_ZONE)
+  const todayIso = getIsoDateInTimeZone(Date.now(), DEFAULT_TIME_ZONE);
+  const isEditing = Boolean(editingPattern);
+
+  const initialDraftTypes: DraftShiftType[] = useMemo(() => {
+    if (!editingPattern) return [];
+    return shiftTypes.map((st) => ({
+      id: st.id,
+      isExisting: true,
+      name: st.name,
+      code: st.code,
+      isOff: st.isOff,
+      startTime: st.startTime,
+      endTime: st.endTime,
+      unpaidBreakMinutes: st.unpaidBreakMinutes,
+      color: st.color,
+    }));
+  }, [editingPattern, shiftTypes]);
+
+  // Never pre-select a preset when creating new — users pick explicitly from equal choices
+  const [selectedPreset, setSelectedPreset] = useState<PatternPresetId | null>(
+    editingPattern ? 'custom' : null
   );
-  const [timeZone, setTimeZone] = useState<string>(rotaConfig?.timeZone || DEFAULT_TIME_ZONE);
-  const [draftTypes, setDraftTypes] = useState<DraftShiftType[]>([]);
-  const [cycleDays, setCycleDays] = useState<string[]>([]);
+  const [patternName, setPatternName] = useState<string>(editingPattern?.patternName || '');
+  const [effectiveFrom, setEffectiveFrom] = useState<string>(
+    editingPattern?.effectiveFrom || rotaConfig?.cycleStartDate || todayIso
+  );
+  const [effectiveTo, setEffectiveTo] = useState<string>(editingPattern?.effectiveTo || '');
+  const [customCycleAnchor, setCustomCycleAnchor] = useState<boolean>(
+    Boolean(editingPattern && editingPattern.cycleStartDate !== editingPattern.effectiveFrom)
+  );
+  const [cycleStartDate, setCycleStartDate] = useState<string>(
+    editingPattern?.cycleStartDate || rotaConfig?.cycleStartDate || todayIso
+  );
+  const [timeZone, setTimeZone] = useState<string>(
+    editingPattern?.timeZone || rotaConfig?.timeZone || DEFAULT_TIME_ZONE
+  );
+  const [draftTypes, setDraftTypes] = useState<DraftShiftType[]>(initialDraftTypes);
+  const [cycleDays, setCycleDays] = useState<string[]>(editingPattern?.cycleDays || []);
   const [expandedTypeId, setExpandedTypeId] = useState<string | null>(null);
+  const [autoCloseOverlap, setAutoCloseOverlap] = useState<boolean>(true);
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const effectiveCycleStartDate = customCycleAnchor ? cycleStartDate : effectiveFrom;
+
+  // Detect an existing ongoing (or overlapping) pattern that started strictly before this new pattern
+  const previousOngoingPattern = useMemo(() => {
+    if (isEditing || !effectiveFrom) return null;
+    const candidates = rotaPatterns.filter((p) => {
+      if (p.effectiveFrom >= effectiveFrom) return false;
+      return !p.effectiveTo || p.effectiveTo >= effectiveFrom;
+    });
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) => b.effectiveFrom.localeCompare(a.effectiveFrom));
+    return candidates[0];
+  }, [isEditing, effectiveFrom, rotaPatterns]);
 
   const handleSelectPreset = (presetId: PatternPresetId) => {
     const draft = buildDraftFromPreset(presetId, shiftTypes);
@@ -147,7 +211,6 @@ export const RepeatingPatternModal: React.FC<Props> = ({
     return map;
   }, [draftTypes]);
 
-  // Convert local draft shift types to ShiftType[] for live clash detection & 14-day preview
   const previewShiftTypes: ShiftType[] = useMemo(
     () =>
       draftTypes.map((d) => ({
@@ -165,17 +228,28 @@ export const RepeatingPatternModal: React.FC<Props> = ({
   );
 
   const candidateConfig: RotaConfig | null = useMemo(() => {
-    if (!selectedPreset || cycleDays.length === 0 || !cycleStartDate) return null;
+    if (!selectedPreset || cycleDays.length === 0 || !effectiveFrom || !effectiveCycleStartDate) {
+      return null;
+    }
     const validDays = cycleDays.filter((id) => Boolean(draftTypesById[id]));
     if (validDays.length === 0) return null;
     return {
       ownerId: uid,
-      patternName: patternName.trim() || 'My Pattern',
-      cycleStartDate,
+      patternName: patternName.trim() || 'My pattern',
+      cycleStartDate: effectiveCycleStartDate,
       cycleDays: validDays,
       timeZone,
     };
-  }, [selectedPreset, cycleDays, cycleStartDate, draftTypesById, uid, patternName, timeZone]);
+  }, [
+    selectedPreset,
+    cycleDays,
+    effectiveFrom,
+    effectiveCycleStartDate,
+    draftTypesById,
+    uid,
+    patternName,
+    timeZone,
+  ]);
 
   const clashes = useMemo(
     () =>
@@ -183,22 +257,46 @@ export const RepeatingPatternModal: React.FC<Props> = ({
         candidateConfig,
         previewShiftTypes,
         dayOverrides,
-        manualShifts
+        manualShifts,
+        {
+          effectiveFrom,
+          effectiveTo: effectiveTo || undefined,
+        }
       ),
-    [candidateConfig, previewShiftTypes, dayOverrides, manualShifts]
+    [candidateConfig, previewShiftTypes, dayOverrides, manualShifts, effectiveFrom, effectiveTo]
   );
 
   const previewDays = useMemo(() => {
-    if (!candidateConfig) return [];
+    if (!candidateConfig || !effectiveFrom) return [];
+    const candidatePattern: RotaPattern = {
+      id: editingPattern?.id || '__preview__',
+      ownerId: uid,
+      patternName: candidateConfig.patternName,
+      effectiveFrom,
+      effectiveTo,
+      cycleStartDate: candidateConfig.cycleStartDate,
+      cycleDays: candidateConfig.cycleDays,
+      timeZone: candidateConfig.timeZone,
+    };
     return generateRotaRange(
-      candidateConfig.cycleStartDate,
+      effectiveFrom,
       14,
-      candidateConfig,
+      null,
       previewShiftTypes,
       dayOverrides,
-      manualShifts
+      manualShifts,
+      [candidatePattern]
     );
-  }, [candidateConfig, previewShiftTypes, dayOverrides, manualShifts]);
+  }, [
+    candidateConfig,
+    editingPattern,
+    uid,
+    effectiveFrom,
+    effectiveTo,
+    previewShiftTypes,
+    dayOverrides,
+    manualShifts,
+  ]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -210,15 +308,37 @@ export const RepeatingPatternModal: React.FC<Props> = ({
       setErrorMsg('Add at least one day to your repeating pattern.');
       return;
     }
+    if (!effectiveFrom) {
+      setErrorMsg('Choose a start date for this pattern.');
+      return;
+    }
+    if (effectiveTo && effectiveTo < effectiveFrom) {
+      setErrorMsg('End date must be on or after the start date.');
+      return;
+    }
+
     setSaving(true);
     setErrorMsg(null);
     try {
-      await savePatternWithShiftTypes(uid, {
-        patternName: patternName.trim() || 'My Pattern',
-        cycleStartDate,
+      const autoCloseTarget =
+        !isEditing && previousOngoingPattern && autoCloseOverlap
+          ? {
+              patternId: previousOngoingPattern.id,
+              effectiveTo: addDays(effectiveFrom, -1),
+            }
+          : null;
+
+      await saveDatedRotaPatternWithShiftTypes(uid, {
+        patternId: editingPattern?.id,
+        patternName: patternName.trim() || 'My pattern',
+        effectiveFrom,
+        effectiveTo,
+        cycleStartDate: effectiveCycleStartDate,
         timeZone,
         shiftTypes: draftTypes,
         cycleDays,
+        autoClosePrevious: autoCloseTarget,
+        syncLegacyActiveConfig: !effectiveTo || effectiveTo >= todayIso,
       });
       onSaved?.();
       onClose();
@@ -231,7 +351,7 @@ export const RepeatingPatternModal: React.FC<Props> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-sm p-0 sm:p-4">
-      <div className="w-full max-w-2xl max-h-[94vh] flex flex-col rounded-t-3xl sm:rounded-3xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#111726] shadow-2xl overflow-hidden">
+      <div className="w-full max-w-2xl max-h-[94vh] flex flex-col rounded-t-3xl sm:rounded-3xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#111B2E] shadow-2xl overflow-hidden">
         {/* Grab handle on mobile */}
         <div className="sm:hidden flex justify-center pt-2.5 pb-1 shrink-0">
           <div className="w-10 h-1 rounded-full bg-slate-300 dark:bg-slate-700" />
@@ -240,7 +360,7 @@ export const RepeatingPatternModal: React.FC<Props> = ({
         {/* Sticky Modal Header */}
         <div className="flex items-center justify-between gap-3 px-5 sm:px-6 py-4 border-b border-slate-200/80 dark:border-white/[0.08] shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
-            {selectedPreset && (
+            {selectedPreset && !isEditing && (
               <button
                 type="button"
                 onClick={() => setSelectedPreset(null)}
@@ -251,12 +371,12 @@ export const RepeatingPatternModal: React.FC<Props> = ({
               </button>
             )}
             <div className="min-w-0">
-              <h2 className="text-lg sm:text-xl font-bold tracking-tight text-slate-900 dark:text-slate-50 truncate">
-                Set up a repeating pattern
+              <h2 className="text-lg sm:text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-50 truncate">
+                {isEditing ? 'Edit rota pattern' : 'Set up a repeating pattern'}
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                 {selectedPreset
-                  ? 'Customise shift types, times, and cycle days before saving.'
+                  ? 'Set start and end dates, shift times, and cycle days before saving.'
                   : 'Choose a starting layout or build a custom cycle of any length.'}
               </p>
             </div>
@@ -277,8 +397,8 @@ export const RepeatingPatternModal: React.FC<Props> = ({
             /* STEP 1: EQUAL PRESET SELECTION (NOTHING PRE-SELECTED) */
             <div className="space-y-4">
               <p className="text-sm text-slate-600 dark:text-slate-300">
-                Every option opens as an editable draft so you can change shift labels, colours,
-                times, breaks, and days before saving.
+                Every option opens as an editable draft. You can set a start date and optional end
+                date so older and newer rotas sit cleanly side by side.
               </p>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -287,12 +407,12 @@ export const RepeatingPatternModal: React.FC<Props> = ({
                     key={preset.id}
                     type="button"
                     onClick={() => handleSelectPreset(preset.id)}
-                    className={`min-h-[92px] p-4 rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-slate-50/70 dark:bg-[#171F33] hover:border-amber-500/70 dark:hover:border-amber-500/60 text-left flex flex-col justify-between gap-2 transition-colors cursor-pointer ${
+                    className={`min-h-[92px] p-4 rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-slate-50/70 dark:bg-[#17233A] hover:border-amber-500/70 dark:hover:border-amber-500/60 text-left flex flex-col justify-between gap-2 transition-colors cursor-pointer ${
                       preset.id === 'custom' ? 'sm:col-span-2' : ''
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-base font-bold text-slate-900 dark:text-slate-50">
+                      <span className="text-base font-semibold text-slate-900 dark:text-slate-50">
                         {preset.title}
                       </span>
                       <span className="text-xs font-mono-tabular text-slate-500 dark:text-slate-400">
@@ -305,14 +425,148 @@ export const RepeatingPatternModal: React.FC<Props> = ({
               </div>
             </div>
           ) : (
-            /* STEP 2: FULL PRE-SAVE CUSTOMISATION (SHIFT TYPES, TIMES & CYCLE) */
+            /* STEP 2: FULL PRE-SAVE CUSTOMISATION (DATES, SHIFT TYPES, TIMES & CYCLE) */
             <form id="repeating-pattern-form" onSubmit={(e) => void handleSave(e)} className="space-y-6">
-              {/* 1. Shift Types & Times (Editable before saving) */}
-              <section className="space-y-3">
+              {/* 1. Pattern Name & Active Date Range */}
+              <section className="space-y-3.5">
+                <div className="flex items-center gap-2">
+                  <CalendarRange className="w-4 h-4 text-amber-500" />
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-50">
+                    1. Name &amp; active dates
+                  </h3>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
+                      Pattern name
+                    </label>
+                    <input
+                      maxLength={80}
+                      value={patternName}
+                      onChange={(e) => setPatternName(e.target.value)}
+                      placeholder="e.g. Summer 4 on / 4 off"
+                      className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B1220] px-3 text-sm text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
+                      Time zone
+                    </label>
+                    <select
+                      value={timeZone}
+                      onChange={(e) => setTimeZone(e.target.value)}
+                      className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B1220] px-3 text-sm text-slate-900 dark:text-slate-100"
+                    >
+                      {TIME_ZONES.map((tz) => (
+                        <option key={tz.value} value={tz.value}>
+                          {tz.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
+                      Starts on
+                    </label>
+                    <input
+                      type="date"
+                      required
+                      value={effectiveFrom}
+                      onChange={(e) => {
+                        setEffectiveFrom(e.target.value);
+                        if (!customCycleAnchor) setCycleStartDate(e.target.value);
+                      }}
+                      className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B1220] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-xs text-slate-500 dark:text-slate-400">
+                        Ends on (optional)
+                      </label>
+                      {effectiveTo && (
+                        <button
+                          type="button"
+                          onClick={() => setEffectiveTo('')}
+                          className="text-xs text-teal-600 dark:text-teal-400 hover:underline cursor-pointer"
+                        >
+                          Make ongoing
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      type="date"
+                      min={effectiveFrom || undefined}
+                      value={effectiveTo}
+                      onChange={(e) => setEffectiveTo(e.target.value)}
+                      placeholder="Ongoing"
+                      className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B1220] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
+                    />
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                      {effectiveTo
+                        ? `Applies until ${formatShortDate(effectiveTo)}.`
+                        : 'Leave blank if this rota continues indefinitely.'}
+                    </p>
+                  </div>
+                </div>
+
+                {/* Optional Day 1 anchor if cycle started before effectiveFrom */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={customCycleAnchor}
+                      onChange={(e) => {
+                        setCustomCycleAnchor(e.target.checked);
+                        if (!e.target.checked) setCycleStartDate(effectiveFrom);
+                      }}
+                      className="rounded border-slate-300 dark:border-slate-600 accent-amber-500"
+                    />
+                    <span>Day 1 of this cycle starts on a different date</span>
+                  </label>
+                  {customCycleAnchor && (
+                    <input
+                      type="date"
+                      value={cycleStartDate}
+                      onChange={(e) => setCycleStartDate(e.target.value)}
+                      className="min-h-[38px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B1220] px-3 text-xs font-mono-tabular text-slate-900 dark:text-slate-100"
+                    />
+                  )}
+                </div>
+
+                {/* Seamless transition helper when replacing an existing ongoing pattern */}
+                {previousOngoingPattern && (
+                  <label className="flex items-start gap-2.5 rounded-2xl border border-teal-500/30 bg-teal-500/10 p-3.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={autoCloseOverlap}
+                      onChange={(e) => setAutoCloseOverlap(e.target.checked)}
+                      className="mt-0.5 rounded border-teal-500 accent-teal-500"
+                    />
+                    <span className="text-xs text-slate-700 dark:text-slate-200 leading-relaxed">
+                      Automatically end{' '}
+                      <strong className="font-semibold">{previousOngoingPattern.patternName}</strong>{' '}
+                      on{' '}
+                      <span className="font-mono-tabular font-semibold">
+                        {formatShortDate(addDays(effectiveFrom, -1))}
+                      </span>{' '}
+                      so your calendar switches cleanly on{' '}
+                      <span className="font-mono-tabular">{formatShortDate(effectiveFrom)}</span>.
+                    </span>
+                  </label>
+                )}
+              </section>
+
+              {/* 2. Shift Types & Times (Editable before saving) */}
+              <section className="space-y-3 pt-2 border-t border-slate-200/80 dark:border-white/[0.08]">
                 <div className="flex items-center justify-between gap-2">
                   <div>
-                    <h3 className="text-sm font-bold text-slate-900 dark:text-slate-50">
-                      1. Shift types &amp; times
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-50">
+                      2. Shift types &amp; times
                     </h3>
                     <p className="text-xs text-slate-500 dark:text-slate-400">
                       Tap any shift type to adjust its label, times, unpaid break, or colour.
@@ -321,7 +575,7 @@ export const RepeatingPatternModal: React.FC<Props> = ({
                   <button
                     type="button"
                     onClick={handleAddDraftType}
-                    className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-white/[0.1] text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/[0.06] inline-flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
+                    className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-white/[0.1] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/[0.06] inline-flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
                   >
                     <Plus className="w-3.5 h-3.5" />
                     <span>Add shift type</span>
@@ -342,7 +596,7 @@ export const RepeatingPatternModal: React.FC<Props> = ({
                     return (
                       <div
                         key={dt.id}
-                        className="rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-slate-50/70 dark:bg-[#171F33] overflow-hidden"
+                        className="rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-slate-50/70 dark:bg-[#17233A] overflow-hidden"
                       >
                         <button
                           type="button"
@@ -351,14 +605,14 @@ export const RepeatingPatternModal: React.FC<Props> = ({
                         >
                           <div className="flex items-center gap-3 min-w-0">
                             <span
-                              className={`px-2.5 py-1 rounded-lg border text-xs font-bold shrink-0 ${style.cellBg} ${style.cellBorder} ${style.codeText}`}
+                              className={`px-2.5 py-1 rounded-lg border text-xs font-semibold shrink-0 ${style.cellBg} ${style.cellBorder} ${style.codeText}`}
                             >
                               {dt.name || 'Shift'}
                             </span>
                             <div className="min-w-0">
                               {dt.isOff ? (
                                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                                  Rest / Off day
+                                  Rest / off day
                                 </p>
                               ) : (
                                 <p className="text-xs font-mono-tabular text-slate-700 dark:text-slate-200 truncate">
@@ -372,7 +626,7 @@ export const RepeatingPatternModal: React.FC<Props> = ({
                               )}
                             </div>
                           </div>
-                          <span className="text-xs font-semibold text-amber-600 dark:text-amber-400 shrink-0">
+                          <span className="text-xs font-medium text-amber-600 dark:text-amber-400 shrink-0">
                             {isOpen ? 'Done' : 'Edit'}
                           </span>
                         </button>
@@ -389,7 +643,7 @@ export const RepeatingPatternModal: React.FC<Props> = ({
                                     : 'border-slate-200 dark:border-white/[0.1] text-slate-600 dark:text-slate-300'
                                 }`}
                               >
-                                Working Shift
+                                Working shift
                               </button>
                               <button
                                 type="button"
@@ -405,7 +659,7 @@ export const RepeatingPatternModal: React.FC<Props> = ({
                                     : 'border-slate-200 dark:border-white/[0.1] text-slate-600 dark:text-slate-300'
                                 }`}
                               >
-                                Off / Rest Day
+                                Off / rest day
                               </button>
                             </div>
 
@@ -427,7 +681,7 @@ export const RepeatingPatternModal: React.FC<Props> = ({
                                           .toUpperCase() || dt.code,
                                     })
                                   }
-                                  className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#0D1321] px-3 text-sm text-slate-900 dark:text-slate-100"
+                                  className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#0B1220] px-3 text-sm text-slate-900 dark:text-slate-100"
                                 />
                               </div>
                               <div>
@@ -442,7 +696,7 @@ export const RepeatingPatternModal: React.FC<Props> = ({
                                       code: e.target.value.toUpperCase(),
                                     })
                                   }
-                                  className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#0D1321] px-3 text-sm font-mono-tabular uppercase text-slate-900 dark:text-slate-100"
+                                  className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#0B1220] px-3 text-sm font-mono-tabular uppercase text-slate-900 dark:text-slate-100"
                                 />
                               </div>
                             </div>
@@ -459,7 +713,7 @@ export const RepeatingPatternModal: React.FC<Props> = ({
                                     onChange={(e) =>
                                       handleUpdateDraftType(dt.id, { startTime: e.target.value })
                                     }
-                                    className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#0D1321] px-2.5 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
+                                    className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#0B1220] px-2.5 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
                                   />
                                 </div>
                                 <div>
@@ -472,7 +726,7 @@ export const RepeatingPatternModal: React.FC<Props> = ({
                                     onChange={(e) =>
                                       handleUpdateDraftType(dt.id, { endTime: e.target.value })
                                     }
-                                    className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#0D1321] px-2.5 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
+                                    className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#0B1220] px-2.5 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
                                   />
                                 </div>
                                 <div>
@@ -492,7 +746,7 @@ export const RepeatingPatternModal: React.FC<Props> = ({
                                         ),
                                       })
                                     }
-                                    className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#0D1321] px-2.5 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
+                                    className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#0B1220] px-2.5 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
                                   />
                                 </div>
                               </div>
@@ -521,7 +775,7 @@ export const RepeatingPatternModal: React.FC<Props> = ({
                                       title={c.label}
                                       className={`min-h-[36px] rounded-xl flex items-center justify-center cursor-pointer ${c.swatch} ${
                                         selected
-                                          ? 'ring-2 ring-offset-2 ring-slate-900 dark:ring-white ring-offset-white dark:ring-offset-[#171F33]'
+                                          ? 'ring-2 ring-offset-2 ring-slate-900 dark:ring-white ring-offset-white dark:ring-offset-[#17233A]'
                                           : 'opacity-80 hover:opacity-100'
                                       }`}
                                     >
@@ -539,65 +793,22 @@ export const RepeatingPatternModal: React.FC<Props> = ({
                 </div>
               </section>
 
-              {/* 2. Pattern Details & Cycle Sequence */}
-              <section className="space-y-4 pt-2 border-t border-slate-200/80 dark:border-white/[0.08]">
+              {/* 3. Cycle Sequence */}
+              <section className="space-y-3.5 pt-2 border-t border-slate-200/80 dark:border-white/[0.08]">
                 <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-sm font-bold text-slate-900 dark:text-slate-50 flex items-center gap-2">
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-50 flex items-center gap-2">
                     <Repeat className="w-4 h-4 text-amber-500" />
-                    <span>2. Repeating cycle ({cycleDays.length} days)</span>
+                    <span>3. Repeating cycle ({cycleDays.length} days)</span>
                   </h3>
                   <button
                     type="button"
                     disabled={cycleDays.length >= 84}
                     onClick={handleAddCycleDay}
-                    className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-white/[0.1] text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/[0.06] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                    className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-white/[0.1] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/[0.06] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 whitespace-nowrap"
                   >
                     <Plus className="w-3.5 h-3.5" />
                     <span>Add day</span>
                   </button>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div>
-                    <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
-                      Pattern name
-                    </label>
-                    <input
-                      maxLength={80}
-                      value={patternName}
-                      onChange={(e) => setPatternName(e.target.value)}
-                      placeholder="e.g. My rota"
-                      className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0D1321] px-3 text-sm text-slate-900 dark:text-slate-100"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
-                      Day 1 starts on
-                    </label>
-                    <input
-                      type="date"
-                      required
-                      value={cycleStartDate}
-                      onChange={(e) => setCycleStartDate(e.target.value)}
-                      className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0D1321] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
-                      Time zone
-                    </label>
-                    <select
-                      value={timeZone}
-                      onChange={(e) => setTimeZone(e.target.value)}
-                      className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0D1321] px-3 text-sm text-slate-900 dark:text-slate-100"
-                    >
-                      {TIME_ZONES.map((tz) => (
-                        <option key={tz.value} value={tz.value}>
-                          {tz.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -609,14 +820,14 @@ export const RepeatingPatternModal: React.FC<Props> = ({
                         key={idx}
                         className={`rounded-xl border p-2 flex items-center gap-2 ${style.cellBg} ${style.cellBorder}`}
                       >
-                        <span className="text-xs font-bold font-mono-tabular text-slate-700 dark:text-slate-200 w-12 shrink-0 pl-1">
+                        <span className="text-xs font-semibold font-mono-tabular text-slate-700 dark:text-slate-200 w-12 shrink-0 pl-1">
                           Day {idx + 1}
                         </span>
                         <select
                           aria-label={`Shift for day ${idx + 1}`}
                           value={typeId}
                           onChange={(e) => handleUpdateCycleDay(idx, e.target.value)}
-                          className="flex-1 min-w-0 min-h-[40px] rounded-lg border border-slate-200/80 dark:border-white/[0.1] bg-white dark:bg-[#0D1321] px-2.5 text-xs font-semibold text-slate-900 dark:text-slate-100"
+                          className="flex-1 min-w-0 min-h-[40px] rounded-lg border border-slate-200/80 dark:border-white/[0.1] bg-white dark:bg-[#0B1220] px-2.5 text-xs font-medium text-slate-900 dark:text-slate-100"
                         >
                           {draftTypes.map((opt) => (
                             <option key={opt.id} value={opt.id}>
@@ -650,13 +861,13 @@ export const RepeatingPatternModal: React.FC<Props> = ({
                   <div className="flex items-start gap-2.5">
                     <AlertTriangle className="w-5 h-5 text-rose-500 shrink-0 mt-0.5" />
                     <div className="space-y-1">
-                      <p className="text-sm font-bold text-rose-800 dark:text-rose-200">
+                      <p className="text-sm font-semibold text-rose-800 dark:text-rose-200">
                         {clashes.length} {clashes.length === 1 ? 'clash' : 'clashes'} with your
                         existing manual shifts
                       </p>
                       <p className="text-xs text-rose-700 dark:text-rose-300">
-                        Saving this pattern will never delete your manual entries. Both will remain
-                        on your calendar with clash markers.
+                        Saving this pattern will never delete your manual entries. Both stay on
+                        your calendar with clash markers.
                       </p>
                     </div>
                   </div>
@@ -685,12 +896,12 @@ export const RepeatingPatternModal: React.FC<Props> = ({
                 </div>
               )}
 
-              {/* 14-Day Colour + Text Label Preview */}
+              {/* 14-Day Preview from effectiveFrom */}
               {previewDays.length > 0 && (
                 <section className="space-y-2 pt-2 border-t border-slate-200/80 dark:border-white/[0.08]">
-                  <p className="text-xs font-semibold text-slate-500 dark:text-slate-400 inline-flex items-center gap-1.5">
+                  <p className="text-xs font-medium text-slate-500 dark:text-slate-400 inline-flex items-center gap-1.5">
                     <Clock className="w-3.5 h-3.5 text-amber-500" />
-                    <span>First 14 days from {cycleStartDate}</span>
+                    <span>First 14 days from {formatShortDate(effectiveFrom)}</span>
                   </p>
                   <div className="grid grid-cols-7 gap-1.5">
                     {previewDays.map((d) => {
@@ -706,7 +917,7 @@ export const RepeatingPatternModal: React.FC<Props> = ({
                             {d.date.slice(5)}
                           </p>
                           <p
-                            className={`text-[11px] font-bold truncate mt-0.5 ${style.codeText}`}
+                            className={`text-[11px] font-semibold truncate mt-0.5 ${style.codeText}`}
                           >
                             {d.shifts.length > 1
                               ? `${d.shifts.length} shifts`
@@ -730,11 +941,11 @@ export const RepeatingPatternModal: React.FC<Props> = ({
 
         {/* Sticky Footer Action Bar */}
         {selectedPreset && (
-          <div className="px-5 sm:px-6 py-4 border-t border-slate-200/80 dark:border-white/[0.08] bg-white dark:bg-[#111726] flex items-center justify-between gap-3 shrink-0 pb-safe">
+          <div className="px-5 sm:px-6 py-4 border-t border-slate-200/80 dark:border-white/[0.08] bg-white dark:bg-[#111B2E] flex items-center justify-between gap-3 shrink-0 pb-safe">
             <button
               type="button"
               onClick={onClose}
-              className="min-h-[46px] px-4 rounded-xl border border-slate-200 dark:border-white/[0.1] text-sm font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/[0.06] cursor-pointer"
+              className="min-h-[46px] px-4 rounded-xl border border-slate-200 dark:border-white/[0.1] text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/[0.06] cursor-pointer"
             >
               Cancel
             </button>
@@ -742,15 +953,17 @@ export const RepeatingPatternModal: React.FC<Props> = ({
               type="submit"
               form="repeating-pattern-form"
               disabled={saving || !isOnline || cycleDays.length === 0}
-              className="flex-1 sm:flex-initial min-h-[46px] px-6 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+              className="flex-1 sm:flex-initial min-h-[46px] px-6 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
             >
               <Check className="w-4 h-4" />
               <span>
                 {saving
                   ? 'Saving...'
-                  : clashes.length > 0
-                    ? 'Save Pattern & Keep Manual Shifts'
-                    : 'Save Repeating Pattern'}
+                  : isEditing
+                    ? 'Save changes'
+                    : clashes.length > 0
+                      ? 'Save pattern & keep manual shifts'
+                      : 'Save rota pattern'}
               </span>
             </button>
           </div>
@@ -759,3 +972,4 @@ export const RepeatingPatternModal: React.FC<Props> = ({
     </div>
   );
 };
+

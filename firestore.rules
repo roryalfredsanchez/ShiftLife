@@ -555,6 +555,81 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    // Tier B (partner-visible read-only): dated repeating rota pattern.
+    // Strict allowlist: timing/cycle only — NEVER pay or private notes.
+    function isValidRotaPattern(data, uid) {
+      return data.keys().hasAll([
+          'ownerId', 'patternName', 'effectiveFrom', 'effectiveTo',
+          'cycleStartDate', 'cycleDays', 'timeZone', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'patternName', 'effectiveFrom', 'effectiveTo',
+          'cycleStartDate', 'cycleDays', 'timeZone', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == uid
+        && isValidId(data.ownerId)
+        && data.patternName is string && data.patternName.size() >= 1 && data.patternName.size() <= 80
+        && isValidDateStr(data.effectiveFrom)
+        && isValidOptionalDateStr(data.effectiveTo)
+        && (data.effectiveTo == '' || data.effectiveTo >= data.effectiveFrom)
+        && isValidDateStr(data.cycleStartDate)
+        && data.cycleDays is list
+        && data.cycleDays.size() >= 1
+        && data.cycleDays.size() <= 84
+        && isValidId(data.cycleDays[0])
+        && isValidId(data.cycleDays[data.cycleDays.size() - 1])
+        && data.timeZone is string
+        && data.timeZone.size() >= 1
+        && data.timeZone.size() <= 60
+        && data.timeZone.matches('^[A-Za-z0-9_/+\\-]+$')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Tier A (strictly owner-only): annual leave allowance & leave year settings.
+    function isValidLeaveAllowance(data, uid) {
+      return data.keys().hasAll([
+          'ownerId', 'unit', 'annualAllowance', 'carriedOver',
+          'leaveYearStartMonth', 'leaveYearStartDay', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'unit', 'annualAllowance', 'carriedOver',
+          'leaveYearStartMonth', 'leaveYearStartDay', 'updatedAt'
+        ])
+        && data.ownerId == uid
+        && isValidId(data.ownerId)
+        && data.unit in ['days', 'hours']
+        && data.annualAllowance is number && data.annualAllowance >= 0 && data.annualAllowance <= 3000
+        && data.carriedOver is number && data.carriedOver >= -500 && data.carriedOver <= 1000
+        && data.leaveYearStartMonth is number && data.leaveYearStartMonth >= 1 && data.leaveYearStartMonth <= 12
+        && data.leaveYearStartDay is number && data.leaveYearStartDay >= 1 && data.leaveYearStartDay <= 28
+        && data.updatedAt is timestamp;
+    }
+
+    // Tier A (strictly owner-only): private overtime log entries.
+    function isValidOvertimeLog(data, uid) {
+      return data.keys().hasAll([
+          'ownerId', 'date', 'label', 'startTime', 'endTime',
+          'minutes', 'multiplier', 'compensation', 'note', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'date', 'label', 'startTime', 'endTime',
+          'minutes', 'multiplier', 'compensation', 'note', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == uid
+        && isValidId(data.ownerId)
+        && isValidDateStr(data.date)
+        && data.label is string && data.label.size() >= 1 && data.label.size() <= 60
+        && isValidOptionalTimeStr(data.startTime)
+        && isValidOptionalTimeStr(data.endTime)
+        && data.minutes is number && data.minutes >= 1 && data.minutes <= 1440
+        && data.multiplier is number && data.multiplier >= 1 && data.multiplier <= 5
+        && data.compensation in ['paid', 'toil']
+        && data.note is string && data.note.size() <= 400
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // =========================================================================
     // USER ROOT & SUBCOLLECTIONS
     // =========================================================================
@@ -654,6 +729,36 @@ service cloud.firestore {
             'patternName', 'cycleStartDate', 'cycleDays', 'timeZone', 'updatedAt'
           ]);
         allow delete: if isVerifiedOwner(uid) && isValidId(uid) && docId == 'active';
+      }
+
+      // -----------------------------------------------------------------------
+      // TIER B (PARTNER-VISIBLE READ-ONLY): MULTIPLE DATED ROTA PATTERNS
+      // Stores repeating pattern start/end dates & cycles only — never pay or notes.
+      // -----------------------------------------------------------------------
+      match /rotaPatterns/{patternId} {
+        allow get: if isValidId(uid) && isValidId(patternId)
+          && (isOwner(uid) || isLinkedPartner(uid));
+        allow list: if isValidId(uid)
+          && existing().ownerId == uid
+          && (isOwner(uid) || isLinkedPartner(uid));
+        allow create: if isVerifiedOwner(uid)
+          && isValidId(uid)
+          && isValidId(patternId)
+          && isValidRotaPattern(incoming(), uid)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isVerifiedOwner(uid)
+          && isValidId(uid)
+          && isValidId(patternId)
+          && isValidRotaPattern(incoming(), uid)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'patternName', 'effectiveFrom', 'effectiveTo',
+            'cycleStartDate', 'cycleDays', 'timeZone', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(uid) && isValidId(uid) && isValidId(patternId);
       }
 
       // -----------------------------------------------------------------------
@@ -1045,6 +1150,56 @@ service cloud.firestore {
             'code', 'label', 'isOff', 'isAwayFromHome', 'startTime', 'endTime', 'shiftCategory', 'updatedAt'
           ]);
         allow delete: if isVerifiedOwner(uid) && isValidId(uid) && isValidId(codeId);
+      }
+
+      // -----------------------------------------------------------------------
+      // TIER A (STRICTLY PRIVATE — OWNER ONLY): ANNUAL LEAVE ALLOWANCE
+      // -----------------------------------------------------------------------
+      match /leaveAllowance/{docId} {
+        allow get: if isOwner(uid) && isValidId(uid) && docId == 'current';
+        allow list: if false;
+        allow create: if isVerifiedOwner(uid)
+          && isValidId(uid)
+          && docId == 'current'
+          && isValidLeaveAllowance(incoming(), uid)
+          && incoming().updatedAt == request.time;
+        allow update: if isVerifiedOwner(uid)
+          && isValidId(uid)
+          && docId == 'current'
+          && isValidLeaveAllowance(incoming(), uid)
+          && incoming().ownerId == existing().ownerId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'unit', 'annualAllowance', 'carriedOver',
+            'leaveYearStartMonth', 'leaveYearStartDay', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(uid) && isValidId(uid) && docId == 'current';
+      }
+
+      // -----------------------------------------------------------------------
+      // TIER A (STRICTLY PRIVATE — OWNER ONLY): OVERTIME LOGS
+      // -----------------------------------------------------------------------
+      match /overtimeLogs/{logId} {
+        allow get: if isOwner(uid) && isValidId(uid) && isValidId(logId);
+        allow list: if isOwner(uid) && isValidId(uid) && existing().ownerId == uid;
+        allow create: if isVerifiedOwner(uid)
+          && isValidId(uid)
+          && isValidId(logId)
+          && isValidOvertimeLog(incoming(), uid)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isVerifiedOwner(uid)
+          && isValidId(uid)
+          && isValidId(logId)
+          && isValidOvertimeLog(incoming(), uid)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'date', 'label', 'startTime', 'endTime',
+            'minutes', 'multiplier', 'compensation', 'note', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(uid) && isValidId(uid) && isValidId(logId);
       }
     }
 

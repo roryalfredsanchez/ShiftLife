@@ -19,9 +19,11 @@ import type {
   DayOverride,
   DayOverrideType,
   ManualShift,
+  PartnerAvailability,
   PartnerShift,
   ResolvedRotaDay,
   RotaConfig,
+  RotaPattern,
   ShiftColor,
   ShiftType,
 } from '../types';
@@ -42,23 +44,37 @@ import {
   indexManualShiftsByDate,
   indexOverrides,
   indexShiftTypes,
+  resolveEffectivePatternForDate,
   resolveRotaDay,
 } from '../utils/rotaEngine';
 import {
+  computeSwapTogetherImpact,
+  extractAvailabilityBuffers,
   formatUtcInHomeDateTime,
   formatUtcInHomeTimeHHMM,
   parseUtcOrLocalTimestamp,
 } from '../utils/togetherEngine';
 import { getShiftColorStyle, SHIFT_COLORS } from '../utils/shiftColors';
+import { SwapImpactPreviewCard } from './SwapImpactPreviewCard';
 
 interface Props {
   uid: string;
   shiftTypes: ShiftType[];
   rotaConfig: RotaConfig | null;
+  rotaPatterns: RotaPattern[];
   dayOverrides: DayOverride[];
   manualShifts: ManualShift[];
   myPartnerShifts?: PartnerShift[];
   homeTimeZone?: string;
+  hasPartner?: boolean;
+  partnerDisplayName?: string | null;
+  myAvailability?: PartnerAvailability | null;
+  partnerAvailability?: PartnerAvailability | null;
+  partnerRotaConfig?: RotaConfig | null;
+  partnerRotaPatterns?: RotaPattern[];
+  partnerShiftTypes?: ShiftType[];
+  partnerManualShifts?: ManualShift[];
+  partnerShifts?: PartnerShift[];
   isOnline: boolean;
   initialSelectedDate: string | null;
   onClearInitialSelectedDate: () => void;
@@ -118,10 +134,20 @@ export const ShiftCalendarView: React.FC<Props> = ({
   uid,
   shiftTypes,
   rotaConfig,
+  rotaPatterns,
   dayOverrides,
   manualShifts,
   myPartnerShifts = [],
   homeTimeZone,
+  hasPartner = false,
+  partnerDisplayName = null,
+  myAvailability = null,
+  partnerAvailability = null,
+  partnerRotaConfig = null,
+  partnerRotaPatterns = [],
+  partnerShiftTypes = [],
+  partnerManualShifts = [],
+  partnerShifts = [],
   isOnline,
   initialSelectedDate,
   onClearInitialSelectedDate,
@@ -129,6 +155,7 @@ export const ShiftCalendarView: React.FC<Props> = ({
   onOpenRosterImport,
 }) => {
   const timeZone = homeTimeZone || rotaConfig?.timeZone || DEFAULT_TIME_ZONE;
+  const hasAnyPattern = Boolean(rotaConfig) || rotaPatterns.length > 0;
   const todayIso = useMemo(() => getIsoDateInTimeZone(Date.now(), timeZone), [timeZone]);
   const [todayYear, todayMonth] = useMemo(() => {
     const [y, m] = todayIso.split('-').map(Number);
@@ -222,11 +249,11 @@ export const ShiftCalendarView: React.FC<Props> = ({
 
     for (let d = 1; d <= daysInMonth; d++) {
       const iso = `${year}-${String(month).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-      days.push(resolveRotaDay(iso, rotaConfig, typesMap, overridesMap, manualMap));
+      days.push(resolveRotaDay(iso, rotaConfig, typesMap, overridesMap, manualMap, rotaPatterns));
     }
 
     return { leadingBlanks, days };
-  }, [activeMonth, rotaConfig, typesMap, overridesMap, manualMap]);
+  }, [activeMonth, rotaConfig, typesMap, overridesMap, manualMap, rotaPatterns]);
 
   const monthStats = useMemo(() => {
     let shiftCount = 0;
@@ -257,8 +284,18 @@ export const ShiftCalendarView: React.FC<Props> = ({
 
   const selectedDay = useMemo(() => {
     if (!selectedDate) return null;
-    return resolveRotaDay(selectedDate, rotaConfig, typesMap, overridesMap, manualMap);
-  }, [selectedDate, rotaConfig, typesMap, overridesMap, manualMap]);
+    return resolveRotaDay(selectedDate, rotaConfig, typesMap, overridesMap, manualMap, rotaPatterns);
+  }, [selectedDate, rotaConfig, typesMap, overridesMap, manualMap, rotaPatterns]);
+
+  const activePatternForSelectedDate = useMemo(() => {
+    if (!selectedDate) return null;
+    return resolveEffectivePatternForDate(selectedDate, rotaConfig, rotaPatterns);
+  }, [selectedDate, rotaConfig, rotaPatterns]);
+
+  const activePatternForMonth = useMemo(() => {
+    const midIso = `${activeMonth.year}-${String(activeMonth.month).padStart(2, '0')}-15`;
+    return resolveEffectivePatternForDate(midIso, rotaConfig, rotaPatterns);
+  }, [activeMonth, rotaConfig, rotaPatterns]);
 
   useEffect(() => {
     if (!selectedDate) return;
@@ -283,7 +320,7 @@ export const ShiftCalendarView: React.FC<Props> = ({
       setOvBreakMins(existingOv.unpaidBreakMinutes);
       setOvNote(existingOv.note);
     } else {
-      setOvType(rotaConfig ? 'swap' : 'annual_leave');
+      setOvType(hasAnyPattern ? 'swap' : 'annual_leave');
       setOvShiftTypeId(firstWorking?.id || '');
       setOvCustomLabel('');
       setOvStartTime(firstWorking?.startTime || '08:00');
@@ -292,7 +329,7 @@ export const ShiftCalendarView: React.FC<Props> = ({
       setOvNote('');
     }
     setSheetTab('manual');
-  }, [selectedDate, overridesMap, workingTemplates, rotaConfig]);
+  }, [selectedDate, overridesMap, workingTemplates, hasAnyPattern]);
 
   const startEditingManual = (ms: ManualShift) => {
     setEditingManualId(ms.id);
@@ -331,7 +368,8 @@ export const ShiftCalendarView: React.FC<Props> = ({
       shiftTypes,
       dayOverrides,
       manualShifts,
-      editingManualId ?? undefined
+      editingManualId ?? undefined,
+      rotaPatterns
     );
   }, [
     selectedDate,
@@ -342,6 +380,7 @@ export const ShiftCalendarView: React.FC<Props> = ({
     msBreakMins,
     msColor,
     rotaConfig,
+    rotaPatterns,
     shiftTypes,
     dayOverrides,
     manualShifts,
@@ -399,6 +438,87 @@ export const ShiftCalendarView: React.FC<Props> = ({
     }
   }, [selectedDate, ovType, ovShiftTypeId, typesMap, ovStartTime, ovEndTime, ovBreakMins, timeZone]);
 
+  const myBuffers = useMemo(() => extractAvailabilityBuffers(myAvailability), [myAvailability]);
+  const partnerBuffers = useMemo(
+    () => extractAvailabilityBuffers(partnerAvailability),
+    [partnerAvailability]
+  );
+
+  // Live in-memory swap impact preview on time together (saves NOTHING until user clicks Save swap)
+  const swapTogetherImpact = useMemo(() => {
+    if (!hasPartner || !selectedDate || sheetTab !== 'override' || ovType !== 'swap') {
+      return null;
+    }
+    const isSwappedToOff = Boolean(ovShiftTypeId && typesMap[ovShiftTypeId]?.isOff);
+    if (!isSwappedToOff && (!ovStartTime || !ovEndTime)) {
+      return null;
+    }
+    const candidateOverride: DayOverride = {
+      id: selectedDate,
+      ownerId: uid,
+      date: selectedDate,
+      overrideType: 'swap',
+      shiftTypeId: ovShiftTypeId,
+      customLabel: ovCustomLabel.trim(),
+      startTime: isSwappedToOff ? '' : ovStartTime,
+      endTime: isSwappedToOff ? '' : ovEndTime,
+      unpaidBreakMinutes: isSwappedToOff ? 0 : ovBreakMins,
+      note: ovNote.trim(),
+    };
+    return computeSwapTogetherImpact({
+      nowMs: Date.now(),
+      homeTimeZone: timeZone,
+      mySchedule: {
+        rotaConfig,
+        rotaPatterns,
+        shiftTypes,
+        dayOverrides,
+        manualShifts,
+        partnerShifts: myPartnerShifts,
+        buffers: myBuffers,
+        homeTimeZone: timeZone,
+      },
+      partnerSchedule: {
+        rotaConfig: partnerRotaConfig,
+        rotaPatterns: partnerRotaPatterns,
+        shiftTypes: partnerShiftTypes,
+        manualShifts: partnerManualShifts,
+        partnerShifts,
+        buffers: partnerBuffers,
+        homeTimeZone: partnerAvailability?.homeTimeZone || partnerRotaConfig?.timeZone || timeZone,
+      },
+      changes: [{ date: selectedDate, override: candidateOverride }],
+    });
+  }, [
+    hasPartner,
+    selectedDate,
+    sheetTab,
+    ovType,
+    ovShiftTypeId,
+    typesMap,
+    ovStartTime,
+    ovEndTime,
+    ovBreakMins,
+    ovCustomLabel,
+    ovNote,
+    uid,
+    timeZone,
+    rotaConfig,
+    rotaPatterns,
+    shiftTypes,
+    dayOverrides,
+    manualShifts,
+    myPartnerShifts,
+    myBuffers,
+    partnerRotaConfig,
+    partnerRotaPatterns,
+    partnerShiftTypes,
+    partnerManualShifts,
+    partnerShifts,
+    partnerBuffers,
+    partnerAvailability?.homeTimeZone,
+  ]);
+
   const handleSaveOverride = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedDate || !isOnline) return;
@@ -448,7 +568,7 @@ export const ShiftCalendarView: React.FC<Props> = ({
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
         <div>
           <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            {rotaConfig ? `${rotaConfig.patternName} · ` : 'Flexible schedule · '}
+            {activePatternForMonth ? `${activePatternForMonth.patternName} · ` : 'Flexible schedule · '}
             {timeZone}
           </p>
           <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-900 dark:text-slate-50 mt-0.5">
@@ -715,9 +835,9 @@ export const ShiftCalendarView: React.FC<Props> = ({
                       <p
                         className={`text-[10px] sm:text-xs font-semibold truncate leading-tight ${style.codeText}`}
                       >
-                        {day.isLeave ? day.label : rotaConfig ? day.label : ''}
+                        {day.isLeave ? day.label : hasAnyPattern ? day.label : ''}
                       </p>
-                      {!rotaConfig && !day.isLeave && (
+                      {!hasAnyPattern && !day.isLeave && (
                         <p className="hidden sm:block text-[10px] text-slate-400 dark:text-slate-500 truncate">
                           Tap to add
                         </p>
@@ -765,14 +885,14 @@ export const ShiftCalendarView: React.FC<Props> = ({
                 <h2 className="text-lg font-bold text-slate-900 dark:text-slate-50">
                   {formatFullDate(selectedDate)}
                 </h2>
-                {rotaConfig && (
+                {activePatternForSelectedDate && (
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    Repeating pattern:{' '}
+                    {activePatternForSelectedDate.patternName}:{' '}
                     <strong className="text-slate-700 dark:text-slate-200">
                       {selectedDay.baseShiftLabel || 'None'}
                     </strong>
                     {selectedDay.cycleIndex !== null
-                      ? ` (Day ${selectedDay.cycleIndex + 1} of ${rotaConfig.cycleDays.length})`
+                      ? ` (Day ${selectedDay.cycleIndex + 1} of ${activePatternForSelectedDate.cycleDays.length})`
                       : ''}
                   </p>
                 )}
@@ -1316,6 +1436,16 @@ export const ShiftCalendarView: React.FC<Props> = ({
                   />
                 </div>
 
+                {ovType === 'swap' && (
+                  <SwapImpactPreviewCard
+                    impact={swapTogetherImpact}
+                    partnerDisplayName={partnerDisplayName}
+                    hasPartner={hasPartner}
+                    swappedDates={selectedDate ? [selectedDate] : []}
+                    compact
+                  />
+                )}
+
                 <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
                   <Lock className="w-3.5 h-3.5 text-amber-500 shrink-0" />
                   <span>
@@ -1350,7 +1480,11 @@ export const ShiftCalendarView: React.FC<Props> = ({
                     disabled={savingOv || !isOnline}
                     className="min-h-[44px] px-5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-sm font-bold cursor-pointer disabled:opacity-50"
                   >
-                    {savingOv ? 'Saving...' : 'Save override'}
+                    {savingOv
+                      ? 'Saving...'
+                      : ovType === 'swap'
+                        ? 'Save swap'
+                        : 'Save override'}
                   </button>
                 </div>
               </form>

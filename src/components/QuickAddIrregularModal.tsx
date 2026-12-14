@@ -16,6 +16,7 @@ import type {
   DayOverride,
   ManualShift,
   RotaConfig,
+  RotaPattern,
   ShiftColor,
   ShiftType,
 } from '../types';
@@ -34,6 +35,7 @@ interface Props {
   uid: string;
   shiftTypes: ShiftType[];
   rotaConfig: RotaConfig | null;
+  rotaPatterns?: RotaPattern[];
   dayOverrides: DayOverride[];
   manualShifts: ManualShift[];
   isOnline: boolean;
@@ -58,6 +60,7 @@ export const QuickAddIrregularModal: React.FC<Props> = ({
   uid,
   shiftTypes,
   rotaConfig,
+  rotaPatterns = [],
   dayOverrides,
   manualShifts,
   isOnline,
@@ -184,7 +187,9 @@ export const QuickAddIrregularModal: React.FC<Props> = ({
         rotaConfig,
         shiftTypes,
         dayOverrides,
-        manualShifts
+        manualShifts,
+        undefined,
+        rotaPatterns
       );
       for (const c of clashes) {
         found.push({
@@ -195,7 +200,7 @@ export const QuickAddIrregularModal: React.FC<Props> = ({
       }
     }
     return found;
-  }, [candidateItems, rotaConfig, shiftTypes, dayOverrides, manualShifts]);
+  }, [candidateItems, rotaConfig, shiftTypes, dayOverrides, manualShifts, rotaPatterns]);
 
   const handleAddRow = (sameDateAsLast = false) => {
     const last = rows[rows.length - 1];

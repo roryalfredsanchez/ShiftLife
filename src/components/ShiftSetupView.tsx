@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  CalendarRange,
   Check,
   Clock,
   Moon,
@@ -11,9 +12,17 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import type { DayOverride, ManualShift, RotaConfig, ShiftColor, ShiftType } from '../types';
+import type {
+  DayOverride,
+  ManualShift,
+  RotaConfig,
+  RotaPattern,
+  ShiftColor,
+  ShiftType,
+} from '../types';
 import {
   deleteRotaConfig,
+  deleteRotaPattern,
   deleteShiftType,
   saveRotaConfig,
   saveShiftType,
@@ -22,6 +31,7 @@ import {
   computeWallClockShiftMetrics,
   DEFAULT_TIME_ZONE,
   detectPatternClashesWithManualShifts,
+  detectPatternOverlaps,
   formatMinutesAsHours,
   generateRotaRange,
   getIsoDateInTimeZone,
@@ -32,12 +42,14 @@ interface Props {
   uid: string;
   shiftTypes: ShiftType[];
   rotaConfig: RotaConfig | null;
+  rotaPatterns: RotaPattern[];
   dayOverrides: DayOverride[];
   manualShifts: ManualShift[];
   isOnline: boolean;
   onPatternSaved?: () => void;
   onInspectDate?: (dateIso: string) => void;
   onOpenPatternBuilder: () => void;
+  onEditPattern: (pattern: RotaPattern) => void;
   onOpenRosterImport: (tab?: 'screenshot' | 'ics' | 'codes') => void;
 }
 
@@ -55,16 +67,29 @@ const TIME_ZONES = [
   { value: 'UTC', label: 'UTC (No DST)' },
 ];
 
+function formatPatternDate(iso: string): string {
+  const [y, m, d] = iso.split('-').map(Number);
+  if (!y || !m || !d) return iso;
+  return new Intl.DateTimeFormat('en-GB', {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'UTC',
+  }).format(new Date(Date.UTC(y, m - 1, d)));
+}
+
 export const ShiftSetupView: React.FC<Props> = ({
   uid,
   shiftTypes,
   rotaConfig,
+  rotaPatterns,
   dayOverrides,
   manualShifts,
   isOnline,
   onPatternSaved,
   onInspectDate,
   onOpenPatternBuilder,
+  onEditPattern,
   onOpenRosterImport,
 }) => {
   // Shift Type editor state
@@ -79,7 +104,11 @@ export const ShiftSetupView: React.FC<Props> = ({
   const [savingType, setSavingType] = useState(false);
   const [typeError, setTypeError] = useState<string | null>(null);
 
-  // Active Repeating Pattern fine-tuning state (never defaults to any single pattern)
+  // Dated patterns delete state
+  const [confirmDeletePatternId, setConfirmDeletePatternId] = useState<string | null>(null);
+  const [deletingPatternId, setDeletingPatternId] = useState<string | null>(null);
+
+  // Legacy single-pattern fine-tuning state (used only when 0 dated rotaPatterns exist)
   const [patternName, setPatternName] = useState(rotaConfig?.patternName || '');
   const [cycleStartDate, setCycleStartDate] = useState(
     rotaConfig?.cycleStartDate || getIsoDateInTimeZone(Date.now(), DEFAULT_TIME_ZONE)
@@ -91,6 +120,18 @@ export const ShiftSetupView: React.FC<Props> = ({
   const [confirmRemovePattern, setConfirmRemovePattern] = useState(false);
   const [patternSavedBanner, setPatternSavedBanner] = useState<string | null>(null);
   const [patternError, setPatternError] = useState<string | null>(null);
+
+  const todayIso = getIsoDateInTimeZone(Date.now(), timeZone || DEFAULT_TIME_ZONE);
+
+  const sortedPatterns = useMemo(
+    () =>
+      [...rotaPatterns].sort(
+        (a, b) => a.effectiveFrom.localeCompare(b.effectiveFrom) || a.id.localeCompare(b.id)
+      ),
+    [rotaPatterns]
+  );
+
+  const patternOverlaps = useMemo(() => detectPatternOverlaps(sortedPatterns), [sortedPatterns]);
 
   useEffect(() => {
     if (!rotaConfig) {
@@ -285,6 +326,30 @@ export const ShiftSetupView: React.FC<Props> = ({
       setPatternError(err instanceof Error ? err.message : 'Unable to remove pattern.');
     } finally {
       setRemovingPattern(false);
+    }
+  };
+
+  const handleDeleteDatedPattern = async (pattern: RotaPattern) => {
+    if (!isOnline) return;
+    setDeletingPatternId(pattern.id);
+    setPatternError(null);
+    try {
+      await deleteRotaPattern(uid, pattern.id);
+      // If deleting the last saved pattern, also clear legacy rotaConfig/active so the calendar reflects removal
+      if (sortedPatterns.length <= 1 && rotaConfig) {
+        await deleteRotaConfig(uid);
+      }
+      setConfirmDeletePatternId(null);
+      setPatternSavedBanner(
+        manualShifts.length > 0
+          ? `"${pattern.patternName}" removed. Your ${manualShifts.length} manual shifts were kept intact.`
+          : `"${pattern.patternName}" removed.`
+      );
+      setTimeout(() => setPatternSavedBanner(null), 5000);
+    } catch (err) {
+      setPatternError(err instanceof Error ? err.message : 'Unable to delete pattern.');
+    } finally {
+      setDeletingPatternId(null);
     }
   };
 
@@ -633,20 +698,17 @@ export const ShiftSetupView: React.FC<Props> = ({
         </form>
       </section>
 
-      {/* SECTION 2: REPEATING PATTERN (OPTIONAL) */}
-      <form
-        onSubmit={(e) => void handleSavePattern(e)}
-        className="rounded-3xl border border-slate-200/80 dark:border-white/[0.08] bg-white dark:bg-[#111726] p-5 sm:p-6 space-y-6"
-      >
+      {/* SECTION 2: MULTIPLE DATED ROTA PATTERNS (OPTIONAL) */}
+      <section className="rounded-3xl border border-slate-200/80 dark:border-white/[0.08] bg-white dark:bg-[#111B2E] p-5 sm:p-6 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
-            <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-slate-50 flex items-center gap-2">
-              <Repeat className="w-4 h-4 text-amber-500" />
-              <span>Repeating pattern (optional)</span>
+            <h2 className="text-base sm:text-lg font-semibold text-slate-900 dark:text-slate-50 flex items-center gap-2">
+              <CalendarRange className="w-4 h-4 text-amber-500" />
+              <span>Saved rota patterns</span>
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Leave off if your shifts vary. Changing or regenerating a pattern never deletes your
-              manual entries.
+              Save multiple patterns with start and end dates when your rota changes. Manual shifts
+              are never deleted.
             </p>
           </div>
 
@@ -654,34 +716,161 @@ export const ShiftSetupView: React.FC<Props> = ({
             type="button"
             disabled={!isOnline}
             onClick={onOpenPatternBuilder}
-            className="min-h-[42px] px-4 rounded-xl border border-slate-200 dark:border-white/[0.1] text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-white/[0.06] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 whitespace-nowrap shrink-0"
+            className="min-h-[44px] px-4 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40 whitespace-nowrap shrink-0"
           >
-            <Repeat className="w-3.5 h-3.5 text-amber-500" />
-            <span>{rotaConfig ? 'Choose another preset' : 'Set up a repeating pattern'}</span>
+            <Plus className="w-4 h-4" />
+            <span>
+              {sortedPatterns.length > 0 ? 'Add rota pattern' : 'Set up a repeating pattern'}
+            </span>
           </button>
         </div>
 
-        {!rotaConfig && cycleDays.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-slate-300 dark:border-white/[0.12] p-6 text-center space-y-3">
+        {patternOverlaps.length > 0 && (
+          <div
+            role="alert"
+            className="rounded-2xl border border-amber-500/35 bg-amber-500/10 p-3.5 flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200"
+          >
+            <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-semibold">Overlapping pattern dates</p>
+              <p className="mt-0.5 text-amber-800 dark:text-amber-300">
+                {patternOverlaps[0].patternA.patternName} and{' '}
+                {patternOverlaps[0].patternB.patternName} overlap from{' '}
+                <span className="font-mono-tabular">
+                  {formatPatternDate(patternOverlaps[0].overlapStart)}
+                </span>
+                . The pattern with the later start date takes priority — edit the earlier pattern to
+                set an end date.
+              </p>
+            </div>
+          </div>
+        )}
+
+        {sortedPatterns.length > 0 ? (
+          <div className="divide-y divide-slate-100 dark:divide-white/[0.06]">
+            {sortedPatterns.map((pat) => {
+              const isEnded = Boolean(pat.effectiveTo && pat.effectiveTo < todayIso);
+              const isUpcoming = pat.effectiveFrom > todayIso;
+              const statusLabel = isEnded ? 'Ended' : isUpcoming ? 'Upcoming' : 'Active now';
+              const statusColor = isEnded
+                ? 'text-slate-400 dark:text-slate-500'
+                : isUpcoming
+                  ? 'text-amber-600 dark:text-amber-400'
+                  : 'text-teal-600 dark:text-teal-400';
+
+              return (
+                <div
+                  key={pat.id}
+                  className="py-4 first:pt-1 last:pb-1 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                >
+                  <div className="space-y-1.5 min-w-0">
+                    <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+                      <h3 className="text-sm sm:text-base font-semibold text-slate-900 dark:text-slate-50 truncate">
+                        {pat.patternName}
+                      </h3>
+                      <span className={`text-xs font-medium ${statusColor}`}>{statusLabel}</span>
+                    </div>
+                    <p className="text-xs font-mono-tabular text-slate-500 dark:text-slate-400">
+                      {pat.effectiveTo
+                        ? `${formatPatternDate(pat.effectiveFrom)} – ${formatPatternDate(pat.effectiveTo)}`
+                        : `From ${formatPatternDate(pat.effectiveFrom)} · Ongoing`}{' '}
+                      · {pat.cycleDays.length}-day cycle · {pat.timeZone}
+                    </p>
+                    <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                      {pat.cycleDays.slice(0, 14).map((tid, i) => {
+                        const st = shiftTypesById[tid];
+                        const style = getShiftColorStyle(st?.color ?? 'slate');
+                        return (
+                          <span
+                            key={i}
+                            title={st?.name || 'Shift'}
+                            className={`px-1.5 py-0.5 rounded-md border text-[10px] font-mono-tabular font-semibold ${style.cellBg} ${style.cellBorder} ${style.codeText}`}
+                          >
+                            {st?.code || '—'}
+                          </span>
+                        );
+                      })}
+                      {pat.cycleDays.length > 14 && (
+                        <span className="text-[11px] text-slate-400 pl-1">
+                          +{pat.cycleDays.length - 14} more
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {confirmDeletePatternId === pat.id ? (
+                      <div className="flex items-center gap-1.5 text-xs">
+                        <button
+                          type="button"
+                          disabled={deletingPatternId === pat.id}
+                          onClick={() => void handleDeleteDatedPattern(pat)}
+                          className="min-h-[38px] px-3 rounded-xl bg-rose-600 text-white font-semibold cursor-pointer"
+                        >
+                          {deletingPatternId === pat.id ? 'Deleting...' : 'Delete'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeletePatternId(null)}
+                          className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-white/[0.1] text-slate-600 dark:text-slate-300 cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          disabled={!isOnline}
+                          onClick={() => onEditPattern(pat)}
+                          className="min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-white/[0.1] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/[0.06] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                          <span>Edit</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!isOnline}
+                          onClick={() => setConfirmDeletePatternId(pat.id)}
+                          aria-label={`Delete ${pat.patternName}`}
+                          className="min-h-[42px] min-w-[42px] flex items-center justify-center rounded-xl text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer disabled:opacity-40"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : !rotaConfig && cycleDays.length === 0 ? (
+          <div className="rounded-2xl border border-dashed border-slate-300 dark:border-white/[0.12] p-6 text-center space-y-2.5">
             <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
-              No repeating pattern active
+              No repeating pattern saved
             </p>
             <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-              You can keep adding shifts day by day on the Calendar, or set up a repeating cycle
-              (4 on 4 off, 6 on 3 off, 5 on 2 off, 2-2-3, or custom).
+              Add shifts day by day on the Calendar, or add one or more dated repeating patterns
+              with start and end dates.
             </p>
-            <button
-              type="button"
-              disabled={!isOnline}
-              onClick={onOpenPatternBuilder}
-              className="min-h-[44px] px-5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-sm font-bold inline-flex items-center gap-2 cursor-pointer disabled:opacity-40"
-            >
-              <Repeat className="w-4 h-4" />
-              <span>Set up a repeating pattern</span>
-            </button>
           </div>
         ) : (
-          <>
+          /* Legacy single rotaConfig editor (seamless transition to dated patterns) */
+          <form onSubmit={(e) => void handleSavePattern(e)} className="space-y-6">
+            <div className="rounded-2xl border border-teal-500/25 bg-teal-500/5 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <p className="text-xs text-slate-600 dark:text-slate-300">
+                Using a single ongoing pattern. Add an end date or schedule a future rota change at
+                any time.
+              </p>
+              <button
+                type="button"
+                disabled={!isOnline}
+                onClick={onOpenPatternBuilder}
+                className="min-h-[38px] px-3 rounded-xl border border-teal-500/40 text-xs font-medium text-teal-700 dark:text-teal-300 hover:bg-teal-500/10 cursor-pointer shrink-0"
+              >
+                Add new dated pattern
+              </button>
+            </div>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
               <div>
                 <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
@@ -921,9 +1110,20 @@ export const ShiftSetupView: React.FC<Props> = ({
                 </span>
               </button>
             </div>
-          </>
+          </form>
         )}
-      </form>
+
+        {sortedPatterns.length > 0 && patternSavedBanner && (
+          <p className="text-xs font-medium text-teal-600 dark:text-teal-400">
+            {patternSavedBanner}
+          </p>
+        )}
+        {sortedPatterns.length > 0 && patternError && (
+          <p className="text-xs text-rose-600 dark:text-rose-400" role="alert">
+            {patternError}
+          </p>
+        )}
+      </section>
     </div>
   );
 };

@@ -16,6 +16,7 @@ import type {
   PartnerShift,
   Partnership,
   RotaConfig,
+  RotaPattern,
   ShiftType,
 } from '../types';
 import {
@@ -40,6 +41,7 @@ interface Props {
   myAvailability: PartnerAvailability | null;
   shiftTypes: ShiftType[];
   rotaConfig: RotaConfig | null;
+  rotaPatterns: RotaPattern[];
   dayOverrides: DayOverride[];
   manualShifts: ManualShift[];
   myPartnerShifts: PartnerShift[];
@@ -48,6 +50,7 @@ interface Props {
   partnerAvailability: PartnerAvailability | null;
   partnerShiftTypes: ShiftType[];
   partnerRotaConfig: RotaConfig | null;
+  partnerRotaPatterns: RotaPattern[];
   partnerManualShifts: ManualShift[];
   partnerShifts: PartnerShift[];
   isOnline: boolean;
@@ -85,6 +88,7 @@ export const DashboardView: React.FC<Props> = ({
   myAvailability,
   shiftTypes,
   rotaConfig,
+  rotaPatterns,
   dayOverrides,
   manualShifts,
   myPartnerShifts,
@@ -93,6 +97,7 @@ export const DashboardView: React.FC<Props> = ({
   partnerAvailability,
   partnerShiftTypes,
   partnerRotaConfig,
+  partnerRotaPatterns,
   partnerManualShifts,
   partnerShifts,
   isOnline,
@@ -113,8 +118,16 @@ export const DashboardView: React.FC<Props> = ({
   }, []);
 
   const summary = useMemo(
-    () => computeDashboardSummary(nowMs, rotaConfig, shiftTypes, dayOverrides, manualShifts),
-    [nowMs, rotaConfig, shiftTypes, dayOverrides, manualShifts]
+    () =>
+      computeDashboardSummary(
+        nowMs,
+        rotaConfig,
+        shiftTypes,
+        dayOverrides,
+        manualShifts,
+        rotaPatterns
+      ),
+    [nowMs, rotaConfig, shiftTypes, dayOverrides, manualShifts, rotaPatterns]
   );
 
   const partnerFirstName = useMemo(
@@ -123,7 +136,9 @@ export const DashboardView: React.FC<Props> = ({
   );
 
   const partnerHasSchedule = Boolean(
-    (partnerRotaConfig && partnerRotaConfig.cycleDays.length > 0 && partnerShiftTypes.length > 0) ||
+    ((partnerRotaConfig && partnerRotaConfig.cycleDays.length > 0) ||
+      partnerRotaPatterns.length > 0) &&
+      partnerShiftTypes.length > 0 ||
       partnerManualShifts.length > 0 ||
       partnerShifts.length > 0
   );
@@ -142,6 +157,7 @@ export const DashboardView: React.FC<Props> = ({
       homeTimeZone: homeTz,
       mySchedule: {
         rotaConfig,
+        rotaPatterns,
         shiftTypes,
         dayOverrides,
         manualShifts,
@@ -151,6 +167,7 @@ export const DashboardView: React.FC<Props> = ({
       },
       partnerSchedule: {
         rotaConfig: partnerRotaConfig,
+        rotaPatterns: partnerRotaPatterns,
         shiftTypes: partnerShiftTypes,
         manualShifts: partnerManualShifts,
         partnerShifts,
@@ -165,12 +182,14 @@ export const DashboardView: React.FC<Props> = ({
     nowMs,
     homeTz,
     rotaConfig,
+    rotaPatterns,
     shiftTypes,
     dayOverrides,
     manualShifts,
     myPartnerShifts,
     myBuffers,
     partnerRotaConfig,
+    partnerRotaPatterns,
     partnerShiftTypes,
     partnerManualShifts,
     partnerShifts,
@@ -186,6 +205,7 @@ export const DashboardView: React.FC<Props> = ({
         nowMs,
         timeZone: homeTz,
         myRotaConfig: rotaConfig,
+        myRotaPatterns: rotaPatterns,
         myShiftTypes: shiftTypes,
         myDayOverrides: dayOverrides,
         myManualShifts: manualShifts,
@@ -200,6 +220,7 @@ export const DashboardView: React.FC<Props> = ({
           : null,
         hasPartner: Boolean(partnership),
         partnerRotaConfig,
+        partnerRotaPatterns,
         partnerShiftTypes,
         partnerManualShifts,
         partnerShifts,
@@ -209,6 +230,7 @@ export const DashboardView: React.FC<Props> = ({
       nowMs,
       homeTz,
       rotaConfig,
+      rotaPatterns,
       shiftTypes,
       dayOverrides,
       manualShifts,
@@ -217,6 +239,7 @@ export const DashboardView: React.FC<Props> = ({
       highlightShift,
       partnership,
       partnerRotaConfig,
+      partnerRotaPatterns,
       partnerShiftTypes,
       partnerManualShifts,
       partnerShifts,
@@ -233,12 +256,14 @@ export const DashboardView: React.FC<Props> = ({
         dayOverrides,
         manualShifts,
         3,
-        60
+        60,
+        rotaPatterns
       ),
-    [nowMs, rotaConfig, shiftTypes, dayOverrides, manualShifts]
+    [nowMs, rotaConfig, shiftTypes, dayOverrides, manualShifts, rotaPatterns]
   );
 
-  const hasAnySchedule = summary.hasAnySchedule || myPartnerShifts.length > 0;
+  const hasAnySchedule =
+    summary.hasAnySchedule || rotaPatterns.length > 0 || myPartnerShifts.length > 0;
 
   const nextCrewDuty = useMemo(() => {
     const upcoming = myPartnerShifts

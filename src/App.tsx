@@ -10,6 +10,7 @@ import {
 } from 'firebase/firestore';
 import {
   CalendarDays,
+  Clock,
   Home,
   LogOut,
   Moon,
@@ -22,14 +23,17 @@ import { auth, db, handleFirestoreError, OperationType } from './firebase';
 import { ensureUserInitialized } from './services/firestoreService';
 import type {
   DayOverride,
+  LeaveAllowanceConfig,
   ManualShift,
   NavSection,
+  OvertimeLog,
   PartnerAvailability,
   PartnerInvite,
   PartnerShift,
   Partnership,
   RosterCode,
   RotaConfig,
+  RotaPattern,
   SharedEvent,
   ShiftType,
   ThemePreference,
@@ -38,6 +42,7 @@ import type {
 import { SignInScreen } from './components/SignInScreen';
 import { DashboardView } from './components/DashboardView';
 import { ShiftCalendarView } from './components/ShiftCalendarView';
+import { HoursAndLeaveView } from './components/HoursAndLeaveView';
 import { ShiftSetupView } from './components/ShiftSetupView';
 import { TogetherView } from './components/TogetherView';
 import { AccountModal } from './components/AccountModal';
@@ -61,6 +66,7 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: 'dashboard', label: 'Home', shortLabel: 'Home', icon: Home },
   { id: 'calendar', label: 'Calendar', shortLabel: 'Calendar', icon: CalendarDays },
+  { id: 'hours', label: 'Hours', shortLabel: 'Hours', icon: Clock },
   { id: 'setup', label: 'Setup', shortLabel: 'Setup', icon: SlidersHorizontal },
   { id: 'together', label: 'Together', shortLabel: 'Together', icon: Users },
 ];
@@ -86,6 +92,7 @@ export default function App() {
   const [calendarJumpDate, setCalendarJumpDate] = useState<string | null>(null);
   const [showAccountModal, setShowAccountModal] = useState(false);
   const [showPatternBuilder, setShowPatternBuilder] = useState(false);
+  const [editingPattern, setEditingPattern] = useState<RotaPattern | null>(null);
   const [quickAddState, setQuickAddState] = useState<{ open: boolean; initialDate?: string }>({
     open: false,
   });
@@ -115,12 +122,17 @@ export default function App() {
   const [rotaConfig, setRotaConfig] = useState<RotaConfig | null>(
     () => offlineSnapshot?.rotaConfig ?? null
   );
+  const [rotaPatterns, setRotaPatterns] = useState<RotaPattern[]>(
+    () => offlineSnapshot?.rotaPatterns ?? []
+  );
   const [dayOverrides, setDayOverrides] = useState<DayOverride[]>(
     () => offlineSnapshot?.dayOverrides ?? []
   );
   const [manualShifts, setManualShifts] = useState<ManualShift[]>(
     () => offlineSnapshot?.manualShifts ?? []
   );
+  const [leaveAllowance, setLeaveAllowance] = useState<LeaveAllowanceConfig | null>(null);
+  const [overtimeLogs, setOvertimeLogs] = useState<OvertimeLog[]>([]);
   const [offlineSavedAt, setOfflineSavedAt] = useState<string | null>(
     () => offlineSnapshot?.savedAt ?? null
   );
@@ -138,6 +150,7 @@ export default function App() {
   const [partnerAvailability, setPartnerAvailability] = useState<PartnerAvailability | null>(null);
   const [partnerShiftTypes, setPartnerShiftTypes] = useState<ShiftType[]>([]);
   const [partnerRotaConfig, setPartnerRotaConfig] = useState<RotaConfig | null>(null);
+  const [partnerRotaPatterns, setPartnerRotaPatterns] = useState<RotaPattern[]>([]);
   const [partnerManualShifts, setPartnerManualShifts] = useState<ManualShift[]>([]);
   const [partnerShifts, setPartnerShifts] = useState<PartnerShift[]>([]);
   const [partnerSharedEvents, setPartnerSharedEvents] = useState<SharedEvent[]>([]);
@@ -167,17 +180,21 @@ export default function App() {
     setPartnerAvailability(null);
     setPartnerShiftTypes([]);
     setPartnerRotaConfig(null);
+    setPartnerRotaPatterns([]);
     setPartnerManualShifts([]);
     setPartnerShifts([]);
     setPartnerSharedEvents([]);
     setShifts([]);
     setRosterCodes([]);
+    setLeaveAllowance(null);
+    setOvertimeLogs([]);
     setSharedEvents([]);
     setPrivateEventsCount(0);
     setMyInvites([]);
     setAcceptedInvites([]);
     setShowAccountModal(false);
     setShowPatternBuilder(false);
+    setEditingPattern(null);
     setQuickAddState({ open: false });
     setRosterImportModal({ open: false });
     setImportToast(null);
@@ -185,6 +202,7 @@ export default function App() {
       setOfflineSnapshot(null);
       setShiftTypes([]);
       setRotaConfig(null);
+      setRotaPatterns([]);
       setDayOverrides([]);
       setManualShifts([]);
       setOfflineSavedAt(null);
@@ -209,6 +227,7 @@ export default function App() {
           setOfflineSnapshot(cachedForUser);
           setShiftTypes(cachedForUser.shiftTypes);
           setRotaConfig(cachedForUser.rotaConfig);
+          setRotaPatterns(cachedForUser.rotaPatterns ?? []);
           setDayOverrides(cachedForUser.dayOverrides);
           setManualShifts(cachedForUser.manualShifts);
           setOfflineSavedAt(cachedForUser.savedAt);
@@ -303,6 +322,16 @@ export default function App() {
 
     unsubs.push(
       onSnapshot(
+        query(collection(db, `users/${uid}/rotaPatterns`), where('ownerId', '==', uid), limit(50)),
+        (snap) => {
+          setRotaPatterns(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as RotaPattern));
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/rotaPatterns`)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
         query(
           collection(db, `users/${uid}/dayOverrides`),
           where('ownerId', '==', uid),
@@ -326,6 +355,30 @@ export default function App() {
           setManualShifts(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as ManualShift));
         },
         (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/manualShifts`)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        doc(db, 'users', uid, 'leaveAllowance', 'current'),
+        (snap) => {
+          setLeaveAllowance(snap.exists() ? (snap.data() as LeaveAllowanceConfig) : null);
+        },
+        (err) => handleFirestoreError(err, OperationType.GET, `users/${uid}/leaveAllowance/current`)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(
+          collection(db, `users/${uid}/overtimeLogs`),
+          where('ownerId', '==', uid),
+          limit(500)
+        ),
+        (snap) => {
+          setOvertimeLogs(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as OvertimeLog));
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/overtimeLogs`)
       )
     );
 
@@ -436,6 +489,7 @@ export default function App() {
     if (
       shiftTypes.length === 0 &&
       !rotaConfig &&
+      rotaPatterns.length === 0 &&
       dayOverrides.length === 0 &&
       manualShifts.length === 0
     ) {
@@ -447,6 +501,7 @@ export default function App() {
       displayName,
       shiftTypes,
       rotaConfig,
+      rotaPatterns,
       dayOverrides,
       manualShifts,
     });
@@ -457,6 +512,7 @@ export default function App() {
     firebaseUser?.displayName,
     shiftTypes,
     rotaConfig,
+    rotaPatterns,
     dayOverrides,
     manualShifts,
   ]);
@@ -479,6 +535,7 @@ export default function App() {
       setPartnerAvailability(null);
       setPartnerShiftTypes([]);
       setPartnerRotaConfig(null);
+      setPartnerRotaPatterns([]);
       setPartnerManualShifts([]);
       setPartnerShifts([]);
       setPartnerSharedEvents([]);
@@ -518,6 +575,22 @@ export default function App() {
           setPartnerRotaConfig(snap.exists() ? (snap.data() as RotaConfig) : null);
         },
         () => setPartnerRotaConfig(null)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(
+          collection(db, `users/${partnerUid}/rotaPatterns`),
+          where('ownerId', '==', partnerUid),
+          limit(50)
+        ),
+        (snap) => {
+          setPartnerRotaPatterns(
+            snap.docs.map((d) => ({ id: d.id, ...d.data() }) as RotaPattern)
+          );
+        },
+        () => setPartnerRotaPatterns([])
       )
     );
 
@@ -604,7 +677,9 @@ export default function App() {
     !firebaseUser &&
     Boolean(
       offlineSnapshot &&
-        (offlineSnapshot.rotaConfig || offlineSnapshot.manualShifts.length > 0)
+        (offlineSnapshot.rotaConfig ||
+          (offlineSnapshot.rotaPatterns?.length ?? 0) > 0 ||
+          offlineSnapshot.manualShifts.length > 0)
     );
 
   const effectiveUid = uid ?? (offlineFallbackActive ? offlineSnapshot!.uid : null);
@@ -774,6 +849,7 @@ export default function App() {
               myAvailability={myAvailability}
               shiftTypes={shiftTypes}
               rotaConfig={rotaConfig}
+              rotaPatterns={rotaPatterns}
               dayOverrides={dayOverrides}
               manualShifts={manualShifts}
               myPartnerShifts={shifts}
@@ -782,6 +858,7 @@ export default function App() {
               partnerAvailability={partnerAvailability}
               partnerShiftTypes={partnerShiftTypes}
               partnerRotaConfig={partnerRotaConfig}
+              partnerRotaPatterns={partnerRotaPatterns}
               partnerManualShifts={partnerManualShifts}
               partnerShifts={partnerShifts}
               isOnline={isOnline && !offlineFallbackActive}
@@ -789,7 +866,10 @@ export default function App() {
               onNavigate={setSection}
               onInspectDate={handleInspectDate}
               onOpenQuickAdd={handleOpenQuickAdd}
-              onOpenPatternBuilder={() => setShowPatternBuilder(true)}
+              onOpenPatternBuilder={() => {
+                setEditingPattern(null);
+                setShowPatternBuilder(true);
+              }}
               onOpenRosterImport={handleOpenRosterImport}
             />
           )}
@@ -799,10 +879,20 @@ export default function App() {
               uid={effectiveUid}
               shiftTypes={shiftTypes}
               rotaConfig={rotaConfig}
+              rotaPatterns={rotaPatterns}
               dayOverrides={dayOverrides}
               manualShifts={manualShifts}
               myPartnerShifts={shifts}
               homeTimeZone={myAvailability?.homeTimeZone || rotaConfig?.timeZone}
+              hasPartner={Boolean(partnership)}
+              partnerDisplayName={partnerDisplayName}
+              myAvailability={myAvailability}
+              partnerAvailability={partnerAvailability}
+              partnerRotaConfig={partnerRotaConfig}
+              partnerRotaPatterns={partnerRotaPatterns}
+              partnerShiftTypes={partnerShiftTypes}
+              partnerManualShifts={partnerManualShifts}
+              partnerShifts={partnerShifts}
               isOnline={isOnline && !offlineFallbackActive}
               initialSelectedDate={calendarJumpDate}
               onClearInitialSelectedDate={() => setCalendarJumpDate(null)}
@@ -811,16 +901,40 @@ export default function App() {
             />
           )}
 
+          {section === 'hours' && (
+            <HoursAndLeaveView
+              uid={effectiveUid}
+              shiftTypes={shiftTypes}
+              rotaConfig={rotaConfig}
+              rotaPatterns={rotaPatterns}
+              dayOverrides={dayOverrides}
+              manualShifts={manualShifts}
+              partnerShifts={shifts}
+              leaveAllowance={leaveAllowance}
+              overtimeLogs={overtimeLogs}
+              isOnline={isOnline && !offlineFallbackActive}
+              onInspectDate={handleInspectDate}
+            />
+          )}
+
           {section === 'setup' && (
             <ShiftSetupView
               uid={effectiveUid}
               shiftTypes={shiftTypes}
               rotaConfig={rotaConfig}
+              rotaPatterns={rotaPatterns}
               dayOverrides={dayOverrides}
               manualShifts={manualShifts}
               isOnline={isOnline && !offlineFallbackActive}
               onInspectDate={handleInspectDate}
-              onOpenPatternBuilder={() => setShowPatternBuilder(true)}
+              onOpenPatternBuilder={() => {
+                setEditingPattern(null);
+                setShowPatternBuilder(true);
+              }}
+              onEditPattern={(pattern) => {
+                setEditingPattern(pattern);
+                setShowPatternBuilder(true);
+              }}
               onOpenRosterImport={handleOpenRosterImport}
             />
           )}
@@ -835,11 +949,13 @@ export default function App() {
               partnerDisplayName={partnerDisplayName}
               partnerAvailability={partnerAvailability}
               myRotaConfig={rotaConfig}
+              myRotaPatterns={rotaPatterns}
               myShiftTypes={shiftTypes}
               myDayOverrides={dayOverrides}
               myManualShifts={manualShifts}
               myShifts={shifts}
               partnerRotaConfig={partnerRotaConfig}
+              partnerRotaPatterns={partnerRotaPatterns}
               partnerShiftTypes={partnerShiftTypes}
               partnerManualShifts={partnerManualShifts}
               partnerShifts={partnerShifts}
@@ -848,6 +964,7 @@ export default function App() {
               myInvites={myInvites}
               acceptedInvites={acceptedInvites}
               privateEventsCount={privateEventsCount}
+              overtimeLogsCount={overtimeLogs.length}
               initialInviteCode={pendingInviteCode}
               onClearInitialInvite={handleClearInitialInvite}
               onOpenRosterImport={handleOpenRosterImport}
@@ -868,7 +985,7 @@ export default function App() {
         aria-label="Bottom navigation"
         className="lg:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-slate-900/[0.07] dark:border-white/[0.07] bg-[#F4F7FA]/95 dark:bg-[#0B1220]/95 backdrop-blur-md pb-safe"
       >
-        <div className="grid grid-cols-4 h-[58px] max-w-lg mx-auto">
+        <div className="grid grid-cols-5 h-[58px] max-w-lg mx-auto">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = section === item.id;
@@ -905,10 +1022,15 @@ export default function App() {
           uid={effectiveUid}
           shiftTypes={shiftTypes}
           rotaConfig={rotaConfig}
+          rotaPatterns={rotaPatterns}
+          editingPattern={editingPattern}
           dayOverrides={dayOverrides}
           manualShifts={manualShifts}
           isOnline={isOnline && !offlineFallbackActive}
-          onClose={() => setShowPatternBuilder(false)}
+          onClose={() => {
+            setShowPatternBuilder(false);
+            setEditingPattern(null);
+          }}
           onInspectDate={handleInspectDate}
         />
       )}
@@ -919,6 +1041,7 @@ export default function App() {
           uid={effectiveUid}
           shiftTypes={shiftTypes}
           rotaConfig={rotaConfig}
+          rotaPatterns={rotaPatterns}
           dayOverrides={dayOverrides}
           manualShifts={manualShifts}
           isOnline={isOnline && !offlineFallbackActive}

@@ -4,6 +4,7 @@ import type {
   ManualShift,
   PartnerShift,
   RotaConfig,
+  RotaPattern,
   ShiftColor,
   ShiftType,
 } from '../types';
@@ -133,13 +134,22 @@ function collectSpansForSchedule(
   shiftTypes: ShiftType[],
   dayOverrides: DayOverride[],
   manualShifts: ManualShift[],
-  partnerShifts: PartnerShift[]
+  partnerShifts: PartnerShift[],
+  rotaPatterns: RotaPattern[] = []
 ): RawSpan[] {
-  const scheduleTz = rotaConfig?.timeZone || DEFAULT_TIME_ZONE;
+  const scheduleTz = rotaConfig?.timeZone || rotaPatterns[0]?.timeZone || DEFAULT_TIME_ZONE;
   const scheduleToday = getIsoDateInTimeZone(nowMs, scheduleTz);
   // Generate -2 to +9 days in the schedule's own timezone so overnight spillover & cross-TZ shifts are captured
   const startDate = addDays(scheduleToday, -2);
-  const days = generateRotaRange(startDate, 12, rotaConfig, shiftTypes, dayOverrides, manualShifts);
+  const days = generateRotaRange(
+    startDate,
+    12,
+    rotaConfig,
+    shiftTypes,
+    dayOverrides,
+    manualShifts,
+    rotaPatterns
+  );
 
   const spans: RawSpan[] = [];
   for (const d of days) {
@@ -264,6 +274,7 @@ export function buildSevenDayTimeline(params: {
   nowMs: number;
   timeZone: string;
   myRotaConfig: RotaConfig | null;
+  myRotaPatterns?: RotaPattern[];
   myShiftTypes: ShiftType[];
   myDayOverrides: DayOverride[];
   myManualShifts: ManualShift[];
@@ -271,6 +282,7 @@ export function buildSevenDayTimeline(params: {
   highlightShift: { date: string; startUtcMs: number; endUtcMs: number } | null;
   hasPartner: boolean;
   partnerRotaConfig: RotaConfig | null;
+  partnerRotaPatterns?: RotaPattern[];
   partnerShiftTypes: ShiftType[];
   partnerManualShifts: ManualShift[];
   partnerShifts: PartnerShift[];
@@ -279,13 +291,17 @@ export function buildSevenDayTimeline(params: {
 }): TimelineDayRow[] {
   const tz = params.timeZone || DEFAULT_TIME_ZONE;
   const todayIso = getIsoDateInTimeZone(params.nowMs, tz);
+  const myPatterns = params.myRotaPatterns ?? [];
+  const partnerPatterns = params.partnerRotaPatterns ?? [];
+
   const myDays = generateRotaRange(
     todayIso,
     7,
     params.myRotaConfig,
     params.myShiftTypes,
     params.myDayOverrides,
-    params.myManualShifts
+    params.myManualShifts,
+    myPatterns
   );
 
   const mySpans = collectSpansForSchedule(
@@ -294,7 +310,8 @@ export function buildSevenDayTimeline(params: {
     params.myShiftTypes,
     params.myDayOverrides,
     params.myManualShifts,
-    params.myPartnerShifts
+    params.myPartnerShifts,
+    myPatterns
   );
 
   const partnerSpans = params.hasPartner
@@ -304,7 +321,8 @@ export function buildSevenDayTimeline(params: {
         params.partnerShiftTypes,
         [],
         params.partnerManualShifts,
-        params.partnerShifts
+        params.partnerShifts,
+        partnerPatterns
       )
     : [];
 
@@ -318,6 +336,7 @@ export function buildSevenDayTimeline(params: {
           ...collectPersonBusyIntervals(
             {
               rotaConfig: params.myRotaConfig,
+              rotaPatterns: myPatterns,
               shiftTypes: params.myShiftTypes,
               dayOverrides: params.myDayOverrides,
               manualShifts: params.myManualShifts,
@@ -331,11 +350,13 @@ export function buildSevenDayTimeline(params: {
           ...collectPersonBusyIntervals(
             {
               rotaConfig: params.partnerRotaConfig,
+              rotaPatterns: partnerPatterns,
               shiftTypes: params.partnerShiftTypes,
               manualShifts: params.partnerManualShifts,
               partnerShifts: params.partnerShifts,
               buffers: params.partnerBuffers ?? DEFAULT_AVAILABILITY_BUFFERS,
-              homeTimeZone: params.partnerRotaConfig?.timeZone || tz,
+              homeTimeZone:
+                params.partnerRotaConfig?.timeZone || partnerPatterns[0]?.timeZone || tz,
             },
             todayIso,
             7
@@ -427,9 +448,10 @@ export function findUpcomingDaysOffRuns(
   dayOverrides: DayOverride[],
   manualShifts: ManualShift[],
   maxRuns: number = 3,
-  lookaheadDays: number = 60
+  lookaheadDays: number = 60,
+  rotaPatterns: RotaPattern[] = []
 ): DaysOffRunSummary[] {
-  const tz = rotaConfig?.timeZone || DEFAULT_TIME_ZONE;
+  const tz = rotaConfig?.timeZone || rotaPatterns[0]?.timeZone || DEFAULT_TIME_ZONE;
   const todayIso = getIsoDateInTimeZone(nowMs, tz);
   const days = generateRotaRange(
     todayIso,
@@ -437,7 +459,8 @@ export function findUpcomingDaysOffRuns(
     rotaConfig,
     shiftTypes,
     dayOverrides,
-    manualShifts
+    manualShifts,
+    rotaPatterns
   );
 
   const runs: DaysOffRunSummary[] = [];

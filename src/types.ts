@@ -29,7 +29,9 @@ export type DayOverrideType = 'swap' | 'sickness' | 'annual_leave' | 'overtime';
 export type DstTransitionType = 'none' | 'spring_forward' | 'autumn_fall_back';
 export type LiveShiftStatus = 'on_shift' | 'on_leave' | 'off';
 
-export type NavSection = 'dashboard' | 'calendar' | 'setup' | 'together';
+export type NavSection = 'dashboard' | 'calendar' | 'hours' | 'setup' | 'together';
+export type LeaveAllowanceUnit = 'days' | 'hours';
+export type OvertimeCompensation = 'paid' | 'toil';
 
 export interface ShiftType {
   id: string;
@@ -51,6 +53,44 @@ export interface RotaConfig {
   cycleStartDate: string; // YYYY-MM-DD
   cycleDays: string[];    // Ordered ShiftType IDs (1..84)
   timeZone: string;       // Default 'Europe/London'
+  updatedAt?: Timestamp;
+}
+
+export interface RotaPattern {
+  id: string;
+  ownerId: string;
+  patternName: string;
+  effectiveFrom: string;  // YYYY-MM-DD inclusive start date
+  effectiveTo: string;    // YYYY-MM-DD inclusive end date, or '' for ongoing
+  cycleStartDate: string; // YYYY-MM-DD anchor date for cycle day 1
+  cycleDays: string[];    // Ordered ShiftType IDs (1..84)
+  timeZone: string;       // IANA timezone e.g. 'Europe/London'
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface LeaveAllowanceConfig {
+  ownerId: string;
+  unit: LeaveAllowanceUnit;
+  annualAllowance: number;
+  carriedOver: number;
+  leaveYearStartMonth: number; // 1..12
+  leaveYearStartDay: number;   // 1..28
+  updatedAt?: Timestamp;
+}
+
+export interface OvertimeLog {
+  id: string;
+  ownerId: string;
+  date: string;           // YYYY-MM-DD
+  label: string;          // e.g. 'Late stay', 'Extra night'
+  startTime: string;      // HH:MM or ''
+  endTime: string;        // HH:MM or ''
+  minutes: number;        // 1..1440
+  multiplier: number;     // 1..5
+  compensation: OvertimeCompensation;
+  note: string;
+  createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
 
