@@ -36,6 +36,7 @@ import type {
   PrivateNote,
   PrivateShiftDetail,
   Recurrence,
+  RosterCode,
   RotaConfig,
   SharedEvent,
   ShiftCategory,
@@ -62,6 +63,13 @@ import {
 } from '../utils/format';
 import { clearOfflineRotaCache } from '../utils/offlineRotaCache';
 import { DEFAULT_TIME_ZONE } from '../utils/rotaEngine';
+import { sanitizeSimpleLabel, type IcsPreviewItem } from '../utils/icsParser';
+import {
+  makeRosterCodeDocId,
+  normalizeRosterCode,
+  resolveDraftUtcRange,
+  type RosterDraftItem,
+} from '../utils/rosterImport';
 
 // ============================================================================
 // USER ACCOUNT & AVAILABILITY BOOTSTRAP
@@ -87,6 +95,10 @@ export async function ensureUserInitialized(firebaseUser: User): Promise<UserAcc
           status: 'free' as AvailabilityStatus,
           statusUntil: '',
           label: '',
+          homeTimeZone: DEFAULT_TIME_ZONE,
+          travelBeforeMinutes: 30,
+          travelAfterMinutes: 30,
+          nightShiftSleepMinutes: 420,
           updatedAt: serverTimestamp(),
         });
       }
@@ -117,6 +129,10 @@ export async function ensureUserInitialized(firebaseUser: User): Promise<UserAcc
       status: 'free' as AvailabilityStatus,
       statusUntil: '',
       label: '',
+      homeTimeZone: DEFAULT_TIME_ZONE,
+      travelBeforeMinutes: 30,
+      travelAfterMinutes: 30,
+      nightShiftSleepMinutes: 420,
       updatedAt: serverTimestamp(),
     });
     await batch.commit();
@@ -188,6 +204,56 @@ export async function updatePartnerAvailability(
       label: clampStr(label, 120),
       updatedAt: serverTimestamp(),
     };
+    if (snap.exists()) {
+      await updateDoc(ref, payload);
+    } else {
+      await setDoc(ref, {
+        ownerId: uid,
+        homeTimeZone: DEFAULT_TIME_ZONE,
+        travelBeforeMinutes: 30,
+        travelAfterMinutes: 30,
+        nightShiftSleepMinutes: 420,
+        ...payload,
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function updateAvailabilitySettings(
+  uid: string,
+  displayName: string,
+  settings: {
+    status: AvailabilityStatus;
+    statusUntil?: string;
+    label?: string;
+    homeTimeZone: string;
+    travelBeforeMinutes: number;
+    travelAfterMinutes: number;
+    nightShiftSleepMinutes: number;
+  }
+): Promise<void> {
+  const path = `users/${uid}/partnerAvailability/current`;
+  const ref = doc(db, 'users', uid, 'partnerAvailability', 'current');
+  const safeTz = /^[A-Za-z0-9_/+-]{1,60}$/.test(settings.homeTimeZone.trim())
+    ? settings.homeTimeZone.trim()
+    : DEFAULT_TIME_ZONE;
+
+  const payload = {
+    displayName: clampStr(displayName, 80) || 'ShiftLife Member',
+    status: settings.status,
+    statusUntil: clampStr(settings.statusUntil ?? '', 40),
+    label: clampStr(settings.label ?? '', 120),
+    homeTimeZone: safeTz,
+    travelBeforeMinutes: clampNum(Math.round(settings.travelBeforeMinutes), 0, 240),
+    travelAfterMinutes: clampNum(Math.round(settings.travelAfterMinutes), 0, 240),
+    nightShiftSleepMinutes: clampNum(Math.round(settings.nightShiftSleepMinutes), 0, 720),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    const snap = await getDoc(ref);
     if (snap.exists()) {
       await updateDoc(ref, payload);
     } else {
@@ -321,6 +387,302 @@ export async function deleteShiftWithPrivateDetails(uid: string, shiftId: string
     await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `users/${uid}/partnerShifts/${shiftId}`);
+  }
+}
+
+export interface CrewDutyOrTripInput {
+  id?: string;
+  title: string;
+  kind: ShiftKind;
+  shiftCategory: ShiftCategory;
+  startAtUtc: string; // Stored strictly in UTC ISO-8601 (e.g. 2026-12-20T06:30:00.000Z)
+  endAtUtc: string;
+  location: string;
+  isAwayFromHome: boolean;
+}
+
+/**
+ * Saves a manual duty or multi-day trip (with UTC timestamps and away-from-home flag)
+ * directly to the partner-visible timing collection. Never stores pay or private details.
+ */
+export async function saveCrewDutyOrTrip(
+  uid: string,
+  input: CrewDutyOrTripInput
+): Promise<string> {
+  const isUpdate = Boolean(input.id);
+  const shiftId = input.id || makeSafeId('trp');
+  const ref = doc(db, 'users', uid, 'partnerShifts', shiftId);
+  const cleanFields = {
+    title: clampStr(input.title, 100) || (input.kind === 'trip' ? 'Trip' : 'Duty'),
+    kind: input.kind,
+    shiftCategory: input.shiftCategory,
+    startAt: clampStr(input.startAtUtc, 40),
+    endAt: clampStr(input.endAtUtc, 40),
+    location: clampStr(input.location, 100),
+    isAwayFromHome: Boolean(input.isAwayFromHome),
+    source: 'manual' as const,
+    externalUid: '',
+  };
+
+  try {
+    if (isUpdate) {
+      await updateDoc(ref, {
+        ...cleanFields,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        ownerId: uid,
+        ...cleanFields,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return shiftId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${uid}/partnerShifts/${shiftId}`);
+  }
+}
+
+export async function deletePartnerShiftOnly(uid: string, shiftId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'partnerShifts', shiftId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `users/${uid}/partnerShifts/${shiftId}`);
+  }
+}
+
+/**
+ * Idempotently imports selected `.ics` duties/trips in atomic batches.
+ * Uses deterministic document IDs so re-importing updates existing entries in place
+ * without ever duplicating them, and imports only times and a simple label.
+ */
+export async function importIcsShiftsBatch(
+  uid: string,
+  items: IcsPreviewItem[]
+): Promise<{ created: number; updated: number }> {
+  const toSave = items.filter((item) => item.selected && item.status !== 'unchanged');
+  if (toSave.length === 0) return { created: 0, updated: 0 };
+
+  let created = 0;
+  let updated = 0;
+
+  try {
+    const chunkSize = 200;
+    for (let i = 0; i < toSave.length; i += chunkSize) {
+      const slice = toSave.slice(i, i + chunkSize);
+      const batch = writeBatch(db);
+
+      for (const item of slice) {
+        const docId = item.existingShiftId || item.entry.docId;
+        const ref = doc(db, 'users', uid, 'partnerShifts', docId);
+        const fields = {
+          title: clampStr(item.entry.title, 100) || 'Duty',
+          kind: item.entry.kind,
+          shiftCategory: item.entry.shiftCategory,
+          startAt: clampStr(item.entry.startUtcIso, 40),
+          endAt: clampStr(item.entry.endUtcIso, 40),
+          location: clampStr(item.entry.location, 100),
+          isAwayFromHome: Boolean(item.entry.isAwayFromHome),
+          source: 'ics' as const,
+          externalUid: clampStr(item.entry.externalUid, 128),
+        };
+
+        if (item.status === 'updated' && item.existingShiftId) {
+          batch.update(ref, {
+            ...fields,
+            updatedAt: serverTimestamp(),
+          });
+          updated++;
+        } else {
+          batch.set(ref, {
+            ownerId: uid,
+            ...fields,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          created++;
+        }
+      }
+
+      await batch.commit();
+    }
+
+    return { created, updated };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${uid}/partnerShifts/ics_import`);
+  }
+}
+
+export interface RosterCodeFormInput {
+  id?: string;
+  code: string;
+  label: string;
+  isOff: boolean;
+  isAwayFromHome: boolean;
+  startTime: string;
+  endTime: string;
+  shiftCategory: ShiftCategory;
+}
+
+/**
+ * Saves or updates an owner-only learned roster code definition (`users/{uid}/rosterCodes/{codeId}`).
+ * Deterministic ID based on the normalized code prevents duplicates when re-teaching a code.
+ */
+export async function saveRosterCode(
+  uid: string,
+  input: RosterCodeFormInput
+): Promise<RosterCode> {
+  const cleanCode = normalizeRosterCode(input.code);
+  if (!cleanCode) {
+    throw new Error('Enter a roster code (letters, numbers, or short symbols).');
+  }
+  const cleanLabel = clampStr(sanitizeSimpleLabel(input.label || cleanCode), 60) || cleanCode;
+  const isOff = Boolean(input.isOff);
+  const isAwayFromHome = isOff ? false : Boolean(input.isAwayFromHome);
+  const timeRe = /^([01]\d|2[0-3]):[0-5]\d$/;
+  const startTime = isOff || !timeRe.test(input.startTime) ? '' : input.startTime;
+  const endTime = isOff || !timeRe.test(input.endTime) ? '' : input.endTime;
+  const shiftCategory: ShiftCategory = isOff
+    ? 'off'
+    : isAwayFromHome
+    ? 'travel'
+    : input.shiftCategory === 'off'
+    ? 'day'
+    : input.shiftCategory;
+
+  const codeId = input.id || makeRosterCodeDocId(cleanCode);
+  const ref = doc(db, 'users', uid, 'rosterCodes', codeId);
+
+  const fields = {
+    code: cleanCode,
+    label: cleanLabel,
+    isOff,
+    isAwayFromHome,
+    startTime,
+    endTime,
+    shiftCategory,
+  };
+
+  try {
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      await updateDoc(ref, {
+        ...fields,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        ownerId: uid,
+        ...fields,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    return {
+      id: codeId,
+      ownerId: uid,
+      ...fields,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${uid}/rosterCodes/${codeId}`);
+  }
+}
+
+export async function deleteRosterCode(uid: string, codeId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'rosterCodes', codeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `users/${uid}/rosterCodes/${codeId}`);
+  }
+}
+
+/**
+ * Commits confirmed screenshot or `.ics` roster drafts into the signed-in user's OWN
+ * `users/{uid}/partnerShifts` collection.
+ * - Stores ONLY UTC times and a simple sanitized label (never stores screenshots or employer metadata).
+ * - Updates matched existing entries in place so re-importing never creates duplicates.
+ */
+export async function commitRosterImportBatch(
+  uid: string,
+  drafts: RosterDraftItem[]
+): Promise<{ created: number; updated: number; skippedOff: number }> {
+  let skippedOff = 0;
+  const actionable: Array<{ draft: RosterDraftItem; startUtcIso: string; endUtcIso: string }> = [];
+
+  for (const draft of drafts) {
+    if (!draft.selected) continue;
+    if (draft.isOff) {
+      skippedOff++;
+      continue;
+    }
+    if (draft.matchStatus === 'unchanged') continue;
+    const range = resolveDraftUtcRange(draft);
+    if (!range.valid) {
+      throw new Error(
+        `Check dates and times for "${draft.label || draft.rawCode || 'duty'}" before saving.`
+      );
+    }
+    actionable.push({
+      draft,
+      startUtcIso: new Date(range.startUtcMs).toISOString(),
+      endUtcIso: new Date(range.endUtcMs).toISOString(),
+    });
+  }
+
+  if (actionable.length === 0) {
+    return { created: 0, updated: 0, skippedOff };
+  }
+
+  let created = 0;
+  let updated = 0;
+
+  try {
+    const chunkSize = 200;
+    for (let i = 0; i < actionable.length; i += chunkSize) {
+      const slice = actionable.slice(i, i + chunkSize);
+      const batch = writeBatch(db);
+
+      for (const { draft, startUtcIso, endUtcIso } of slice) {
+        const docId = draft.matchedShiftId || draft.docId;
+        const ref = doc(db, 'users', uid, 'partnerShifts', docId);
+        const isAway = Boolean(draft.isAwayFromHome);
+        const fields = {
+          title: clampStr(sanitizeSimpleLabel(draft.label || draft.rawCode || 'Duty'), 100) || 'Duty',
+          kind: (isAway ? 'trip' : draft.kind) as ShiftKind,
+          shiftCategory: (isAway ? 'travel' : draft.shiftCategory === 'off' ? 'day' : draft.shiftCategory) as ShiftCategory,
+          startAt: clampStr(startUtcIso, 40),
+          endAt: clampStr(endUtcIso, 40),
+          location: isAway ? 'Away from home' : '',
+          isAwayFromHome: isAway,
+          source: draft.source,
+          externalUid: clampStr(draft.externalUid, 128),
+        };
+
+        if (draft.matchStatus === 'updated' && draft.matchedShiftId) {
+          batch.update(ref, {
+            ...fields,
+            updatedAt: serverTimestamp(),
+          });
+          updated++;
+        } else {
+          batch.set(ref, {
+            ownerId: uid,
+            ...fields,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          created++;
+        }
+      }
+
+      await batch.commit();
+    }
+
+    return { created, updated, skippedOff };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${uid}/partnerShifts/roster_import`);
   }
 }
 
@@ -812,7 +1174,7 @@ export async function deletePrivateNote(uid: string, id: string): Promise<void> 
 }
 
 // ============================================================================
-// PARTNER INVITATIONS & ATOMIC PARTNERSHIP LINK / INSTANT UNLINK
+// PARTNER INVITATIONS (24H ONE-TIME CODE, TWO-STEP MUTUAL CONSENT) & UNLINK
 // ============================================================================
 
 export async function createPartnerInvite(
@@ -820,7 +1182,8 @@ export async function createPartnerInvite(
   displayName: string
 ): Promise<string> {
   const inviteCode = generateInviteCode();
-  const expiresAt = Timestamp.fromMillis(Date.now() + 7 * 24 * 60 * 60 * 1000);
+  // One-time code expires strictly after 24 hours
+  const expiresAt = Timestamp.fromMillis(Date.now() + 24 * 60 * 60 * 1000);
   try {
     await setDoc(doc(db, 'partnerInvites', inviteCode), {
       inviteCode,
@@ -828,6 +1191,7 @@ export async function createPartnerInvite(
       inviterDisplayName: clampStr(displayName, 80) || 'ShiftLife Member',
       status: 'pending',
       acceptedByUid: '',
+      acceptedByDisplayName: '',
       createdAt: serverTimestamp(),
       expiresAt,
       updatedAt: serverTimestamp(),
@@ -867,30 +1231,61 @@ export async function revokePartnerInvite(inviteCode: string): Promise<void> {
   }
 }
 
-export async function acceptPartnerInviteAtomically(
+/**
+ * Step 1 (Partner): Enters the 24-hour code and accepts.
+ * Sets status to `awaiting_confirmation` — NO partnership or schedule access exists yet
+ * until the inviter explicitly confirms.
+ */
+export async function acceptPartnerInviteForConfirmation(
   acceptorUid: string,
   acceptorDisplayName: string,
   invite: PartnerInvite
-): Promise<string> {
+): Promise<void> {
   if (invite.inviterUid === acceptorUid) {
     throw new Error('You cannot link with your own invitation code.');
   }
-  const pid = makePairId(invite.inviterUid, acceptorUid);
-  const inviterIsA = invite.inviterUid < acceptorUid;
-  const userA = inviterIsA ? invite.inviterUid : acceptorUid;
-  const userB = inviterIsA ? acceptorUid : invite.inviterUid;
+  const cleanName = clampStr(acceptorDisplayName, 80) || 'Partner';
+  try {
+    await updateDoc(doc(db, 'partnerInvites', invite.inviteCode), {
+      status: 'awaiting_confirmation',
+      acceptedByUid: acceptorUid,
+      acceptedByDisplayName: cleanName,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `partnerInvites/${invite.inviteCode}`);
+  }
+}
+
+/**
+ * Step 2 (Inviter): Confirms the partner who accepted the code.
+ * Atomically marks the invite `confirmed` and creates `partnerships/{pairId}`.
+ */
+export async function confirmPartnerInviteAtomically(
+  inviterUid: string,
+  invite: PartnerInvite
+): Promise<string> {
+  if (invite.inviterUid !== inviterUid) {
+    throw new Error('Only the person who created this invite can confirm it.');
+  }
+  if (!invite.acceptedByUid || invite.acceptedByUid === inviterUid) {
+    throw new Error('Your partner needs to accept the code first.');
+  }
+  const pid = makePairId(invite.inviterUid, invite.acceptedByUid);
+  const inviterIsA = invite.inviterUid < invite.acceptedByUid;
+  const userA = inviterIsA ? invite.inviterUid : invite.acceptedByUid;
+  const userB = inviterIsA ? invite.acceptedByUid : invite.inviterUid;
   const userADisplayName = inviterIsA
     ? clampStr(invite.inviterDisplayName, 80)
-    : clampStr(acceptorDisplayName, 80) || 'Partner';
+    : clampStr(invite.acceptedByDisplayName, 80) || 'Partner';
   const userBDisplayName = inviterIsA
-    ? clampStr(acceptorDisplayName, 80) || 'Partner'
+    ? clampStr(invite.acceptedByDisplayName, 80) || 'Partner'
     : clampStr(invite.inviterDisplayName, 80);
 
   try {
     const batch = writeBatch(db);
     batch.update(doc(db, 'partnerInvites', invite.inviteCode), {
-      status: 'accepted',
-      acceptedByUid: acceptorUid,
+      status: 'confirmed',
       updatedAt: serverTimestamp(),
     });
     batch.set(doc(db, 'partnerships', pid), {
@@ -1301,6 +1696,7 @@ const USER_SUBCOLLECTIONS = [
   'shiftTypes',
   'dayOverrides',
   'manualShifts',
+  'rosterCodes',
   'partnerShifts',
   'privateShiftDetails',
   'privateEvents',
@@ -1455,6 +1851,7 @@ export type {
   PrivateEvent,
   PrivateNote,
   PrivateShiftDetail,
+  RosterCode,
   RotaConfig,
   SharedEvent,
   ShiftType,

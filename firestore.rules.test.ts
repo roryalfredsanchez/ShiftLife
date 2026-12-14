@@ -37,7 +37,7 @@ describe('ShiftLife Firestore Security Rules — Privacy & Isolation Suite', () 
   beforeEach(() => {
     engine = new FirestoreRulesEngine(RULES_PATH);
     now = engine.now;
-    future = new RulesTimestamp(now.ms + 7 * 24 * 60 * 60 * 1000);
+    future = new RulesTimestamp(now.ms + 24 * 60 * 60 * 1000);
     past = new RulesTimestamp(now.ms - 60 * 1000);
 
     // Seed Alice's full private + partner-visible dataset
@@ -209,25 +209,36 @@ describe('ShiftLife Firestore Security Rules — Privacy & Isolation Suite', () 
   function linkAliceAndBob(inviteCode = 'SHFT-9K4M-2P8Q'): string {
     const pid = makePairId(ALICE.uid, BOB.uid);
 
+    // Step 1: Alice creates a one-time invite code expiring in 24h
     const createdInvite = engine.canCreate(`partnerInvites/${inviteCode}`, ALICE, {
       inviteCode,
       inviterUid: ALICE.uid,
       inviterDisplayName: 'Alice Mercer',
       status: 'pending',
       acceptedByUid: '',
+      acceptedByDisplayName: '',
       createdAt: now,
       expiresAt: future,
       updatedAt: now,
     });
     expect(createdInvite).toBe(true);
 
-    const accepted = engine.canCommitBatch(BOB, [
+    // Step 2: Bob enters the code and accepts -> awaits Alice's confirmation (NOT linked yet!)
+    const partnerAccepted = engine.canUpdate(`partnerInvites/${inviteCode}`, BOB, {
+      status: 'awaiting_confirmation',
+      acceptedByUid: BOB.uid,
+      acceptedByDisplayName: 'Bob Lin',
+      updatedAt: now,
+    });
+    expect(partnerAccepted).toBe(true);
+
+    // Step 3: Alice confirms -> atomically marks invite confirmed AND creates active partnership
+    const confirmed = engine.canCommitBatch(ALICE, [
       {
         type: 'update',
         path: `partnerInvites/${inviteCode}`,
         data: {
-          status: 'accepted',
-          acceptedByUid: BOB.uid,
+          status: 'confirmed',
           updatedAt: now,
         },
       },
@@ -247,7 +258,7 @@ describe('ShiftLife Firestore Security Rules — Privacy & Isolation Suite', () 
         },
       },
     ]);
-    expect(accepted).toBe(true);
+    expect(confirmed).toBe(true);
     return pid;
   }
 
@@ -402,40 +413,25 @@ describe('ShiftLife Firestore Security Rules — Privacy & Isolation Suite', () 
       })
     ).toBe(false);
 
-    // Attempt 2: Expired invite
+    // Attempt 2: Expired invite cannot be accepted
     engine.seed('partnerInvites/SHFT-EXPD-1111', {
       inviteCode: 'SHFT-EXPD-1111',
       inviterUid: ALICE.uid,
       inviterDisplayName: 'Alice Mercer',
       status: 'pending',
       acceptedByUid: '',
+      acceptedByDisplayName: '',
       createdAt: past,
       expiresAt: past,
       updatedAt: past,
     });
     expect(
-      engine.canCommitBatch(CHARLIE, [
-        {
-          type: 'update',
-          path: 'partnerInvites/SHFT-EXPD-1111',
-          data: { status: 'accepted', acceptedByUid: CHARLIE.uid, updatedAt: now },
-        },
-        {
-          type: 'create',
-          path: `partnerships/${pid}`,
-          data: {
-            pairId: pid,
-            userA: ALICE.uid,
-            userB: CHARLIE.uid,
-            members: [ALICE.uid, CHARLIE.uid],
-            userADisplayName: 'Alice Mercer',
-            userBDisplayName: 'Charlie',
-            inviteCode: 'SHFT-EXPD-1111',
-            status: 'active',
-            linkedAt: now,
-          },
-        },
-      ])
+      engine.canUpdate('partnerInvites/SHFT-EXPD-1111', CHARLIE, {
+        status: 'awaiting_confirmation',
+        acceptedByUid: CHARLIE.uid,
+        acceptedByDisplayName: 'Charlie',
+        updatedAt: now,
+      })
     ).toBe(false);
 
     // Attempt 3: Inviter cannot list or hijack someone else's invites
@@ -570,9 +566,9 @@ describe('ShiftLife Firestore Security Rules — Privacy & Isolation Suite', () 
     ).toBe(false);
   });
 
-  it('locks accepted and revoked invites in terminal state (no replay)', () => {
+  it('locks confirmed and revoked invites in terminal state (no replay)', () => {
     linkAliceAndBob();
-    // Accepted invite cannot be flipped back to pending or revoked
+    // Confirmed invite cannot be flipped back to pending or revoked
     expect(
       engine.canUpdate('partnerInvites/SHFT-9K4M-2P8Q', ALICE, {
         status: 'revoked',
@@ -581,8 +577,9 @@ describe('ShiftLife Firestore Security Rules — Privacy & Isolation Suite', () 
     ).toBe(false);
     expect(
       engine.canUpdate('partnerInvites/SHFT-9K4M-2P8Q', CHARLIE, {
-        status: 'accepted',
+        status: 'awaiting_confirmation',
         acceptedByUid: CHARLIE.uid,
+        acceptedByDisplayName: 'Charlie',
         updatedAt: now,
       })
     ).toBe(false);
@@ -837,7 +834,7 @@ describe('ShiftLife Firestore Security Rules — Privacy & Isolation Suite', () 
   // =========================================================================
   // ADVERSARIAL QA AUDIT: INVITE LEAKS, REPLAY, SPOOFING, INJECTION & DELETION
   // =========================================================================
-  it('blocks unrelated user (Charlie) from reading accepted, revoked, or expired invites', () => {
+  it('blocks unrelated user (Charlie) from reading awaiting_confirmation, confirmed, revoked, or expired invites', () => {
     // 1. Active pending invite CAN be fetched by exact secret code
     const activeCode = 'SHFT-ACTV-1234';
     expect(
@@ -847,6 +844,7 @@ describe('ShiftLife Firestore Security Rules — Privacy & Isolation Suite', () 
         inviterDisplayName: 'Alice Mercer',
         status: 'pending',
         acceptedByUid: '',
+        acceptedByDisplayName: '',
         createdAt: now,
         expiresAt: future,
         updatedAt: now,
@@ -854,14 +852,54 @@ describe('ShiftLife Firestore Security Rules — Privacy & Isolation Suite', () 
     ).toBe(true);
     expect(engine.canGet(`partnerInvites/${activeCode}`, CHARLIE)).toBe(true);
 
-    // 2. Once Bob accepts the invite, Charlie can NO LONGER read it (prevents leaking who linked with whom)
+    // 2. Once Bob accepts (awaiting_confirmation), Charlie can NO LONGER read it and Bob still CANNOT read Alice's schedule!
+    expect(
+      engine.canUpdate(`partnerInvites/${activeCode}`, BOB, {
+        status: 'awaiting_confirmation',
+        acceptedByUid: BOB.uid,
+        acceptedByDisplayName: 'Bob Lin',
+        updatedAt: now,
+      })
+    ).toBe(true);
+    expect(engine.canGet(`partnerInvites/${activeCode}`, CHARLIE)).toBe(false);
+    expect(engine.canGet(`partnerInvites/${activeCode}`, ALICE)).toBe(true);
+    expect(engine.canGet(`partnerInvites/${activeCode}`, BOB)).toBe(true);
+    expect(engine.canGet(`users/${ALICE.uid}/partnerShifts/shift_01`, BOB)).toBe(false);
+
+    // 3. Bob CANNOT self-confirm and skip Alice's confirmation step!
     const pid = makePairId(ALICE.uid, BOB.uid);
     expect(
       engine.canCommitBatch(BOB, [
         {
           type: 'update',
           path: `partnerInvites/${activeCode}`,
-          data: { status: 'accepted', acceptedByUid: BOB.uid, updatedAt: now },
+          data: { status: 'confirmed', updatedAt: now },
+        },
+        {
+          type: 'create',
+          path: `partnerships/${pid}`,
+          data: {
+            pairId: pid,
+            userA: ALICE.uid,
+            userB: BOB.uid,
+            members: [ALICE.uid, BOB.uid],
+            userADisplayName: 'Alice Mercer',
+            userBDisplayName: 'Bob Lin',
+            inviteCode: activeCode,
+            status: 'active',
+            linkedAt: now,
+          },
+        },
+      ])
+    ).toBe(false);
+
+    // 4. Alice confirms -> now linked, and Charlie STILL cannot read the invite
+    expect(
+      engine.canCommitBatch(ALICE, [
+        {
+          type: 'update',
+          path: `partnerInvites/${activeCode}`,
+          data: { status: 'confirmed', updatedAt: now },
         },
         {
           type: 'create',
@@ -881,11 +919,9 @@ describe('ShiftLife Firestore Security Rules — Privacy & Isolation Suite', () 
       ])
     ).toBe(true);
     expect(engine.canGet(`partnerInvites/${activeCode}`, CHARLIE)).toBe(false);
-    // Inviter (Alice) and acceptor (Bob) can still read their own invite record
-    expect(engine.canGet(`partnerInvites/${activeCode}`, ALICE)).toBe(true);
-    expect(engine.canGet(`partnerInvites/${activeCode}`, BOB)).toBe(true);
+    expect(engine.canGet(`users/${ALICE.uid}/partnerShifts/shift_01`, BOB)).toBe(true);
 
-    // 3. Revoked invite cannot be read by Charlie
+    // 5. Revoked invite cannot be read by Charlie
     const revokedCode = 'SHFT-REVK-5678';
     expect(
       engine.canCreate(`partnerInvites/${revokedCode}`, ALICE, {
@@ -894,6 +930,7 @@ describe('ShiftLife Firestore Security Rules — Privacy & Isolation Suite', () 
         inviterDisplayName: 'Alice Mercer',
         status: 'pending',
         acceptedByUid: '',
+        acceptedByDisplayName: '',
         createdAt: now,
         expiresAt: future,
         updatedAt: now,
@@ -908,13 +945,14 @@ describe('ShiftLife Firestore Security Rules — Privacy & Isolation Suite', () 
     expect(engine.canGet(`partnerInvites/${revokedCode}`, CHARLIE)).toBe(false);
     expect(engine.canGet(`partnerInvites/${revokedCode}`, ALICE)).toBe(true);
 
-    // 4. Expired pending invite cannot be read by Charlie
+    // 6. Expired pending invite cannot be read by Charlie
     engine.seed('partnerInvites/SHFT-EXPD-9999', {
       inviteCode: 'SHFT-EXPD-9999',
       inviterUid: ALICE.uid,
       inviterDisplayName: 'Alice Mercer',
       status: 'pending',
       acceptedByUid: '',
+      acceptedByDisplayName: '',
       createdAt: past,
       expiresAt: past,
       updatedAt: past,
@@ -923,9 +961,9 @@ describe('ShiftLife Firestore Security Rules — Privacy & Isolation Suite', () 
     expect(engine.canGet('partnerInvites/SHFT-EXPD-9999', ALICE)).toBe(true);
   });
 
-  it('blocks duplicate invite acceptance when already linked, inviter name spoofing, and >30d invite expiry', () => {
-    // Unbounded invite expiry (>30 days) must be rejected
-    const farFuture = new RulesTimestamp(now.ms + 365 * 24 * 60 * 60 * 1000);
+  it('enforces 24h invite expiry, blocks display-name spoofing, blocks unilateral linking, and validates V2 partner buffers & trips', () => {
+    // Expiry > 25h (e.g. 48h) must be rejected
+    const tooLong = new RulesTimestamp(now.ms + 48 * 60 * 60 * 1000);
     expect(
       engine.canCreate('partnerInvites/SHFT-LONG-9999', ALICE, {
         inviteCode: 'SHFT-LONG-9999',
@@ -933,34 +971,35 @@ describe('ShiftLife Firestore Security Rules — Privacy & Isolation Suite', () 
         inviterDisplayName: 'Alice Mercer',
         status: 'pending',
         acceptedByUid: '',
+        acceptedByDisplayName: '',
         createdAt: now,
-        expiresAt: farFuture,
+        expiresAt: tooLong,
         updatedAt: now,
       })
     ).toBe(false);
 
-    // Inviter display-name spoofing during partnership creation must be rejected
-    const spoofCode = 'SHFT-SPOF-4422';
+    // Alice cannot force-confirm a pending invite before Bob accepts
+    const forceCode = 'SHFT-FORC-4422';
     expect(
-      engine.canCreate(`partnerInvites/${spoofCode}`, ALICE, {
-        inviteCode: spoofCode,
+      engine.canCreate(`partnerInvites/${forceCode}`, ALICE, {
+        inviteCode: forceCode,
         inviterUid: ALICE.uid,
         inviterDisplayName: 'Alice Mercer',
         status: 'pending',
         acceptedByUid: '',
+        acceptedByDisplayName: '',
         createdAt: now,
         expiresAt: future,
         updatedAt: now,
       })
     ).toBe(true);
-
     const pid = makePairId(ALICE.uid, BOB.uid);
     expect(
-      engine.canCommitBatch(BOB, [
+      engine.canCommitBatch(ALICE, [
         {
           type: 'update',
-          path: `partnerInvites/${spoofCode}`,
-          data: { status: 'accepted', acceptedByUid: BOB.uid, updatedAt: now },
+          path: `partnerInvites/${forceCode}`,
+          data: { status: 'confirmed', updatedAt: now },
         },
         {
           type: 'create',
@@ -970,9 +1009,9 @@ describe('ShiftLife Firestore Security Rules — Privacy & Isolation Suite', () 
             userA: ALICE.uid,
             userB: BOB.uid,
             members: [ALICE.uid, BOB.uid],
-            userADisplayName: 'Spoofed Inviter Name', // Does NOT match invite.inviterDisplayName!
+            userADisplayName: 'Alice Mercer',
             userBDisplayName: 'Bob Lin',
-            inviteCode: spoofCode,
+            inviteCode: forceCode,
             status: 'active',
             linkedAt: now,
           },
@@ -980,10 +1019,103 @@ describe('ShiftLife Firestore Security Rules — Privacy & Isolation Suite', () 
       ])
     ).toBe(false);
 
-    // Legitimately link Alice & Bob first
-    linkAliceAndBob('SHFT-LINK-1111');
+    // Bob accepts, then Alice tries to spoof Bob's display name during confirmation -> rejected!
+    expect(
+      engine.canUpdate(`partnerInvites/${forceCode}`, BOB, {
+        status: 'awaiting_confirmation',
+        acceptedByUid: BOB.uid,
+        acceptedByDisplayName: 'Bob Lin',
+        updatedAt: now,
+      })
+    ).toBe(true);
+    expect(
+      engine.canCommitBatch(ALICE, [
+        {
+          type: 'update',
+          path: `partnerInvites/${forceCode}`,
+          data: { status: 'confirmed', updatedAt: now },
+        },
+        {
+          type: 'create',
+          path: `partnerships/${pid}`,
+          data: {
+            pairId: pid,
+            userA: ALICE.uid,
+            userB: BOB.uid,
+            members: [ALICE.uid, BOB.uid],
+            userADisplayName: 'Alice Mercer',
+            userBDisplayName: 'Spoofed Name',
+            inviteCode: forceCode,
+            status: 'active',
+            linkedAt: now,
+          },
+        },
+      ])
+    ).toBe(false);
 
-    // Now Alice creates a second pending invite; Bob tries to accept it WITHOUT a new partnership
+    // Valid V2 availability buffers (travel & post-night sleep) and crew trip with ICS source
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}/partnerAvailability/current`, ALICE, {
+        homeTimeZone: 'Europe/London',
+        travelBeforeMinutes: 45,
+        travelAfterMinutes: 40,
+        nightShiftSleepMinutes: 420,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Out-of-bounds buffer (> 720m sleep) rejected
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}/partnerAvailability/current`, ALICE, {
+        nightShiftSleepMinutes: 9999,
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // Valid multi-day cabin crew trip with UTC timestamps & ICS dedup key
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/partnerShifts/ics_jfk_trip_01`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'LHR–JFK 3-day trip',
+        kind: 'trip',
+        shiftCategory: 'travel',
+        startAt: '2026-12-20T09:15:00.000Z',
+        endAt: '2026-12-23T14:30:00.000Z',
+        location: 'Away from home',
+        isAwayFromHome: true,
+        source: 'ics',
+        externalUid: 'crew-uid-2026-12-20',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Shared date_plan allowed for owner, readable by linked partner, never editable by partner
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/sharedEvents/date_01`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'Saturday brunch',
+        kind: 'date_plan',
+        startAt: '2026-12-26T10:30:00.000Z',
+        endAt: '2026-12-26T12:30:00.000Z',
+        location: 'Corner Cafe',
+        sharedNote: 'Window table booked',
+        completed: false,
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Legitimately link Alice & Bob via a fresh code, then verify duplicate invite accept is blocked
+    linkAliceAndBob('SHFT-LINK-1111');
+    expect(engine.canGet(`users/${ALICE.uid}/sharedEvents/date_01`, BOB)).toBe(true);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}/sharedEvents/date_01`, BOB, {
+        title: 'Partner edit',
+        updatedAt: now,
+      })
+    ).toBe(false);
+
     const secondCode = 'SHFT-DUPL-2222';
     expect(
       engine.canCreate(`partnerInvites/${secondCode}`, ALICE, {
@@ -992,6 +1124,7 @@ describe('ShiftLife Firestore Security Rules — Privacy & Isolation Suite', () 
         inviterDisplayName: 'Alice Mercer',
         status: 'pending',
         acceptedByUid: '',
+        acceptedByDisplayName: '',
         createdAt: now,
         expiresAt: future,
         updatedAt: now,
@@ -999,8 +1132,9 @@ describe('ShiftLife Firestore Security Rules — Privacy & Isolation Suite', () 
     ).toBe(true);
     expect(
       engine.canUpdate(`partnerInvites/${secondCode}`, BOB, {
-        status: 'accepted',
+        status: 'awaiting_confirmation',
         acceptedByUid: BOB.uid,
+        acceptedByDisplayName: 'Bob Lin',
         updatedAt: now,
       })
     ).toBe(false);
@@ -1241,7 +1375,91 @@ describe('ShiftLife Firestore Security Rules — Privacy & Isolation Suite', () 
     );
     expect(remainingAliceDocs).toEqual([]);
   });
+
+  it('enforces owner-only rosterCodes and prevents importing screenshots or shifts into a partner schedule', () => {
+    linkAliceAndBob('SHFT-CODE-8821');
+
+    // Alice can save her own learned roster code
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/rosterCodes/rc_e1`, ALICE, {
+        ownerId: ALICE.uid,
+        code: 'E1',
+        label: 'Early',
+        isOff: false,
+        isAwayFromHome: false,
+        startTime: '06:00',
+        endTime: '14:00',
+        shiftCategory: 'day',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Linked partner Bob and unrelated Charlie CANNOT read, list, create, update, or delete Alice's rosterCodes
+    expect(engine.canGet(`users/${ALICE.uid}/rosterCodes/rc_e1`, BOB)).toBe(false);
+    expect(engine.canList(`users/${ALICE.uid}/rosterCodes`, BOB)).toBe(false);
+    expect(engine.canGet(`users/${ALICE.uid}/rosterCodes/rc_e1`, CHARLIE)).toBe(false);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}/rosterCodes/rc_e1`, BOB, {
+        label: 'Hacked',
+        updatedAt: now,
+      })
+    ).toBe(false);
+    expect(engine.canDelete(`users/${ALICE.uid}/rosterCodes/rc_e1`, BOB)).toBe(false);
+
+    // Alice can import screenshot shifts into HER OWN schedule with source='screenshot'
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/partnerShifts/ss_20261220_0`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'Early',
+        kind: 'shift',
+        shiftCategory: 'day',
+        startAt: '2026-12-20T06:00:00.000Z',
+        endAt: '2026-12-20T14:00:00.000Z',
+        location: '',
+        isAwayFromHome: false,
+        source: 'screenshot',
+        externalUid: 'ss:2026-12-20:0',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Reject storing any screenshot image field inside partnerShifts
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/partnerShifts/ss_bad`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'Early',
+        kind: 'shift',
+        shiftCategory: 'day',
+        startAt: '2026-12-20T06:00:00.000Z',
+        endAt: '2026-12-20T14:00:00.000Z',
+        location: '',
+        source: 'screenshot',
+        screenshotBase64: 'data:image/png;base64,AAA',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // Linked partner Bob CANNOT import shifts into Alice's schedule (each user into their own schedule only)
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/partnerShifts/ss_bob_inject`, BOB, {
+        ownerId: ALICE.uid,
+        title: 'Injected',
+        kind: 'shift',
+        shiftCategory: 'day',
+        startAt: '2026-12-21T06:00:00.000Z',
+        endAt: '2026-12-21T14:00:00.000Z',
+        location: '',
+        source: 'screenshot',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(false);
+  });
 });
+
 
 
 

@@ -1,17 +1,31 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  Copy,
+  AlertCircle,
+  CalendarArrowUp,
+  CalendarHeart,
   Check,
-  Link2,
-  Unlink,
-  ShieldCheck,
-  Lock,
-  Eye,
+  CheckCircle2,
+  Circle,
   Clock,
+  Copy,
+  Eye,
+  Home,
+  Link2,
+  Pencil,
+  Plane,
+  Plus,
+  SlidersHorizontal,
+  Sparkles,
+  Sun,
+  Trash2,
+  Unlink,
+  UserCheck,
   XCircle,
 } from 'lucide-react';
 import type {
+  AvailabilityStatus,
   DayOverride,
+  EventKind,
   ManualShift,
   PartnerAvailability,
   PartnerInvite,
@@ -23,25 +37,42 @@ import type {
   UserAccount,
 } from '../types';
 import {
-  acceptPartnerInviteAtomically,
+  acceptPartnerInviteForConfirmation,
+  confirmPartnerInviteAtomically,
+  createEventOrReminder,
   createPartnerInvite,
+  deleteEventOrReminder,
+  deletePartnerShiftOnly,
   lookupPartnerInvite,
   revokePartnerInvite,
+  toggleEventCompleted,
   unlinkPartnershipImmediately,
+  updateAvailabilitySettings,
 } from '../services/firestoreService';
 import {
+  addDays,
   DEFAULT_TIME_ZONE,
-  findUpcomingTogetherWindows,
+  formatCountdownParts,
   formatMinutesAsHours,
-  generateRotaRange,
   getIsoDateInTimeZone,
+  resolveWallClockToUtcMs,
 } from '../utils/rotaEngine';
-import { getShiftColorStyle } from '../utils/shiftColors';
-import { formatShortDate, formatTimeRange } from '../utils/format';
+import {
+  buildCombinedCalendarDays,
+  computeTogetherInsights,
+  extractAvailabilityBuffers,
+  formatUtcInHomeDateTime,
+  parseUtcOrLocalTimestamp,
+  type BusyReason,
+} from '../utils/togetherEngine';
+import { CombinedTogetherCalendar } from './CombinedTogetherCalendar';
+import { CrewDutyAndImportModal } from './CrewDutyAndImportModal';
+import { PartnerPrivacyPreview } from './PartnerPrivacyPreview';
 
 interface Props {
   uid: string;
   account: UserAccount;
+  myAvailability: PartnerAvailability | null;
   partnership: Partnership | null;
   extraPartnerships?: Partnership[];
   partnerDisplayName: string | null;
@@ -58,19 +89,45 @@ interface Props {
   mySharedEvents: SharedEvent[];
   partnerSharedEvents: SharedEvent[];
   myInvites: PartnerInvite[];
+  acceptedInvites: PartnerInvite[];
+  privateEventsCount: number;
   initialInviteCode: string | null;
   onClearInitialInvite: () => void;
+  onOpenRosterImport: (tab?: 'screenshot' | 'ics' | 'codes') => void;
 }
 
-const STATUS_DISPLAY: Record<string, string> = {
-  working: 'Working',
-  sleeping: 'Sleeping',
-  away: 'Away',
-  free: 'Free',
+const HOME_TIME_ZONES = [
+  'Europe/London',
+  'UTC',
+  'Europe/Dublin',
+  'Europe/Paris',
+  'Europe/Berlin',
+  'Europe/Madrid',
+  'Europe/Rome',
+  'America/New_York',
+  'America/Chicago',
+  'America/Denver',
+  'America/Los_Angeles',
+  'Asia/Dubai',
+  'Asia/Singapore',
+  'Australia/Sydney',
+];
+
+const STATUS_OPTIONS: Array<{ value: AvailabilityStatus; label: string }> = [
+  { value: 'free', label: 'Free' },
+  { value: 'working', label: 'Working' },
+  { value: 'sleeping', label: 'Sleeping' },
+  { value: 'away', label: 'Away' },
+];
+
+const BUSY_REASON_TEXT: Record<BusyReason, string> = {
+  trip_away: 'away on trip',
+  work: 'on shift',
+  sleep: 'post-night sleep',
+  travel: 'travelling',
 };
 
-function formatWindowDate(iso: string, todayIso: string): string {
-  if (iso === todayIso) return 'Today';
+function formatShortDate(iso: string): string {
   const [y, m, d] = iso.split('-').map(Number);
   return new Intl.DateTimeFormat('en-GB', {
     weekday: 'short',
@@ -80,9 +137,26 @@ function formatWindowDate(iso: string, todayIso: string): string {
   }).format(new Date(Date.UTC(y, m - 1, d)));
 }
 
+function formatDateRange(startIso: string, endIso: string): string {
+  if (startIso === endIso) return formatShortDate(startIso);
+  return `${formatShortDate(startIso)} – ${formatShortDate(endIso)}`;
+}
+
+function formatInviteExpiry(invite: PartnerInvite, nowMs: number): string {
+  const expMs = invite.expiresAt?.toMillis?.() ?? 0;
+  if (!expMs) return 'Expires in 24h';
+  const diff = expMs - nowMs;
+  if (diff <= 0) return 'Expired';
+  const hrs = Math.floor(diff / 3_600_000);
+  const mins = Math.floor((diff % 3_600_000) / 60_000);
+  if (hrs >= 1) return `Expires in ${hrs}h ${mins}m`;
+  return `Expires in ${Math.max(1, mins)}m`;
+}
+
 export const TogetherView: React.FC<Props> = ({
   uid,
   account,
+  myAvailability,
   partnership,
   extraPartnerships = [],
   partnerDisplayName,
@@ -99,9 +173,24 @@ export const TogetherView: React.FC<Props> = ({
   mySharedEvents,
   partnerSharedEvents,
   myInvites,
+  acceptedInvites,
+  privateEventsCount,
   initialInviteCode,
   onClearInitialInvite,
+  onOpenRosterImport,
 }) => {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [showPrivacyPreview, setShowPrivacyPreview] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  // Crew duty / .ics import modal
+  const [crewModal, setCrewModal] = useState<{
+    open: boolean;
+    tab: 'manual' | 'ics';
+    editing: PartnerShift | null;
+  }>({ open: false, tab: 'manual', editing: null });
+
+  // Partner two-step linking state
   const [creatingInvite, setCreatingInvite] = useState(false);
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
   const [codeInput, setCodeInput] = useState(initialInviteCode || '');
@@ -109,64 +198,285 @@ export const TogetherView: React.FC<Props> = ({
   const [lookupError, setLookupError] = useState<string | null>(null);
   const [lookingUp, setLookingUp] = useState(false);
   const [accepting, setAccepting] = useState(false);
+  const [confirmingCode, setConfirmingCode] = useState<string | null>(null);
   const [confirmUnlink, setConfirmUnlink] = useState(false);
   const [unlinking, setUnlinking] = useState(false);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // Combined calendar 14-day window offset
+  const [calendarOffsetDays, setCalendarOffsetDays] = useState(0);
+
+  // Travel / sleep buffers & status settings editor
+  const homeTz = myAvailability?.homeTimeZone || myRotaConfig?.timeZone || DEFAULT_TIME_ZONE;
+  const myBuffers = useMemo(() => extractAvailabilityBuffers(myAvailability), [myAvailability]);
+  const partnerBuffers = useMemo(
+    () => extractAvailabilityBuffers(partnerAvailability),
+    [partnerAvailability]
+  );
+
+  const [showBufferEditor, setShowBufferEditor] = useState(false);
+  const [statusDraft, setStatusDraft] = useState<AvailabilityStatus>(
+    myAvailability?.status ?? 'free'
+  );
+  const [tzDraft, setTzDraft] = useState(homeTz);
+  const [travelBeforeDraft, setTravelBeforeDraft] = useState(myBuffers.travelBeforeMinutes);
+  const [travelAfterDraft, setTravelAfterDraft] = useState(myBuffers.travelAfterMinutes);
+  const [nightSleepHoursDraft, setNightSleepHoursDraft] = useState(
+    Math.round((myBuffers.nightShiftSleepMinutes / 60) * 2) / 2
+  );
+  const [savingBuffers, setSavingBuffers] = useState(false);
 
   useEffect(() => {
-    const id = window.setInterval(() => setNowMs(Date.now()), 60_000);
+    setStatusDraft(myAvailability?.status ?? 'free');
+    setTzDraft(myAvailability?.homeTimeZone || myRotaConfig?.timeZone || DEFAULT_TIME_ZONE);
+    setTravelBeforeDraft(myBuffers.travelBeforeMinutes);
+    setTravelAfterDraft(myBuffers.travelAfterMinutes);
+    setNightSleepHoursDraft(Math.round((myBuffers.nightShiftSleepMinutes / 60) * 2) / 2);
+  }, [myAvailability, myRotaConfig?.timeZone, myBuffers]);
+
+  // Shared event / date plan / reminder form
+  const todayIso = useMemo(() => getIsoDateInTimeZone(nowMs, homeTz), [nowMs, homeTz]);
+  const [showAddShared, setShowAddShared] = useState(false);
+  const [sharedKind, setSharedKind] = useState<EventKind>('date_plan');
+  const [sharedTitle, setSharedTitle] = useState('');
+  const [sharedDate, setSharedDate] = useState(todayIso);
+  const [sharedStartTime, setSharedStartTime] = useState('19:00');
+  const [sharedEndTime, setSharedEndTime] = useState('21:30');
+  const [sharedLocation, setSharedLocation] = useState('');
+  const [sharedNote, setSharedNote] = useState('');
+  const [savingShared, setSavingShared] = useState(false);
+  const [sharedError, setSharedError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 30_000);
     return () => window.clearInterval(id);
   }, []);
 
   useEffect(() => {
-    if (initialInviteCode && !partnership) {
-      setCodeInput(initialInviteCode);
-      void runLookup(initialInviteCode);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialInviteCode, partnership]);
+    if (!notice) return;
+    const t = window.setTimeout(() => setNotice(null), 5000);
+    return () => window.clearTimeout(t);
+  }, [notice]);
 
-  const runLookup = async (raw: string) => {
-    setLookupError(null);
-    setLookedUpInvite(null);
-    const cleaned = raw.trim().toUpperCase();
-    if (!cleaned) return;
+  // Auto-lookup initial ?invite= code when signed in and not yet linked
+  useEffect(() => {
+    if (!initialInviteCode || partnership) return;
+    setCodeInput(initialInviteCode);
     setLookingUp(true);
-    try {
-      const invite = await lookupPartnerInvite(cleaned);
-      if (!invite) {
-        setLookupError(
-          'Invitation code not found or no longer active. Ask your partner for a fresh code.'
-        );
-      } else if (invite.status !== 'pending') {
-        setLookupError(`This invitation is no longer active (${invite.status}).`);
-      } else if (invite.inviterUid === uid) {
-        setLookupError('This is your own invitation code. Share it with your partner instead.');
-      } else if (invite.expiresAt && invite.expiresAt.toMillis() < Date.now()) {
-        setLookupError('This invitation code has expired. Ask your partner for a new one.');
-      } else {
-        setLookedUpInvite(invite);
-      }
-    } catch (err) {
-      setLookupError(err instanceof Error ? err.message : 'Unable to verify code.');
-    } finally {
-      setLookingUp(false);
-    }
-  };
+    setLookupError(null);
+    lookupPartnerInvite(initialInviteCode)
+      .then((inv) => {
+        if (!inv) {
+          setLookupError('This invite code was not found or has expired.');
+        } else if (inv.inviterUid === uid) {
+          setLookupError('That is your own invite code.');
+        } else if (inv.status !== 'pending') {
+          setLookupError('This invite code is no longer active.');
+        } else {
+          setLookedUpInvite(inv);
+        }
+      })
+      .catch(() => setLookupError('Could not check that invite code.'))
+      .finally(() => setLookingUp(false));
+  }, [initialInviteCode, partnership, uid]);
 
-  const handleGenerateInvite = async () => {
+  const partnerFirstName = useMemo(
+    () => (partnerDisplayName ? partnerDisplayName.trim().split(/\s+/)[0] : 'Partner'),
+    [partnerDisplayName]
+  );
+
+  // Active sent invites (unexpired pending + awaiting_confirmation)
+  const awaitingMyConfirmation = useMemo(
+    () =>
+      myInvites.filter(
+        (inv) =>
+          inv.status === 'awaiting_confirmation' &&
+          (inv.expiresAt?.toMillis?.() ?? Infinity) > nowMs
+      ),
+    [myInvites, nowMs]
+  );
+
+  const pendingSentInvites = useMemo(
+    () =>
+      myInvites.filter(
+        (inv) => inv.status === 'pending' && (inv.expiresAt?.toMillis?.() ?? Infinity) > nowMs
+      ),
+    [myInvites, nowMs]
+  );
+
+  const myWaitingAcceptances = useMemo(
+    () =>
+      acceptedInvites.filter(
+        (inv) =>
+          inv.status === 'awaiting_confirmation' &&
+          (inv.expiresAt?.toMillis?.() ?? Infinity) > nowMs
+      ),
+    [acceptedInvites, nowMs]
+  );
+
+  // Merged shared events (mine + partner's read-only)
+  const mergedSharedEvents = useMemo(() => {
+    const mine = mySharedEvents.map((ev) => ({
+      ...ev,
+      isMine: true,
+      ownerLabel: 'You',
+    }));
+    const theirs = partnerSharedEvents.map((ev) => ({
+      ...ev,
+      isMine: false,
+      ownerLabel: partnerFirstName,
+    }));
+    return [...mine, ...theirs].sort((a, b) => a.startAt.localeCompare(b.startAt));
+  }, [mySharedEvents, partnerSharedEvents, partnerFirstName]);
+
+  // Together engine computations
+  const insights = useMemo(() => {
+    if (!partnership) return null;
+    return computeTogetherInsights({
+      nowMs,
+      homeTimeZone: homeTz,
+      mySchedule: {
+        rotaConfig: myRotaConfig,
+        shiftTypes: myShiftTypes,
+        dayOverrides: myDayOverrides,
+        manualShifts: myManualShifts,
+        partnerShifts: myShifts,
+        buffers: myBuffers,
+        homeTimeZone: homeTz,
+      },
+      partnerSchedule: {
+        rotaConfig: partnerRotaConfig,
+        shiftTypes: partnerShiftTypes,
+        manualShifts: partnerManualShifts,
+        partnerShifts,
+        buffers: partnerBuffers,
+        homeTimeZone: partnerAvailability?.homeTimeZone || partnerRotaConfig?.timeZone || homeTz,
+      },
+    });
+  }, [
+    partnership,
+    nowMs,
+    homeTz,
+    myRotaConfig,
+    myShiftTypes,
+    myDayOverrides,
+    myManualShifts,
+    myShifts,
+    myBuffers,
+    partnerRotaConfig,
+    partnerShiftTypes,
+    partnerManualShifts,
+    partnerShifts,
+    partnerBuffers,
+    partnerAvailability?.homeTimeZone,
+  ]);
+
+  const calendarStartIso = useMemo(
+    () => addDays(todayIso, calendarOffsetDays),
+    [todayIso, calendarOffsetDays]
+  );
+
+  const combinedDays = useMemo(() => {
+    if (!partnership) return [];
+    return buildCombinedCalendarDays({
+      startDateIso: calendarStartIso,
+      dayCount: 14,
+      todayIso,
+      homeTimeZone: homeTz,
+      mySchedule: {
+        rotaConfig: myRotaConfig,
+        shiftTypes: myShiftTypes,
+        dayOverrides: myDayOverrides,
+        manualShifts: myManualShifts,
+        partnerShifts: myShifts,
+        buffers: myBuffers,
+        homeTimeZone: homeTz,
+      },
+      partnerSchedule: {
+        rotaConfig: partnerRotaConfig,
+        shiftTypes: partnerShiftTypes,
+        manualShifts: partnerManualShifts,
+        partnerShifts,
+        buffers: partnerBuffers,
+        homeTimeZone: partnerAvailability?.homeTimeZone || partnerRotaConfig?.timeZone || homeTz,
+      },
+      mergedSharedEvents,
+    });
+  }, [
+    partnership,
+    calendarStartIso,
+    todayIso,
+    homeTz,
+    myRotaConfig,
+    myShiftTypes,
+    myDayOverrides,
+    myManualShifts,
+    myShifts,
+    myBuffers,
+    partnerRotaConfig,
+    partnerShiftTypes,
+    partnerManualShifts,
+    partnerShifts,
+    partnerBuffers,
+    partnerAvailability?.homeTimeZone,
+    mergedSharedEvents,
+  ]);
+
+  const upcomingMyDuties = useMemo(() => {
+    const cutoff = nowMs - 24 * 3_600_000;
+    return [...myShifts]
+      .filter((s) => {
+        const endMs = parseUtcOrLocalTimestamp(s.endAt, homeTz);
+        return Number.isNaN(endMs) || endMs >= cutoff;
+      })
+      .sort((a, b) => a.startAt.localeCompare(b.startAt));
+  }, [myShifts, nowMs, homeTz]);
+
+  // Handlers
+  const handleCreateInvite = async () => {
     setCreatingInvite(true);
     try {
       await createPartnerInvite(uid, account.displayName);
+      setNotice('24-hour partner invite code created.');
     } finally {
       setCreatingInvite(false);
     }
   };
 
-  const handleCopy = async (text: string, id: string) => {
-    await navigator.clipboard.writeText(text);
-    setCopiedCode(id);
-    setTimeout(() => setCopiedCode(null), 2000);
+  const handleCopyText = async (text: string, key: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedCode(key);
+      window.setTimeout(() => setCopiedCode(null), 2000);
+    } catch {
+      // Fallback ignored cleanly
+    }
+  };
+
+  const handleLookupCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLookupError(null);
+    setLookedUpInvite(null);
+    const cleaned = codeInput.trim().toUpperCase();
+    if (!cleaned) return;
+    setLookingUp(true);
+    try {
+      const inv = await lookupPartnerInvite(cleaned);
+      if (!inv) {
+        setLookupError('Invite code not found or expired.');
+      } else if (inv.inviterUid === uid) {
+        setLookupError('You cannot use your own invite code.');
+      } else if (inv.status !== 'pending') {
+        setLookupError('This invite code has already been used or revoked.');
+      } else if ((inv.expiresAt?.toMillis?.() ?? Infinity) <= Date.now()) {
+        setLookupError('This invite code has expired (24-hour limit).');
+      } else {
+        setLookedUpInvite(inv);
+      }
+    } catch {
+      setLookupError('Could not look up invite code.');
+    } finally {
+      setLookingUp(false);
+    }
   };
 
   const handleAcceptInvite = async () => {
@@ -174,14 +484,27 @@ export const TogetherView: React.FC<Props> = ({
     setAccepting(true);
     setLookupError(null);
     try {
-      await acceptPartnerInviteAtomically(uid, account.displayName, lookedUpInvite);
+      await acceptPartnerInviteForConfirmation(uid, account.displayName, lookedUpInvite);
       setLookedUpInvite(null);
       setCodeInput('');
       onClearInitialInvite();
+      setNotice(
+        `Accepted ${lookedUpInvite.inviterDisplayName}’s code. Waiting for them to confirm.`
+      );
     } catch (err) {
-      setLookupError(err instanceof Error ? err.message : 'Unable to link partner.');
+      setLookupError(err instanceof Error ? err.message : 'Could not accept invite.');
     } finally {
       setAccepting(false);
+    }
+  };
+
+  const handleConfirmPartner = async (invite: PartnerInvite) => {
+    setConfirmingCode(invite.inviteCode);
+    try {
+      await confirmPartnerInviteAtomically(uid, invite);
+      setNotice(`Linked with ${invite.acceptedByDisplayName}.`);
+    } finally {
+      setConfirmingCode(null);
     }
   };
 
@@ -190,565 +513,1111 @@ export const TogetherView: React.FC<Props> = ({
     setUnlinking(true);
     try {
       await unlinkPartnershipImmediately(partnership.pairId);
+      for (const extra of extraPartnerships) {
+        await unlinkPartnershipImmediately(extra.pairId);
+      }
       setConfirmUnlink(false);
+      setNotice('Unlinked. Partner access stopped immediately.');
     } finally {
       setUnlinking(false);
     }
   };
 
-  const timeZone = myRotaConfig?.timeZone || DEFAULT_TIME_ZONE;
-  const todayIso = useMemo(() => getIsoDateInTimeZone(nowMs, timeZone), [nowMs, timeZone]);
+  const handleSaveBuffers = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingBuffers(true);
+    try {
+      await updateAvailabilitySettings(uid, account.displayName, {
+        status: statusDraft,
+        homeTimeZone: tzDraft,
+        travelBeforeMinutes: travelBeforeDraft,
+        travelAfterMinutes: travelAfterDraft,
+        nightShiftSleepMinutes: Math.round(nightSleepHoursDraft * 60),
+      });
+      setShowBufferEditor(false);
+      setNotice('Travel, sleep, and availability settings updated.');
+    } finally {
+      setSavingBuffers(false);
+    }
+  };
 
-  const pendingInvites = useMemo(
-    () => myInvites.filter((i) => i.status === 'pending'),
-    [myInvites]
-  );
+  const handleQuickStatusChange = async (nextStatus: AvailabilityStatus) => {
+    setStatusDraft(nextStatus);
+    await updateAvailabilitySettings(uid, account.displayName, {
+      status: nextStatus,
+      homeTimeZone: homeTz,
+      travelBeforeMinutes: myBuffers.travelBeforeMinutes,
+      travelAfterMinutes: myBuffers.travelAfterMinutes,
+      nightShiftSleepMinutes: myBuffers.nightShiftSleepMinutes,
+    });
+  };
 
-  // Partner's next 7 days from their read-only repeating pattern + manual shifts
-  const partnerNext7Days = useMemo(() => {
-    if (!partnership) return [];
-    const partnerHasSchedule =
-      Boolean(partnerRotaConfig && partnerRotaConfig.cycleDays.length > 0) ||
-      partnerManualShifts.length > 0;
-    if (!partnerHasSchedule) return [];
-    return generateRotaRange(
-      todayIso,
-      7,
-      partnerRotaConfig,
-      partnerShiftTypes,
-      [],
-      partnerManualShifts
+  const handleCreateSharedEvent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSharedError(null);
+    const trimmed = sharedTitle.trim();
+    if (!trimmed) {
+      setSharedError('Add a title for your shared plan or reminder.');
+      return;
+    }
+    const startUtcMs = resolveWallClockToUtcMs(sharedDate, sharedStartTime, homeTz, true);
+    let endUtcMs =
+      sharedKind === 'reminder'
+        ? startUtcMs
+        : resolveWallClockToUtcMs(sharedDate, sharedEndTime, homeTz, true);
+    if (sharedKind !== 'reminder' && endUtcMs <= startUtcMs) {
+      endUtcMs = resolveWallClockToUtcMs(addDays(sharedDate, 1), sharedEndTime, homeTz, true);
+    }
+
+    setSavingShared(true);
+    try {
+      await createEventOrReminder(uid, {
+        title: trimmed,
+        kind: sharedKind,
+        startAt: new Date(startUtcMs).toISOString(),
+        endAt: sharedKind === 'reminder' ? '' : new Date(endUtcMs).toISOString(),
+        location: sharedLocation.trim(),
+        note: sharedNote.trim(),
+        isShared: true,
+      });
+      setSharedTitle('');
+      setSharedLocation('');
+      setSharedNote('');
+      setShowAddShared(false);
+      setNotice('Shared item added.');
+    } catch (err) {
+      setSharedError(err instanceof Error ? err.message : 'Could not save shared item.');
+    } finally {
+      setSavingShared(false);
+    }
+  };
+
+  // Dedicated "What my partner can see" screen
+  if (showPrivacyPreview) {
+    return (
+      <PartnerPrivacyPreview
+        isLinked={Boolean(partnership)}
+        partnerDisplayName={partnerDisplayName}
+        myAvailability={myAvailability}
+        myRotaConfig={myRotaConfig}
+        myShiftTypes={myShiftTypes}
+        myManualShifts={myManualShifts}
+        myPartnerShifts={myShifts}
+        mySharedEvents={mySharedEvents}
+        myDayOverrides={myDayOverrides}
+        privateEventsCount={privateEventsCount}
+        onBack={() => setShowPrivacyPreview(false)}
+      />
     );
-  }, [partnership, todayIso, partnerRotaConfig, partnerShiftTypes, partnerManualShifts]);
+  }
 
-  const upcomingPartnerShifts = useMemo(() => {
-    return partnerShifts
-      .filter((s) => new Date(s.endAt).getTime() >= nowMs)
-      .sort((a, b) => a.startAt.localeCompare(b.startAt));
-  }, [partnerShifts, nowMs]);
-
-  const mergedSharedEvents = useMemo(() => {
-    const mine = mySharedEvents.map((e) => ({ ...e, ownerLabel: 'You' }));
-    const theirs = partnerSharedEvents.map((e) => ({
-      ...e,
-      ownerLabel: partnerDisplayName || 'Partner',
-    }));
-    return [...mine, ...theirs].sort((a, b) => a.startAt.localeCompare(b.startAt));
-  }, [mySharedEvents, partnerSharedEvents, partnerDisplayName]);
-
-  const mutualFreeWindows = useMemo(() => {
-    if (!partnership) return [];
-    return findUpcomingTogetherWindows(
-      nowMs,
-      {
-        rotaConfig: myRotaConfig,
-        shiftTypes: myShiftTypes,
-        dayOverrides: myDayOverrides,
-        manualShifts: myManualShifts,
-        partnerShifts: myShifts,
-      },
-      {
-        rotaConfig: partnerRotaConfig,
-        shiftTypes: partnerShiftTypes,
-        manualShifts: partnerManualShifts,
-        partnerShifts,
-      },
-      14,
-      90
-    );
-  }, [
-    partnership,
-    nowMs,
-    myRotaConfig,
-    myShiftTypes,
-    myDayOverrides,
-    myManualShifts,
-    myShifts,
-    partnerRotaConfig,
-    partnerShiftTypes,
-    partnerManualShifts,
-    partnerShifts,
-  ]);
+  const nextTogether = insights?.nextTogetherWindow ?? null;
+  const nextTogetherCountdown = nextTogether
+    ? formatCountdownParts(nextTogether.isNow ? nextTogether.remainingMs : nextTogether.startsInMs)
+    : null;
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+    <div className="space-y-8 sm:space-y-10">
+      {/* Top Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-900 dark:text-slate-50">
+          <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-[#0F172A] dark:text-[#F1F4F8]">
             Together
           </h1>
-          <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-            See when you&apos;re both free and share read-only shift times with one linked partner.
-          </p>
+          {partnership && partnerDisplayName && (
+            <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
+              Linked with{' '}
+              <span className="font-medium text-[#0F172A] dark:text-[#F1F4F8]">
+                {partnerDisplayName}
+              </span>
+              {partnerAvailability?.status ? (
+                <span>
+                  {' '}
+                  ·{' '}
+                  {STATUS_OPTIONS.find((s) => s.value === partnerAvailability.status)?.label ||
+                    partnerAvailability.status}
+                </span>
+              ) : null}
+            </p>
+          )}
         </div>
 
-        {partnership && (
+        <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => setConfirmUnlink(true)}
-            className="min-h-[44px] px-4 py-2 rounded-2xl border border-rose-300 dark:border-rose-500/40 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap cursor-pointer"
+            onClick={() => setShowPrivacyPreview(true)}
+            className="tap-press min-h-[44px] px-3.5 rounded-xl border border-slate-900/10 dark:border-white/10 bg-white dark:bg-[#111B2E] text-xs sm:text-sm font-medium text-[#0F172A] dark:text-[#F1F4F8] inline-flex items-center gap-2 cursor-pointer"
           >
-            <Unlink className="w-4 h-4" />
-            <span>Unlink partner</span>
+            <Eye className="w-4 h-4 text-teal-600 dark:text-teal-400" strokeWidth={1.75} />
+            <span>What my partner can see</span>
           </button>
-        )}
-      </div>
 
-      {/* UNLINKED STATE: Invite or Accept */}
-      {!partnership && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-          {/* Card 1: Create Invitation */}
-          <div className="rounded-3xl border border-slate-200/80 dark:border-white/[0.08] bg-white dark:bg-[#111726] p-6 space-y-5">
-            <div className="space-y-1">
-              <h2 className="text-lg font-bold text-slate-900 dark:text-slate-50">
-                Invite your partner
-              </h2>
-              <p className="text-sm text-slate-500 dark:text-slate-400 leading-relaxed">
-                Create a private one-time code and send it to your partner. Sharing only starts
-                once they accept.
-              </p>
-            </div>
-
+          {partnership && !confirmUnlink && (
             <button
               type="button"
-              disabled={creatingInvite}
-              onClick={() => void handleGenerateInvite()}
-              className="w-full min-h-[48px] rounded-2xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+              onClick={() => setConfirmUnlink(true)}
+              aria-label="Unlink partner"
+              className="tap-press min-h-[44px] px-3 rounded-xl text-xs sm:text-sm font-medium text-slate-500 dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-500/10 inline-flex items-center gap-1.5 cursor-pointer"
             >
-              <Link2 className="w-4 h-4" />
-              <span>{creatingInvite ? 'Creating code...' : 'Create invitation code'}</span>
+              <Unlink className="w-4 h-4" strokeWidth={1.75} />
+              <span className="hidden sm:inline">Unlink</span>
             </button>
+          )}
+        </div>
+      </div>
 
-            {pendingInvites.length > 0 && (
-              <div className="space-y-3 pt-3 border-t border-slate-200/70 dark:border-white/[0.07]">
-                <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                  Active invitations
-                </p>
-                {pendingInvites.map((inv) => {
-                  const shareUrl = `${window.location.origin}/?invite=${encodeURIComponent(
-                    inv.inviteCode
-                  )}`;
-                  return (
-                    <div
-                      key={inv.inviteCode}
-                      className="rounded-2xl border border-slate-200/80 dark:border-white/[0.08] bg-slate-50 dark:bg-white/[0.03] p-3.5 space-y-2.5"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono-tabular text-sm font-bold text-slate-900 dark:text-slate-100">
-                          {inv.inviteCode}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => void revokePartnerInvite(inv.inviteCode)}
-                          className="text-xs font-medium text-rose-600 dark:text-rose-400 hover:underline inline-flex items-center gap-1 cursor-pointer min-h-[36px] px-2"
-                        >
-                          <XCircle className="w-3.5 h-3.5" />
-                          <span>Revoke</span>
-                        </button>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => void handleCopy(inv.inviteCode, `code-${inv.inviteCode}`)}
-                          className="flex-1 min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#0D1220] text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                        >
-                          {copiedCode === `code-${inv.inviteCode}` ? (
-                            <Check className="w-3.5 h-3.5 text-amber-500" />
-                          ) : (
-                            <Copy className="w-3.5 h-3.5" />
-                          )}
-                          <span>
-                            {copiedCode === `code-${inv.inviteCode}` ? 'Copied code' : 'Copy code'}
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleCopy(shareUrl, `link-${inv.inviteCode}`)}
-                          className="flex-1 min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#0D1220] text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                        >
-                          {copiedCode === `link-${inv.inviteCode}` ? (
-                            <Check className="w-3.5 h-3.5 text-amber-500" />
-                          ) : (
-                            <Copy className="w-3.5 h-3.5" />
-                          )}
-                          <span>
-                            {copiedCode === `link-${inv.inviteCode}` ? 'Copied link' : 'Copy link'}
-                          </span>
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+      {/* Inline Toast Notice */}
+      {notice && (
+        <div
+          role="status"
+          className="px-4 py-3 rounded-xl bg-teal-500/12 border border-teal-500/25 text-sm text-teal-900 dark:text-teal-200 flex items-center justify-between gap-2"
+        >
+          <span>{notice}</span>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            className="text-xs font-medium opacity-75 hover:opacity-100 cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* Unlink Confirmation Strip */}
+      {partnership && confirmUnlink && (
+        <div className="p-4 rounded-2xl bg-rose-500/10 border border-rose-500/25 flex flex-wrap items-center justify-between gap-3">
+          <div className="text-sm text-rose-900 dark:text-rose-200">
+            <p className="font-semibold">Unlink from {partnerDisplayName}?</p>
+            <p className="text-xs opacity-85 mt-0.5">
+              Access to each other’s schedules and shared items stops immediately.
+            </p>
           </div>
-
-          {/* Card 2: Accept Invitation */}
-          <div className="rounded-3xl border border-slate-200/80 dark:border-white/[0.08] bg-white dark:bg-[#111726] p-6 space-y-5">
-            <div className="space-y-1">
-              <h2 className="text-lg font-bold text-slate-900 dark:text-slate-50">
-                Accept a partner invitation
-              </h2>
-              <p className="text-sm text-slate-500 dark:text-slate-400 leading-relaxed">
-                Enter your partner&apos;s code to see who invited you before linking.
-              </p>
-            </div>
-
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                void runLookup(codeInput);
-              }}
-              className="flex flex-col sm:flex-row gap-2.5"
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setConfirmUnlink(false)}
+              className="tap-press min-h-[40px] px-3.5 rounded-xl text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-900/[0.06] dark:hover:bg-white/[0.06] cursor-pointer"
             >
-              <input
-                value={codeInput}
-                onChange={(e) => setCodeInput(e.target.value.toUpperCase())}
-                placeholder="SHFT-XXXX-XXXX-XXXX"
-                maxLength={32}
-                className="flex-1 min-h-[48px] rounded-2xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3.5 font-mono-tabular text-sm text-slate-900 dark:text-slate-100 uppercase"
-              />
-              <button
-                type="submit"
-                disabled={lookingUp || !codeInput.trim()}
-                className="min-h-[48px] px-5 rounded-2xl border border-slate-200 dark:border-white/[0.12] bg-slate-900 dark:bg-white/[0.08] text-white text-sm font-semibold hover:opacity-90 cursor-pointer disabled:opacity-50 whitespace-nowrap"
-              >
-                {lookingUp ? 'Checking...' : 'Check code'}
-              </button>
-            </form>
-
-            {lookupError && (
-              <p className="text-sm text-rose-600 dark:text-rose-400" role="alert">
-                {lookupError}
-              </p>
-            )}
-
-            {lookedUpInvite && (
-              <div className="rounded-2xl border border-amber-500/40 bg-amber-500/10 p-4 space-y-3">
-                <p className="text-sm font-bold text-slate-900 dark:text-slate-50">
-                  {lookedUpInvite.inviterDisplayName} invited you to link on ShiftLife
-                </p>
-                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                  You&apos;ll see each other&apos;s shift times, live availability, and shared
-                  events (read-only). Pay, leave, sickness, sleep, notes, and private tasks stay
-                  locked.
-                </p>
-                <button
-                  type="button"
-                  disabled={accepting}
-                  onClick={() => void handleAcceptInvite()}
-                  className="w-full min-h-[46px] rounded-2xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-sm font-bold cursor-pointer disabled:opacity-60"
-                >
-                  {accepting ? 'Linking...' : 'Accept invitation and link'}
-                </button>
-              </div>
-            )}
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={unlinking}
+              onClick={handleUnlink}
+              className="tap-press min-h-[40px] px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+            >
+              {unlinking ? 'Unlinking...' : 'Unlink now'}
+            </button>
           </div>
         </div>
       )}
 
-      {/* LINKED STATE: Live Partner Control View */}
-      {partnership && (
-        <div className="space-y-5">
-          {extraPartnerships.length > 0 && (
+      {/* =================================================================== */}
+      {/* UNLINKED: TWO-STEP 24-HOUR PARTNER LINKING                          */}
+      {/* =================================================================== */}
+      {!partnership && (
+        <section aria-label="Link partner" className="space-y-6">
+          {/* Action Needed: Partner accepted my code — Inviter must confirm */}
+          {awaitingMyConfirmation.map((inv) => (
             <div
-              role="alert"
-              className="rounded-2xl border border-rose-500/45 bg-rose-500/10 p-4 space-y-2.5"
+              key={inv.inviteCode}
+              className="p-5 rounded-2xl bg-amber-500/10 border border-amber-500/35 space-y-4"
             >
-              <p className="text-sm font-bold text-rose-900 dark:text-rose-200">
-                Additional active partner {extraPartnerships.length === 1 ? 'link' : 'links'} detected
-              </p>
-              <p className="text-xs text-rose-800 dark:text-rose-300">
-                Unlink any extra connection below to revoke read-only schedule access immediately.
-              </p>
-              <div className="space-y-2">
-                {extraPartnerships.map((extra) => {
-                  const otherName =
-                    extra.userA === uid ? extra.userBDisplayName : extra.userADisplayName;
-                  return (
-                    <div
-                      key={extra.pairId}
-                      className="flex items-center justify-between gap-2 rounded-xl bg-white/70 dark:bg-black/20 px-3 py-2"
-                    >
-                      <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                        {otherName}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => void unlinkPartnershipImmediately(extra.pairId)}
-                        className="min-h-[36px] px-3 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold cursor-pointer"
-                      >
-                        Unlink now
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
-          {/* Partner live status + Mutual Free Windows */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-            <div className="lg:col-span-5 rounded-3xl border border-slate-200/80 dark:border-white/[0.08] bg-white dark:bg-[#111726] p-6 space-y-4">
-              <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-                <span>Linked partner · Read-only</span>
-                <span className="font-semibold text-amber-600 dark:text-amber-400">Active</span>
-              </div>
-              <div>
-                <h2 className="text-2xl font-extrabold tracking-tight text-slate-900 dark:text-slate-50">
-                  {partnerDisplayName}
-                </h2>
-                <p className="mt-1.5 text-base font-semibold text-slate-800 dark:text-slate-200">
-                  Status: {STATUS_DISPLAY[partnerAvailability?.status || 'free']}
-                </p>
-                {partnerAvailability?.label && (
-                  <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-                    {partnerAvailability.label}
+              <div className="flex items-start gap-3">
+                <UserCheck className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <p className="text-base font-semibold text-[#0F172A] dark:text-[#F1F4F8]">
+                    {inv.acceptedByDisplayName} accepted your invite
                   </p>
-                )}
+                  <p className="text-sm text-slate-600 dark:text-slate-300">
+                    Confirm to link your accounts. Nothing is shared until you confirm.
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                    Code {inv.inviteCode} · {formatInviteExpiry(inv, nowMs)}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={confirmingCode === inv.inviteCode}
+                  onClick={() => handleConfirmPartner(inv)}
+                  className="tap-press min-h-[44px] px-5 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#0B1220] text-sm font-semibold inline-flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                >
+                  <Check className="w-4 h-4" strokeWidth={2.2} />
+                  <span>
+                    {confirmingCode === inv.inviteCode ? 'Confirming...' : 'Confirm link'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => revokePartnerInvite(inv.inviteCode)}
+                  className="tap-press min-h-[44px] px-4 rounded-xl text-sm font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-900/[0.06] dark:hover:bg-white/[0.06] cursor-pointer"
+                >
+                  Decline
+                </button>
               </div>
             </div>
+          ))}
 
-            <div className="lg:col-span-7 rounded-3xl border border-slate-200/80 dark:border-white/[0.08] bg-white dark:bg-[#111726] p-6 space-y-4">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Clock className="w-4 h-4 text-amber-500" />
-                  <h2 className="text-base font-bold text-slate-900 dark:text-slate-50">
-                    Next time together
-                  </h2>
+          {/* Waiting for inviter to confirm (for partner who accepted a code) */}
+          {myWaitingAcceptances.map((inv) => (
+            <div
+              key={inv.inviteCode}
+              className="p-5 rounded-2xl bg-teal-500/[0.08] border border-teal-500/25 flex flex-wrap items-center justify-between gap-4"
+            >
+              <div className="space-y-1">
+                <p className="text-sm font-semibold text-[#0F172A] dark:text-[#F1F4F8]">
+                  Waiting for {inv.inviterDisplayName} to confirm
+                </p>
+                <p className="text-xs text-slate-600 dark:text-slate-400 tabular-nums">
+                  You accepted code {inv.inviteCode}. Once they confirm, your schedules will link
+                  automatically.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => revokePartnerInvite(inv.inviteCode)}
+                className="tap-press min-h-[40px] px-3.5 rounded-xl text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-900/[0.06] dark:hover:bg-white/[0.06] cursor-pointer"
+              >
+                Cancel request
+              </button>
+            </div>
+          ))}
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {/* Card 1: Invite partner */}
+            <div className="p-5 rounded-2xl bg-white dark:bg-[#111B2E] border border-slate-900/[0.08] dark:border-white/[0.08] space-y-4">
+              <div className="space-y-1">
+                <h2 className="text-base font-semibold text-[#0F172A] dark:text-[#F1F4F8]">
+                  Invite partner
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                  Create a one-time code that expires after 24 hours. They sign in, enter the code
+                  and accept, then you confirm.
+                </p>
+              </div>
+
+              {pendingSentInvites.length > 0 ? (
+                <div className="space-y-3">
+                  {pendingSentInvites.map((inv) => {
+                    const shareUrl = `${window.location.origin}/?invite=${encodeURIComponent(
+                      inv.inviteCode
+                    )}`;
+                    return (
+                      <div
+                        key={inv.inviteCode}
+                        className="p-3.5 rounded-xl bg-slate-900/[0.04] dark:bg-white/[0.04] space-y-2.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-lg font-semibold tracking-wider tabular-nums text-[#0F172A] dark:text-[#F1F4F8]">
+                            {inv.inviteCode}
+                          </span>
+                          <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                            {formatInviteExpiry(inv, nowMs)}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleCopyText(inv.inviteCode, `code_${inv.inviteCode}`)}
+                            className="tap-press min-h-[40px] px-3 rounded-lg bg-white dark:bg-[#17233B] border border-slate-900/10 dark:border-white/10 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            {copiedCode === `code_${inv.inviteCode}` ? (
+                              <Check className="w-3.5 h-3.5 text-teal-500" />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5" />
+                            )}
+                            <span>
+                              {copiedCode === `code_${inv.inviteCode}` ? 'Copied' : 'Copy code'}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyText(shareUrl, `link_${inv.inviteCode}`)}
+                            className="tap-press min-h-[40px] px-3 rounded-lg bg-white dark:bg-[#17233B] border border-slate-900/10 dark:border-white/10 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <Link2 className="w-3.5 h-3.5" />
+                            <span>
+                              {copiedCode === `link_${inv.inviteCode}` ? 'Link copied' : 'Copy link'}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => revokePartnerInvite(inv.inviteCode)}
+                            className="tap-press min-h-[40px] px-2.5 rounded-lg text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 inline-flex items-center gap-1 cursor-pointer ml-auto"
+                          >
+                            <XCircle className="w-3.5 h-3.5" />
+                            <span>Revoke</span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
-                <span className="text-xs text-slate-500 dark:text-slate-400">
-                  07:00 – 22:00 overlap
+              ) : (
+                <button
+                  type="button"
+                  disabled={creatingInvite}
+                  onClick={handleCreateInvite}
+                  className="tap-press w-full sm:w-auto min-h-[44px] px-5 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#0B1220] text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                >
+                  <Link2 className="w-4 h-4" strokeWidth={2} />
+                  <span>{creatingInvite ? 'Creating code...' : 'Invite partner'}</span>
+                </button>
+              )}
+            </div>
+
+            {/* Card 2: Enter a partner code */}
+            <div className="p-5 rounded-2xl bg-white dark:bg-[#111B2E] border border-slate-900/[0.08] dark:border-white/[0.08] space-y-4">
+              <div className="space-y-1">
+                <h2 className="text-base font-semibold text-[#0F172A] dark:text-[#F1F4F8]">
+                  Have an invite code?
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                  Enter your partner’s 24-hour code and accept. They will receive a prompt to
+                  confirm the link.
+                </p>
+              </div>
+
+              <form onSubmit={handleLookupCode} className="flex gap-2">
+                <input
+                  type="text"
+                  value={codeInput}
+                  onChange={(e) => setCodeInput(e.target.value.toUpperCase())}
+                  placeholder="SL-XXXX-XXXX"
+                  aria-label="Partner invite code"
+                  className="flex-1 min-w-0 min-h-[44px] px-3.5 rounded-xl bg-[#F4F7FA] dark:bg-[#0B1220] border border-slate-900/10 dark:border-white/10 text-sm font-medium tracking-wider tabular-nums uppercase text-[#0F172A] dark:text-[#F1F4F8]"
+                />
+                <button
+                  type="submit"
+                  disabled={lookingUp || !codeInput.trim()}
+                  className="tap-press min-h-[44px] px-4 rounded-xl bg-slate-900/[0.08] dark:bg-white/[0.1] text-sm font-medium text-[#0F172A] dark:text-[#F1F4F8] cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                >
+                  {lookingUp ? 'Checking...' : 'Check'}
+                </button>
+              </form>
+
+              {lookupError && (
+                <p role="alert" className="text-xs text-rose-600 dark:text-rose-400 flex items-center gap-1.5">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  <span>{lookupError}</span>
+                </p>
+              )}
+
+              {lookedUpInvite && (
+                <div className="p-3.5 rounded-xl bg-teal-500/[0.08] border border-teal-500/25 space-y-3">
+                  <div className="text-xs text-slate-700 dark:text-slate-200">
+                    <p className="font-semibold text-sm">
+                      Invite from {lookedUpInvite.inviterDisplayName}
+                    </p>
+                    <p className="text-slate-500 dark:text-slate-400 mt-0.5">
+                      {formatInviteExpiry(lookedUpInvite, nowMs)} · Only shift/trip times,
+                      availability, and explicitly Shared items are visible.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={accepting}
+                    onClick={handleAcceptInvite}
+                    className="tap-press w-full min-h-[44px] px-4 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#0B1220] text-sm font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    {accepting ? 'Sending acceptance...' : 'Accept invitation'}
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* =================================================================== */}
+      {/* LINKED: TOGETHER HERO, COMBINED CALENDAR & ALL 4 INSIGHTS           */}
+      {/* =================================================================== */}
+      {partnership && insights && (
+        <>
+          {/* 1. NEXT TIME WE ARE TOGETHER */}
+          <section aria-label="Next time we are together" className="space-y-4">
+            <p className="text-sm text-slate-500 dark:text-slate-400">Next time we are together</p>
+
+            {nextTogether && nextTogetherCountdown ? (
+              <div className="space-y-4">
+                <div className="space-y-1">
+                  <h2 className="text-2xl sm:text-3xl font-semibold tracking-tight text-teal-700 dark:text-teal-300 tabular-nums">
+                    {nextTogether.isNow
+                      ? 'Together now'
+                      : `${formatShortDate(nextTogether.date)} · ${nextTogether.startTimeLabel}–${nextTogether.endTimeLabel}`}
+                  </h2>
+                  <p className="text-sm sm:text-base text-[#0F172A] dark:text-[#F1F4F8] tabular-nums">
+                    {nextTogether.isNow ? (
+                      <>
+                        Free until {nextTogether.endTimeLabel} ({formatMinutesAsHours(
+                          Math.round(nextTogether.remainingMs / 60_000)
+                        )}{' '}
+                        remaining)
+                      </>
+                    ) : (
+                      <>
+                        {formatMinutesAsHours(nextTogether.durationMinutes)} together
+                        {nextTogether.isFullDayOff ? ' · Both off all day' : ''}
+                      </>
+                    )}
+                  </p>
+                </div>
+
+                {!nextTogether.isNow && (
+                  <div className="flex items-baseline gap-5 sm:gap-7">
+                    {[
+                      { val: nextTogetherCountdown.days, unit: 'd' },
+                      { val: nextTogetherCountdown.hours, unit: 'h' },
+                      { val: nextTogetherCountdown.minutes, unit: 'm' },
+                    ].map((part) => (
+                      <div key={part.unit} className="flex items-baseline gap-1">
+                        <span className="text-3xl sm:text-4xl font-semibold tabular-nums text-[#0F172A] dark:text-[#F1F4F8] leading-none">
+                          {String(part.val).padStart(2, '0')}
+                        </span>
+                        <span className="text-sm text-slate-400 dark:text-slate-500">
+                          {part.unit}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                  Both at home and off duty · includes travel ({myBuffers.travelBeforeMinutes}m/
+                  {myBuffers.travelAfterMinutes}m) and post-night sleep (
+                  {formatMinutesAsHours(myBuffers.nightShiftSleepMinutes)})
+                </p>
+              </div>
+            ) : (
+              <p className="text-base text-slate-500 dark:text-slate-400">
+                No shared free window of at least 1 hour found in the next 30 days.
+              </p>
+            )}
+          </section>
+
+          {/* 2. COMBINED TWO-LANE CALENDAR */}
+          <div className="pt-8 border-t border-slate-900/[0.07] dark:border-white/[0.07]">
+            <CombinedTogetherCalendar
+              days={combinedDays}
+              partnerFirstName={partnerFirstName}
+              homeTimeZone={homeTz}
+              rangeLabel={formatDateRange(calendarStartIso, addDays(calendarStartIso, 13))}
+              onPrevRange={() => setCalendarOffsetDays((d) => d - 14)}
+              onTodayRange={() => setCalendarOffsetDays(0)}
+              onNextRange={() => setCalendarOffsetDays((d) => d + 14)}
+            />
+          </div>
+
+          {/* 3. DAYS BOTH OFF + TIMES ONLY ONE OF US IS HOME */}
+          <div className="pt-8 border-t border-slate-900/[0.07] dark:border-white/[0.07] grid grid-cols-1 md:grid-cols-2 gap-8">
+            {/* Days we are both off */}
+            <section aria-label="Days we are both off" className="space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-base sm:text-lg font-semibold tracking-tight text-[#0F172A] dark:text-[#F1F4F8] flex items-center gap-2">
+                  <Sun className="w-4 h-4 text-teal-600 dark:text-teal-400" />
+                  <span>Days we are both off</span>
+                </h2>
+                <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                  {insights.bothOffDates.length} in next 90d
                 </span>
               </div>
 
-              {mutualFreeWindows.length === 0 ? (
+              {insights.bothOffRuns.length === 0 ? (
                 <p className="text-sm text-slate-500 dark:text-slate-400">
-                  No 90+ minute overlapping free time found in the next 14 days.
+                  No full days off together in the next 90 days.
                 </p>
               ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  {mutualFreeWindows.slice(0, 6).map((w, idx) => (
+                <div className="divide-y divide-slate-900/[0.06] dark:divide-white/[0.06]">
+                  {insights.bothOffRuns.slice(0, 6).map((run) => (
                     <div
-                      key={`${w.date}-${w.startTimeLabel}-${idx}`}
-                      className={`rounded-2xl border px-4 py-3 flex items-center justify-between gap-2 ${
-                        idx === 0
-                          ? 'border-amber-500/40 bg-amber-500/10'
-                          : 'border-slate-200/80 dark:border-white/[0.07] bg-slate-50 dark:bg-white/[0.03]'
-                      }`}
+                      key={run.startDate}
+                      className="py-3 flex items-center justify-between gap-3"
                     >
-                      <div>
-                        <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                          {w.isNow ? 'Right now · Today' : formatWindowDate(w.date, todayIso)}
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium text-[#0F172A] dark:text-[#F1F4F8] tabular-nums">
+                          {formatDateRange(run.startDate, run.endDate)}
                         </p>
-                        <p className="font-mono-tabular text-sm font-bold text-slate-900 dark:text-slate-50 mt-0.5">
-                          {w.isFullDayOff
-                            ? 'Both off all day'
-                            : `${w.startTimeLabel} – ${w.endTimeLabel}`}
+                        <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                          {run.startsInDays === 0
+                            ? 'Today'
+                            : run.startsInDays === 1
+                              ? 'Tomorrow'
+                              : `In ${run.startsInDays} days`}
                         </p>
                       </div>
-                      <span className="font-mono-tabular text-xs font-semibold text-amber-600 dark:text-amber-400 shrink-0">
+                      <span className="text-sm font-semibold text-teal-700 dark:text-teal-300 tabular-nums shrink-0">
+                        {run.lengthDays} {run.lengthDays === 1 ? 'day' : 'days'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* Times only one of us is home */}
+            <section aria-label="Times only one of us is home" className="space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-base sm:text-lg font-semibold tracking-tight text-[#0F172A] dark:text-[#F1F4F8] flex items-center gap-2">
+                  <Home className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+                  <span>Only one of us is home</span>
+                </h2>
+                <span className="text-xs text-slate-500 dark:text-slate-400">Next 14 days</span>
+              </div>
+
+              {insights.soloHomeWindows.length === 0 ? (
+                <p className="text-sm text-slate-500 dark:text-slate-400">
+                  No solo-home windows in the next 14 days.
+                </p>
+              ) : (
+                <div className="divide-y divide-slate-900/[0.06] dark:divide-white/[0.06]">
+                  {insights.soloHomeWindows.slice(0, 6).map((w, idx) => (
+                    <div
+                      key={`${w.date}_${w.whoIsHome}_${idx}`}
+                      className="py-3 flex items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium text-[#0F172A] dark:text-[#F1F4F8]">
+                          {w.whoIsHome === 'you'
+                            ? 'Only you are home'
+                            : `Only ${partnerFirstName} is home`}
+                        </p>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                          {formatShortDate(w.date)} · {w.startTimeLabel}–{w.endTimeLabel} (
+                          {w.whoIsHome === 'you' ? partnerFirstName : 'You'}{' '}
+                          {BUSY_REASON_TEXT[w.otherReason]})
+                        </p>
+                      </div>
+                      <span className="text-xs font-medium text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
                         {formatMinutesAsHours(w.durationMinutes)}
                       </span>
                     </div>
                   ))}
                 </div>
               )}
-            </div>
+            </section>
           </div>
 
-          {/* Partner Upcoming Shifts (Read-Only) + Shared Events */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-            <div className="space-y-3">
-              <div className="flex items-center justify-between px-1">
-                <h2 className="text-base font-bold text-slate-900 dark:text-slate-50">
-                  {partnerDisplayName}&apos;s next 7 days
-                </h2>
-                <span className="text-xs text-slate-500 dark:text-slate-400">Read-only</span>
-              </div>
+          {/* 4. BEST HOLIDAY WINDOWS IN THE NEXT 12 MONTHS */}
+          <section
+            aria-label="Best holiday windows in the next 12 months"
+            className="pt-8 border-t border-slate-900/[0.07] dark:border-white/[0.07] space-y-4"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-base sm:text-lg font-semibold tracking-tight text-[#0F172A] dark:text-[#F1F4F8] flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-teal-600 dark:text-teal-400" />
+                <span>Best holiday windows (next 12 months)</span>
+              </h2>
+            </div>
 
-              {partnerNext7Days.length > 0 ? (
-                <div className="rounded-3xl border border-slate-200/80 dark:border-white/[0.08] bg-white dark:bg-[#111726] divide-y divide-slate-100 dark:divide-white/[0.06] overflow-hidden">
-                  {partnerNext7Days.map((day) => {
-                    const style = getShiftColorStyle(day.color);
-                    return (
-                      <div
-                        key={day.date}
-                        className="px-4 py-3.5 flex items-center justify-between gap-3"
-                      >
+            {insights.holidayWindows12Months.length === 0 ? (
+              <p className="text-sm text-slate-500 dark:text-slate-400">
+                Add a repeating pattern or upcoming roster dates to discover holiday windows across
+                the next 12 months.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {insights.holidayWindows12Months.slice(0, 6).map((hw) => (
+                  <div
+                    key={`${hw.startDate}_${hw.endDate}`}
+                    className="p-4 rounded-2xl bg-white dark:bg-[#111B2E] border border-slate-900/[0.07] dark:border-white/[0.07] space-y-1.5"
+                  >
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="text-lg font-semibold text-teal-700 dark:text-teal-300 tabular-nums">
+                        {hw.lengthDays} days
+                      </span>
+                      <span className="text-xs text-slate-500 dark:text-slate-400">
+                        {hw.monthLabel}
+                      </span>
+                    </div>
+                    <p className="text-sm font-medium text-[#0F172A] dark:text-[#F1F4F8] tabular-nums">
+                      {formatDateRange(hw.startDate, hw.endDate)}
+                    </p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      {hw.shiftsToCover === 0
+                        ? 'Both off — no leave needed'
+                        : `${hw.shiftsToCover} ${
+                            hw.shiftsToCover === 1 ? 'shift' : 'shifts'
+                          } to cover`}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          {/* 5. SHARED EVENTS, DATE PLANS & REMINDERS */}
+          <section
+            aria-label="Shared events, date plans and reminders"
+            className="pt-8 border-t border-slate-900/[0.07] dark:border-white/[0.07] space-y-4"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <h2 className="text-base sm:text-lg font-semibold tracking-tight text-[#0F172A] dark:text-[#F1F4F8] flex items-center gap-2">
+                <CalendarHeart className="w-4 h-4 text-teal-600 dark:text-teal-400" />
+                <span>Shared plans &amp; reminders</span>
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowAddShared((v) => !v)}
+                className="tap-press min-h-[40px] px-3.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#0B1220] text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Plus className="w-4 h-4" strokeWidth={2.2} />
+                <span>Add shared plan</span>
+              </button>
+            </div>
+
+            {showAddShared && (
+              <form
+                onSubmit={handleCreateSharedEvent}
+                className="p-4 rounded-2xl bg-white dark:bg-[#111B2E] border border-slate-900/[0.08] dark:border-white/[0.08] space-y-3.5"
+              >
+                <div className="flex flex-wrap gap-2">
+                  {(
+                    [
+                      { id: 'date_plan', label: 'Date plan' },
+                      { id: 'event', label: 'Shared event' },
+                      { id: 'reminder', label: 'Reminder' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setSharedKind(opt.id)}
+                      className={`tap-press min-h-[38px] px-3.5 rounded-lg text-xs font-medium border cursor-pointer ${
+                        sharedKind === opt.id
+                          ? 'border-amber-500/70 bg-amber-500/12 text-[#0F172A] dark:text-[#F1F4F8]'
+                          : 'border-slate-900/10 dark:border-white/10 text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                <input
+                  type="text"
+                  maxLength={120}
+                  value={sharedTitle}
+                  onChange={(e) => setSharedTitle(e.target.value)}
+                  placeholder={
+                    sharedKind === 'date_plan'
+                      ? 'e.g. Dinner in town'
+                      : sharedKind === 'reminder'
+                        ? 'e.g. Pick up passport'
+                        : 'e.g. Family lunch'
+                  }
+                  className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#F4F7FA] dark:bg-[#0B1220] border border-slate-900/10 dark:border-white/10 text-sm text-[#0F172A] dark:text-[#F1F4F8]"
+                />
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <input
+                    type="date"
+                    aria-label="Date"
+                    value={sharedDate}
+                    onChange={(e) => setSharedDate(e.target.value)}
+                    className="min-h-[44px] px-3 rounded-xl bg-[#F4F7FA] dark:bg-[#0B1220] border border-slate-900/10 dark:border-white/10 text-sm tabular-nums text-[#0F172A] dark:text-[#F1F4F8]"
+                  />
+                  <input
+                    type="time"
+                    aria-label="Start time"
+                    value={sharedStartTime}
+                    onChange={(e) => setSharedStartTime(e.target.value)}
+                    className="min-h-[44px] px-3 rounded-xl bg-[#F4F7FA] dark:bg-[#0B1220] border border-slate-900/10 dark:border-white/10 text-sm tabular-nums text-[#0F172A] dark:text-[#F1F4F8]"
+                  />
+                  {sharedKind !== 'reminder' && (
+                    <input
+                      type="time"
+                      aria-label="End time"
+                      value={sharedEndTime}
+                      onChange={(e) => setSharedEndTime(e.target.value)}
+                      className="min-h-[44px] px-3 rounded-xl bg-[#F4F7FA] dark:bg-[#0B1220] border border-slate-900/10 dark:border-white/10 text-sm tabular-nums text-[#0F172A] dark:text-[#F1F4F8]"
+                    />
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <input
+                    type="text"
+                    maxLength={100}
+                    value={sharedLocation}
+                    onChange={(e) => setSharedLocation(e.target.value)}
+                    placeholder="Location (optional)"
+                    className="min-h-[44px] px-3.5 rounded-xl bg-[#F4F7FA] dark:bg-[#0B1220] border border-slate-900/10 dark:border-white/10 text-sm text-[#0F172A] dark:text-[#F1F4F8]"
+                  />
+                  <input
+                    type="text"
+                    maxLength={400}
+                    value={sharedNote}
+                    onChange={(e) => setSharedNote(e.target.value)}
+                    placeholder="Shared note (optional)"
+                    className="min-h-[44px] px-3.5 rounded-xl bg-[#F4F7FA] dark:bg-[#0B1220] border border-slate-900/10 dark:border-white/10 text-sm text-[#0F172A] dark:text-[#F1F4F8]"
+                  />
+                </div>
+
+                {sharedError && (
+                  <p role="alert" className="text-xs text-rose-600 dark:text-rose-400">
+                    {sharedError}
+                  </p>
+                )}
+
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowAddShared(false)}
+                    className="tap-press min-h-[40px] px-3.5 rounded-xl text-xs font-medium text-slate-600 dark:text-slate-300 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingShared}
+                    className="tap-press min-h-[40px] px-4 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#0B1220] text-xs font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    {savingShared ? 'Saving...' : 'Share with partner'}
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {mergedSharedEvents.length === 0 ? (
+              <p className="text-sm text-slate-500 dark:text-slate-400">
+                No shared events, date plans, or reminders yet.
+              </p>
+            ) : (
+              <div className="divide-y divide-slate-900/[0.06] dark:divide-white/[0.06]">
+                {mergedSharedEvents.map((ev) => {
+                  const startMs = parseUtcOrLocalTimestamp(ev.startAt, homeTz);
+                  const kindLabel =
+                    ev.kind === 'date_plan'
+                      ? 'Date plan'
+                      : ev.kind === 'reminder'
+                        ? 'Reminder'
+                        : 'Event';
+                  return (
+                    <div
+                      key={`${ev.ownerId}_${ev.id}`}
+                      className="py-3 flex items-start justify-between gap-3"
+                    >
+                      <div className="flex items-start gap-3 min-w-0">
+                        {ev.isMine ? (
+                          <button
+                            type="button"
+                            onClick={() => toggleEventCompleted(uid, ev.id, true, !ev.completed)}
+                            aria-label={ev.completed ? 'Mark incomplete' : 'Mark complete'}
+                            className="tap-press mt-0.5 text-slate-400 hover:text-teal-500 cursor-pointer shrink-0"
+                          >
+                            {ev.completed ? (
+                              <CheckCircle2 className="w-5 h-5 text-teal-500" />
+                            ) : (
+                              <Circle className="w-5 h-5" />
+                            )}
+                          </button>
+                        ) : (
+                          <span className="mt-0.5 text-slate-400 shrink-0" title="Read-only partner item">
+                            {ev.completed ? (
+                              <CheckCircle2 className="w-5 h-5 text-teal-500/70" />
+                            ) : (
+                              <Circle className="w-5 h-5 opacity-50" />
+                            )}
+                          </span>
+                        )}
+
                         <div className="min-w-0">
-                          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                            {formatWindowDate(day.date, todayIso)}
+                          <p
+                            className={`text-sm font-medium ${
+                              ev.completed
+                                ? 'line-through text-slate-400 dark:text-slate-500'
+                                : 'text-[#0F172A] dark:text-[#F1F4F8]'
+                            }`}
+                          >
+                            {ev.title}
                           </p>
-                          {day.shifts.length > 0 ? (
-                            <div className="mt-1 space-y-1">
-                              {day.shifts.map((sh) => {
-                                const shStyle = getShiftColorStyle(sh.color);
-                                return (
-                                  <div
-                                    key={sh.id}
-                                    className="flex items-center gap-2 flex-wrap"
-                                  >
-                                    <span
-                                      className={`inline-flex items-center gap-1.5 text-xs font-bold px-2 py-0.5 rounded-lg border ${shStyle.cellBg} ${shStyle.cellBorder} ${shStyle.codeText}`}
-                                    >
-                                      <span className={`w-1.5 h-1.5 rounded-full ${shStyle.dot}`} />
-                                      <span>{sh.label}</span>
-                                    </span>
-                                    <span className="font-mono-tabular text-xs text-slate-600 dark:text-slate-300">
-                                      {sh.startTime}–{sh.endTime}
-                                    </span>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          ) : (
-                            <div className="mt-1">
-                              <span
-                                className={`inline-flex items-center gap-1.5 text-xs font-semibold px-2 py-0.5 rounded-lg border ${style.cellBg} ${style.cellBorder} ${style.codeText}`}
-                              >
-                                <span className={`w-1.5 h-1.5 rounded-full ${style.dot}`} />
-                                <span>{day.label}</span>
-                              </span>
-                            </div>
+                          <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums mt-0.5">
+                            {!Number.isNaN(startMs)
+                              ? formatUtcInHomeDateTime(startMs, homeTz)
+                              : ev.startAt}{' '}
+                            · {kindLabel} · {ev.ownerLabel}
+                            {ev.location ? ` · ${ev.location}` : ''}
+                          </p>
+                          {ev.sharedNote && (
+                            <p className="text-xs text-slate-600 dark:text-slate-300 mt-1">
+                              {ev.sharedNote}
+                            </p>
                           )}
                         </div>
                       </div>
-                    );
-                  })}
-                </div>
-              ) : upcomingPartnerShifts.length > 0 ? (
-                <div className="rounded-3xl border border-slate-200/80 dark:border-white/[0.08] bg-white dark:bg-[#111726] divide-y divide-slate-100 dark:divide-white/[0.06] overflow-hidden">
-                  {upcomingPartnerShifts.map((s) => (
-                    <div key={s.id} className="p-4 space-y-1">
-                      <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                        <span className="font-semibold text-amber-600 dark:text-amber-400 capitalize">
-                          {s.shiftCategory.replace('_', ' ')}
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span>{formatShortDate(s.startAt)}</span>
-                      </div>
-                      <p className="text-base font-bold text-slate-900 dark:text-slate-50">
-                        {s.title}
-                      </p>
-                      <p className="font-mono-tabular text-sm text-slate-600 dark:text-slate-300">
-                        {formatTimeRange(s.startAt, s.endAt)}
-                      </p>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <div className="rounded-3xl border border-slate-200/80 dark:border-white/[0.08] bg-white dark:bg-[#111726] p-6 text-sm text-slate-500 dark:text-slate-400">
-                  {partnerDisplayName} hasn&apos;t added upcoming shifts yet.
-                </div>
-              )}
-            </div>
 
-            <div className="space-y-3">
-              <div className="flex items-center justify-between px-1">
-                <h2 className="text-base font-bold text-slate-900 dark:text-slate-50">
-                  Shared events &amp; reminders
-                </h2>
-                <span className="text-xs text-slate-500 dark:text-slate-400">Marked Shared</span>
-              </div>
-              {mergedSharedEvents.length === 0 ? (
-                <div className="rounded-3xl border border-slate-200/80 dark:border-white/[0.08] bg-white dark:bg-[#111726] p-6 text-sm text-slate-500 dark:text-slate-400">
-                  No shared events yet. Only events explicitly marked Shared appear here.
-                </div>
-              ) : (
-                <div className="rounded-3xl border border-slate-200/80 dark:border-white/[0.08] bg-white dark:bg-[#111726] divide-y divide-slate-100 dark:divide-white/[0.06] overflow-hidden">
-                  {mergedSharedEvents.map((ev) => (
-                    <div key={`${ev.ownerId}-${ev.id}`} className="p-4 space-y-1">
-                      <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                        <span className="font-semibold text-amber-600 dark:text-amber-400">
-                          From {ev.ownerLabel}
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span>{formatShortDate(ev.startAt)}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-mono-tabular">
-                          {formatTimeRange(ev.startAt, ev.endAt || undefined)}
-                        </span>
-                      </div>
-                      <p className="text-base font-bold text-slate-900 dark:text-slate-50">
-                        {ev.title}
-                      </p>
-                      {(ev.location || ev.sharedNote) && (
-                        <p className="text-xs text-slate-500 dark:text-slate-400">
-                          {[ev.location, ev.sharedNote].filter(Boolean).join(' · ')}
-                        </p>
+                      {ev.isMine && (
+                        <button
+                          type="button"
+                          onClick={() => deleteEventOrReminder(uid, ev.id, true)}
+                          aria-label={`Delete ${ev.title}`}
+                          className="tap-press min-h-[38px] min-w-[38px] rounded-lg flex items-center justify-center text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
                       )}
                     </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </>
       )}
 
-      {/* Database-enforced Privacy Boundary Summary */}
-      <div className="rounded-3xl border border-slate-200/80 dark:border-white/[0.08] bg-white dark:bg-[#111726] p-5 sm:p-6">
-        <div className="flex items-center gap-2 mb-4">
-          <ShieldCheck className="w-5 h-5 text-amber-500 shrink-0" />
-          <h2 className="text-base font-bold text-slate-900 dark:text-slate-50">
-            Privacy rules enforced in the database
-          </h2>
-        </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-6 text-sm">
-          <div className="space-y-1.5">
-            <p className="font-semibold text-slate-900 dark:text-slate-100 inline-flex items-center gap-1.5">
-              <Eye className="w-4 h-4 text-slate-500 dark:text-slate-400" />
-              <span>Linked partner can read (read-only)</span>
-            </p>
-            <p className="text-slate-600 dark:text-slate-400 leading-relaxed">
-              Your shift times, availability (Working, Sleeping, Away, Free), and events you
-              explicitly mark Shared. They can never edit your schedule.
+      {/* =================================================================== */}
+      {/* MY DUTIES, MULTI-DAY TRIPS, .ICS IMPORT & TRAVEL / SLEEP BUFFERS    */}
+      {/* (Always accessible so cabin/flight crew & shift workers can manage) */}
+      {/* =================================================================== */}
+      <section
+        aria-label="Duties, trips and availability buffers"
+        className="pt-8 border-t border-slate-900/[0.07] dark:border-white/[0.07] space-y-6"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base sm:text-lg font-semibold tracking-tight text-[#0F172A] dark:text-[#F1F4F8]">
+              Duties, multi-day trips &amp; roster import
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Import a screenshot or .ics calendar into your own schedule, or add trips away from home (stored in UTC).
             </p>
           </div>
-          <div className="space-y-1.5">
-            <p className="font-semibold text-slate-900 dark:text-slate-100 inline-flex items-center gap-1.5">
-              <Lock className="w-4 h-4 text-amber-500" />
-              <span>Always private</span>
-            </p>
-            <p className="text-slate-600 dark:text-slate-400 leading-relaxed">
-              Pay, overtime money, budgets, bills, sleep logs, fatigue ratings, sickness and leave
-              notes, private tasks, habits, goals, and your email address.
-            </p>
-          </div>
-        </div>
-      </div>
 
-      {/* Confirm Unlink Modal */}
-      {confirmUnlink && partnership && (
-        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-sm p-4">
-          <div className="w-full max-w-md rounded-3xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#111726] p-6 space-y-4">
-            <h3 className="text-lg font-bold text-slate-900 dark:text-slate-50">
-              Unlink from {partnerDisplayName}?
-            </h3>
-            <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-              Access stops immediately. Neither of you will see the other&apos;s shift times,
-              availability, or shared events unless you link again with a new invite.
-            </p>
-            <div className="flex items-center justify-end gap-3 pt-2">
-              <button
-                type="button"
-                onClick={() => setConfirmUnlink(false)}
-                className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-white/[0.1] text-sm font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={unlinking}
-                onClick={() => void handleUnlink()}
-                className="min-h-[44px] px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold cursor-pointer disabled:opacity-60"
-              >
-                {unlinking ? 'Unlinking...' : 'Unlink now'}
-              </button>
-            </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setCrewModal({ open: true, tab: 'manual', editing: null })}
+              className="tap-press min-h-[44px] px-3.5 rounded-xl bg-white dark:bg-[#111B2E] border border-slate-900/10 dark:border-white/10 text-xs sm:text-sm font-medium text-[#0F172A] dark:text-[#F1F4F8] inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Plane className="w-4 h-4 text-amber-600 dark:text-amber-400" strokeWidth={1.75} />
+              <span>Add duty / trip</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenRosterImport('screenshot')}
+              className="tap-press min-h-[44px] px-3.5 rounded-xl bg-white dark:bg-[#111B2E] border border-slate-900/10 dark:border-white/10 text-xs sm:text-sm font-medium text-[#0F172A] dark:text-[#F1F4F8] inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <CalendarArrowUp className="w-4 h-4 text-teal-600 dark:text-teal-400" strokeWidth={1.75} />
+              <span>Import screenshot / .ics</span>
+            </button>
           </div>
         </div>
+
+        {/* Upcoming Duties & Trips list */}
+        {upcomingMyDuties.length > 0 && (
+          <div className="divide-y divide-slate-900/[0.06] dark:divide-white/[0.06] rounded-2xl bg-white dark:bg-[#111B2E] border border-slate-900/[0.07] dark:border-white/[0.07] px-4">
+            {upcomingMyDuties.slice(0, 10).map((sh) => {
+              const sMs = parseUtcOrLocalTimestamp(sh.startAt, homeTz);
+              const eMs = parseUtcOrLocalTimestamp(sh.endAt, homeTz);
+              return (
+                <div
+                  key={sh.id}
+                  className="py-3 flex items-center justify-between gap-3"
+                >
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-[#0F172A] dark:text-[#F1F4F8] truncate">
+                      {sh.title}
+                      {sh.isAwayFromHome || sh.kind === 'trip' ? (
+                        <span className="text-xs font-normal text-violet-600 dark:text-violet-300">
+                          {' '}
+                          · Away from home
+                        </span>
+                      ) : null}
+                    </p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums mt-0.5">
+                      {!Number.isNaN(sMs) && !Number.isNaN(eMs)
+                        ? `${formatUtcInHomeDateTime(sMs, homeTz)} → ${formatUtcInHomeDateTime(
+                            eMs,
+                            homeTz
+                          )}`
+                        : `${sh.startAt} → ${sh.endAt}`}
+                      {sh.source === 'ics' ? ' · .ics' : ''}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setCrewModal({ open: true, tab: 'manual', editing: sh })}
+                      aria-label={`Edit ${sh.title}`}
+                      className="tap-press min-h-[38px] min-w-[38px] rounded-lg flex items-center justify-center text-slate-400 hover:text-[#0F172A] dark:hover:text-[#F1F4F8] hover:bg-slate-900/[0.05] dark:hover:bg-white/[0.06] cursor-pointer"
+                    >
+                      <Pencil className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => deletePartnerShiftOnly(uid, sh.id)}
+                      aria-label={`Delete ${sh.title}`}
+                      className="tap-press min-h-[38px] min-w-[38px] rounded-lg flex items-center justify-center text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Travel Time, Post-Night Sleep & Live Availability Card */}
+        <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-[#111B2E] border border-slate-900/[0.07] dark:border-white/[0.07] space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <p className="text-sm font-semibold text-[#0F172A] dark:text-[#F1F4F8] flex items-center gap-2">
+                <Clock className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+                <span>My availability, travel &amp; night-shift sleep</span>
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                {myBuffers.travelBeforeMinutes}m before · {myBuffers.travelAfterMinutes}m after ·{' '}
+                {formatMinutesAsHours(myBuffers.nightShiftSleepMinutes)} sleep after nights ·{' '}
+                {homeTz}
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setShowBufferEditor((v) => !v)}
+              className="tap-press min-h-[40px] px-3.5 rounded-xl bg-slate-900/[0.05] dark:bg-white/[0.06] text-xs font-medium text-[#0F172A] dark:text-[#F1F4F8] inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span>{showBufferEditor ? 'Close' : 'Adjust buffers'}</span>
+            </button>
+          </div>
+
+          {/* Quick Live Status Selector */}
+          <div className="flex flex-wrap items-center gap-2">
+            {STATUS_OPTIONS.map((opt) => {
+              const active = statusDraft === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => handleQuickStatusChange(opt.value)}
+                  className={`tap-press min-h-[38px] px-3.5 rounded-lg text-xs font-medium border cursor-pointer ${
+                    active
+                      ? 'border-teal-500/70 bg-teal-500/12 text-teal-800 dark:text-teal-200'
+                      : 'border-slate-900/10 dark:border-white/10 text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {showBufferEditor && (
+            <form
+              onSubmit={handleSaveBuffers}
+              className="pt-4 border-t border-slate-900/[0.07] dark:border-white/[0.07] space-y-4"
+            >
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label
+                    htmlFor="buf-tz"
+                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                  >
+                    Home time zone
+                  </label>
+                  <select
+                    id="buf-tz"
+                    value={tzDraft}
+                    onChange={(e) => setTzDraft(e.target.value)}
+                    className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F7FA] dark:bg-[#0B1220] border border-slate-900/10 dark:border-white/10 text-sm text-[#0F172A] dark:text-[#F1F4F8]"
+                  >
+                    {HOME_TIME_ZONES.map((tzOpt) => (
+                      <option key={tzOpt} value={tzOpt}>
+                        {tzOpt}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="buf-sleep"
+                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                  >
+                    Sleep after night shifts (hours)
+                  </label>
+                  <input
+                    id="buf-sleep"
+                    type="number"
+                    min={0}
+                    max={12}
+                    step={0.5}
+                    value={nightSleepHoursDraft}
+                    onChange={(e) => setNightSleepHoursDraft(Number(e.target.value))}
+                    className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#F4F7FA] dark:bg-[#0B1220] border border-slate-900/10 dark:border-white/10 text-sm tabular-nums text-[#0F172A] dark:text-[#F1F4F8]"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="buf-before"
+                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                  >
+                    Travel time before work (mins)
+                  </label>
+                  <input
+                    id="buf-before"
+                    type="number"
+                    min={0}
+                    max={240}
+                    step={5}
+                    value={travelBeforeDraft}
+                    onChange={(e) => setTravelBeforeDraft(Number(e.target.value))}
+                    className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#F4F7FA] dark:bg-[#0B1220] border border-slate-900/10 dark:border-white/10 text-sm tabular-nums text-[#0F172A] dark:text-[#F1F4F8]"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="buf-after"
+                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                  >
+                    Travel time after work (mins)
+                  </label>
+                  <input
+                    id="buf-after"
+                    type="number"
+                    min={0}
+                    max={240}
+                    step={5}
+                    value={travelAfterDraft}
+                    onChange={(e) => setTravelAfterDraft(Number(e.target.value))}
+                    className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#F4F7FA] dark:bg-[#0B1220] border border-slate-900/10 dark:border-white/10 text-sm tabular-nums text-[#0F172A] dark:text-[#F1F4F8]"
+                  />
+                </div>
+              </div>
+
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  disabled={savingBuffers}
+                  className="tap-press min-h-[44px] px-5 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#0B1220] text-sm font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {savingBuffers ? 'Saving...' : 'Save settings'}
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      </section>
+
+      {/* Crew Duty / Trip / .ics Import Modal */}
+      {crewModal.open && (
+        <CrewDutyAndImportModal
+          uid={uid}
+          homeTimeZone={homeTz}
+          existingPartnerShifts={myShifts}
+          initialTab={crewModal.tab}
+          editingShift={crewModal.editing}
+          onClose={() => setCrewModal({ open: false, tab: 'manual', editing: null })}
+          onSaved={(msg) => setNotice(msg)}
+        />
       )}
     </div>
   );

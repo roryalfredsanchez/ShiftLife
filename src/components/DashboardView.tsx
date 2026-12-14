@@ -1,13 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
-  ArrowRight,
-  CalendarDays,
   CalendarPlus,
   Check,
-  Clock,
+  ChevronRight,
   Repeat,
-  Users,
+  Upload,
   WifiOff,
 } from 'lucide-react';
 import type {
@@ -17,20 +15,29 @@ import type {
   PartnerAvailability,
   PartnerShift,
   Partnership,
-  ResolvedRotaDay,
   RotaConfig,
   ShiftType,
 } from '../types';
 import {
   computeDashboardSummary,
-  computeNextTogetherWindow,
   formatCountdownParts,
   formatMinutesAsHours,
 } from '../utils/rotaEngine';
-import { getShiftColorStyle } from '../utils/shiftColors';
+import {
+  buildSevenDayTimeline,
+  findUpcomingDaysOffRuns,
+} from '../utils/timelineMath';
+import {
+  computeTogetherInsights,
+  extractAvailabilityBuffers,
+  formatUtcInHomeDateTime,
+  parseUtcOrLocalTimestamp,
+} from '../utils/togetherEngine';
+import { SevenDayTimeline } from './SevenDayTimeline';
 
 interface Props {
   displayName: string;
+  myAvailability: PartnerAvailability | null;
   shiftTypes: ShiftType[];
   rotaConfig: RotaConfig | null;
   dayOverrides: DayOverride[];
@@ -49,6 +56,7 @@ interface Props {
   onInspectDate: (dateIso: string) => void;
   onOpenQuickAdd: (initialDate?: string) => void;
   onOpenPatternBuilder: () => void;
+  onOpenRosterImport: (tab?: 'screenshot' | 'ics' | 'codes') => void;
 }
 
 function formatShortDate(iso: string): string {
@@ -62,35 +70,19 @@ function formatShortDate(iso: string): string {
   }).format(dt);
 }
 
-function formatWeekdayOnly(iso: string): string {
-  const [y, m, d] = iso.split('-').map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d));
-  return new Intl.DateTimeFormat('en-GB', {
-    weekday: 'short',
-    timeZone: 'UTC',
-  }).format(dt);
+function formatRangeDates(startIso: string, endIso: string): string {
+  if (startIso === endIso) return formatShortDate(startIso);
+  return `${formatShortDate(startIso)} – ${formatShortDate(endIso)}`;
 }
 
-function formatDayNumber(iso: string): string {
-  return String(Number(iso.split('-')[2]));
-}
-
-function formatOverrideLabel(day: ResolvedRotaDay): string | null {
-  if (!day.isOverridden || !day.overrideType) return null;
-  switch (day.overrideType) {
-    case 'swap':
-      return 'Swapped';
-    case 'sickness':
-      return 'Sickness';
-    case 'annual_leave':
-      return 'Annual Leave';
-    case 'overtime':
-      return 'Overtime';
-  }
+function formatRelativeStart(startsInDays: number, isCurrent: boolean): string {
+  if (isCurrent) return 'Now';
+  if (startsInDays === 1) return 'Tomorrow';
+  return `In ${startsInDays} days`;
 }
 
 export const DashboardView: React.FC<Props> = ({
-  displayName,
+  myAvailability,
   shiftTypes,
   rotaConfig,
   dayOverrides,
@@ -109,6 +101,7 @@ export const DashboardView: React.FC<Props> = ({
   onInspectDate,
   onOpenQuickAdd,
   onOpenPatternBuilder,
+  onOpenRosterImport,
 }) => {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   // Neither onboarding option is pre-selected
@@ -124,101 +117,226 @@ export const DashboardView: React.FC<Props> = ({
     [nowMs, rotaConfig, shiftTypes, dayOverrides, manualShifts]
   );
 
+  const partnerFirstName = useMemo(
+    () => (partnerDisplayName ? partnerDisplayName.trim().split(/\s+/)[0] : null),
+    [partnerDisplayName]
+  );
+
   const partnerHasSchedule = Boolean(
     (partnerRotaConfig && partnerRotaConfig.cycleDays.length > 0 && partnerShiftTypes.length > 0) ||
       partnerManualShifts.length > 0 ||
       partnerShifts.length > 0
   );
 
+  const myBuffers = useMemo(() => extractAvailabilityBuffers(myAvailability), [myAvailability]);
+  const partnerBuffers = useMemo(
+    () => extractAvailabilityBuffers(partnerAvailability),
+    [partnerAvailability]
+  );
+  const homeTz = myAvailability?.homeTimeZone || summary.timeZone;
+
   const nextTogether = useMemo(() => {
     if (!partnership || !partnerHasSchedule) return null;
-    return computeNextTogetherWindow(
+    const insights = computeTogetherInsights({
       nowMs,
-      {
+      homeTimeZone: homeTz,
+      mySchedule: {
         rotaConfig,
         shiftTypes,
         dayOverrides,
         manualShifts,
         partnerShifts: myPartnerShifts,
+        buffers: myBuffers,
+        homeTimeZone: homeTz,
       },
-      {
+      partnerSchedule: {
         rotaConfig: partnerRotaConfig,
         shiftTypes: partnerShiftTypes,
         manualShifts: partnerManualShifts,
         partnerShifts,
+        buffers: partnerBuffers,
+        homeTimeZone: partnerAvailability?.homeTimeZone || partnerRotaConfig?.timeZone || homeTz,
       },
-      30
-    );
+    });
+    return insights.nextTogetherWindow;
   }, [
     partnership,
     partnerHasSchedule,
     nowMs,
+    homeTz,
     rotaConfig,
     shiftTypes,
     dayOverrides,
     manualShifts,
     myPartnerShifts,
+    myBuffers,
     partnerRotaConfig,
     partnerShiftTypes,
     partnerManualShifts,
     partnerShifts,
+    partnerBuffers,
+    partnerAvailability?.homeTimeZone,
   ]);
+
+  const highlightShift = summary.activeShift ?? summary.nextShift;
+
+  const timelineRows = useMemo(
+    () =>
+      buildSevenDayTimeline({
+        nowMs,
+        timeZone: homeTz,
+        myRotaConfig: rotaConfig,
+        myShiftTypes: shiftTypes,
+        myDayOverrides: dayOverrides,
+        myManualShifts: manualShifts,
+        myPartnerShifts,
+        myBuffers,
+        highlightShift: highlightShift
+          ? {
+              date: highlightShift.date,
+              startUtcMs: highlightShift.startUtcMs,
+              endUtcMs: highlightShift.endUtcMs,
+            }
+          : null,
+        hasPartner: Boolean(partnership),
+        partnerRotaConfig,
+        partnerShiftTypes,
+        partnerManualShifts,
+        partnerShifts,
+        partnerBuffers,
+      }),
+    [
+      nowMs,
+      homeTz,
+      rotaConfig,
+      shiftTypes,
+      dayOverrides,
+      manualShifts,
+      myPartnerShifts,
+      myBuffers,
+      highlightShift,
+      partnership,
+      partnerRotaConfig,
+      partnerShiftTypes,
+      partnerManualShifts,
+      partnerShifts,
+      partnerBuffers,
+    ]
+  );
+
+  const upcomingDaysOffRuns = useMemo(
+    () =>
+      findUpcomingDaysOffRuns(
+        nowMs,
+        rotaConfig,
+        shiftTypes,
+        dayOverrides,
+        manualShifts,
+        3,
+        60
+      ),
+    [nowMs, rotaConfig, shiftTypes, dayOverrides, manualShifts]
+  );
+
+  const hasAnySchedule = summary.hasAnySchedule || myPartnerShifts.length > 0;
+
+  const nextCrewDuty = useMemo(() => {
+    const upcoming = myPartnerShifts
+      .filter((s) => s.shiftCategory !== 'off')
+      .map((s) => ({
+        shift: s,
+        startMs: parseUtcOrLocalTimestamp(s.startAt, homeTz),
+        endMs: parseUtcOrLocalTimestamp(s.endAt, homeTz),
+      }))
+      .filter((x) => !Number.isNaN(x.startMs) && !Number.isNaN(x.endMs) && x.endMs > nowMs)
+      .sort((a, b) => a.startMs - b.startMs);
+
+    const active = upcoming.find((x) => x.startMs <= nowMs && x.endMs > nowMs) ?? null;
+    const next = upcoming.find((x) => x.startMs > nowMs) ?? null;
+    return { active, next };
+  }, [myPartnerShifts, homeTz, nowMs]);
 
   const activeRemaining =
     summary.activeShiftRemainingMs !== null
       ? formatCountdownParts(summary.activeShiftRemainingMs)
-      : null;
+      : nextCrewDuty.active
+        ? formatCountdownParts(nextCrewDuty.active.endMs - nowMs)
+        : null;
   const nextShiftCountdown =
     summary.nextShiftStartsInMs !== null
       ? formatCountdownParts(summary.nextShiftStartsInMs)
-      : null;
+      : nextCrewDuty.next
+        ? formatCountdownParts(nextCrewDuty.next.startMs - nowMs)
+        : null;
   const togetherCountdown = nextTogether
     ? formatCountdownParts(nextTogether.isNow ? nextTogether.remainingMs : nextTogether.startsInMs)
     : null;
 
   const statusLabel =
-    summary.currentStatus === 'on_shift'
-      ? 'On shift'
+    summary.currentStatus === 'on_shift' || nextCrewDuty.active
+      ? nextCrewDuty.active?.shift.isAwayFromHome || nextCrewDuty.active?.shift.kind === 'trip'
+        ? 'Away on trip'
+        : 'On shift'
       : summary.currentStatus === 'on_leave'
         ? summary.todayDay?.isSickness
-          ? 'On leave · Sickness'
+          ? 'Sickness'
           : 'On leave'
         : 'Off duty';
 
   return (
-    <div className="space-y-5">
-      {/* Compact Header */}
-      <div className="flex items-end justify-between gap-3">
-        <div className="min-w-0">
-          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            {formatShortDate(summary.todayDate)} · {summary.timeZone}
-          </p>
-          <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-900 dark:text-slate-50 mt-0.5 truncate">
-            {displayName.split(' ')[0]}
-          </h1>
-        </div>
-
-        {summary.hasAnySchedule && (
-          <button
-            type="button"
-            disabled={!isOnline}
-            onClick={() => onOpenQuickAdd()}
-            className="min-h-[44px] px-4 rounded-2xl bg-amber-500 hover:bg-amber-400 active:scale-[0.98] text-slate-950 text-sm font-bold inline-flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-40 whitespace-nowrap shrink-0"
+    <div className="space-y-8 sm:space-y-10">
+      {/* Minimal Top Context Row + Single Warm Amber Main Action */}
+      <div className="flex items-center justify-between gap-4">
+        <p className="text-sm text-slate-500 dark:text-slate-400 tabular-nums truncate">
+          <span className="text-[#0F172A] dark:text-[#F1F4F8] font-medium">
+            {formatShortDate(summary.todayDate)}
+          </span>
+          <span aria-hidden="true"> · </span>
+          <span
+            className={
+              summary.currentStatus === 'off'
+                ? 'text-teal-700 dark:text-teal-300'
+                : summary.currentStatus === 'on_shift'
+                  ? 'text-amber-700 dark:text-amber-400'
+                  : 'text-slate-600 dark:text-slate-300'
+            }
           >
-            <CalendarPlus className="w-4 h-4" />
-            <span>Add shifts</span>
-          </button>
+            {statusLabel}
+          </span>
+        </p>
+
+        {hasAnySchedule && (
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={!isOnline}
+              onClick={() => onOpenRosterImport('screenshot')}
+              className="tap-press min-h-[44px] px-3.5 rounded-xl border border-slate-900/10 dark:border-white/10 bg-white dark:bg-[#111B2E] text-[#0F172A] dark:text-[#F1F4F8] text-sm font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 whitespace-nowrap shrink-0"
+            >
+              <Upload className="w-4 h-4 text-teal-600 dark:text-teal-400" strokeWidth={1.8} />
+              <span>Import</span>
+            </button>
+            <button
+              type="button"
+              disabled={!isOnline}
+              onClick={() => onOpenQuickAdd()}
+              className="tap-press min-h-[44px] px-4 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#0B1220] text-sm font-semibold inline-flex items-center gap-2 cursor-pointer disabled:opacity-40 whitespace-nowrap shrink-0"
+            >
+              <CalendarPlus className="w-4 h-4" strokeWidth={1.9} />
+              <span>Add shifts</span>
+            </button>
+          </div>
         )}
       </div>
 
-      {/* Offline Saved-Rota Indicator */}
+      {/* Offline Notice (only when offline) */}
       {!isOnline && (
-        <div className="rounded-2xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 flex items-center gap-2.5 text-xs sm:text-sm text-amber-900 dark:text-amber-200">
-          <WifiOff className="w-4 h-4 shrink-0 text-amber-500" />
-          <span>
-            Viewing saved schedule offline
+        <div className="flex items-center gap-2.5 text-xs sm:text-sm text-slate-600 dark:text-slate-300 py-2 border-y border-slate-900/[0.07] dark:border-white/[0.07]">
+          <WifiOff className="w-4 h-4 shrink-0 text-slate-500 dark:text-slate-400" strokeWidth={1.75} />
+          <span className="tabular-nums">
+            Offline schedule
             {offlineSavedAt
-              ? ` · Last synced ${new Date(offlineSavedAt).toLocaleString('en-GB', {
+              ? ` · Synced ${new Date(offlineSavedAt).toLocaleString('en-GB', {
                   day: 'numeric',
                   month: 'short',
                   hour: '2-digit',
@@ -229,88 +347,81 @@ export const DashboardView: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Upcoming Clash Alert */}
+      {/* Clash Alert (only when real overlaps exist) */}
       {summary.upcomingClashes.length > 0 && (
         <div
           role="alert"
-          className="rounded-2xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          className="rounded-xl bg-rose-500/10 border border-rose-500/25 px-4 py-3 flex items-center justify-between gap-3"
         >
-          <div className="flex items-start sm:items-center gap-2.5 text-xs sm:text-sm text-rose-900 dark:text-rose-200">
-            <AlertTriangle className="w-4 h-4 shrink-0 text-rose-500 mt-0.5 sm:mt-0" />
-            <span>
-              <strong>
-                {summary.upcomingClashes.length}{' '}
-                {summary.upcomingClashes.length === 1 ? 'shift clash' : 'shift clashes'}
-              </strong>{' '}
-              ahead (first on{' '}
-              <span className="font-mono-tabular font-semibold">
-                {formatShortDate(summary.upcomingClashes[0].date)}
-              </span>
-              ). Manual shifts are kept safe.
+          <div className="flex items-center gap-2.5 text-xs sm:text-sm text-rose-900 dark:text-rose-200 min-w-0">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-rose-500" strokeWidth={1.75} />
+            <span className="truncate tabular-nums">
+              {summary.upcomingClashes.length}{' '}
+              {summary.upcomingClashes.length === 1 ? 'shift clash' : 'shift clashes'} · first on{' '}
+              {formatShortDate(summary.upcomingClashes[0].date)}
             </span>
           </div>
           <button
             type="button"
             onClick={() => onInspectDate(summary.upcomingClashes[0].date)}
-            className="min-h-[40px] px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold shrink-0 cursor-pointer whitespace-nowrap"
+            className="tap-press min-h-[40px] px-3 rounded-lg text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-500/10 cursor-pointer whitespace-nowrap shrink-0"
           >
-            Review clash
+            Review
           </button>
         </div>
       )}
 
-      {/* NEW USER ONBOARDING: Two equal choices, neither pre-selected */}
-      {!summary.hasAnySchedule ? (
-        <section className="rounded-3xl border border-slate-200/80 dark:border-white/[0.08] bg-white dark:bg-[#111726] p-6 sm:p-8 space-y-6">
-          <div className="space-y-1.5">
-            <h2
-              className="text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-900 dark:text-slate-50"
-              style={{ textWrap: 'balance' }}
-            >
-              How do your shifts work?
-            </h2>
-            <p className="text-sm text-slate-600 dark:text-slate-400">
-              Choose how to start. You can always combine both later.
-            </p>
-          </div>
+      {/* NEW USER ONBOARDING (plain, calm, neither option pre-selected) */}
+      {!hasAnySchedule ? (
+        <section className="space-y-6 pt-2">
+          <h1
+            className="text-2xl sm:text-3xl font-semibold tracking-tight text-[#0F172A] dark:text-[#F1F4F8]"
+            style={{ textWrap: 'balance' }}
+          >
+            How do your shifts work?
+          </h1>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5" role="radiogroup" aria-label="Schedule style">
+          <div
+            className="grid grid-cols-1 sm:grid-cols-2 gap-3"
+            role="radiogroup"
+            aria-label="Schedule style"
+          >
             <button
               type="button"
               role="radio"
               aria-checked={onboardingChoice === 'pattern'}
               onClick={() => setOnboardingChoice('pattern')}
-              className={`min-h-[120px] p-5 rounded-2xl border text-left flex flex-col justify-between gap-3 transition-all cursor-pointer ${
+              className={`tap-press min-h-[104px] p-5 rounded-2xl border text-left flex flex-col justify-between gap-3 cursor-pointer ${
                 onboardingChoice === 'pattern'
-                  ? 'border-amber-500 bg-amber-500/10 ring-1 ring-amber-500'
-                  : 'border-slate-200 dark:border-white/[0.08] bg-slate-50/70 dark:bg-[#171F33] hover:border-slate-300 dark:hover:border-white/[0.18]'
+                  ? 'border-amber-500/70 bg-amber-500/[0.08]'
+                  : 'border-slate-900/[0.08] dark:border-white/[0.08] bg-white dark:bg-[#111B2E]'
               }`}
             >
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center justify-between">
                 <Repeat
                   className={`w-5 h-5 ${
                     onboardingChoice === 'pattern'
-                      ? 'text-amber-500'
+                      ? 'text-amber-600 dark:text-amber-400'
                       : 'text-slate-500 dark:text-slate-400'
                   }`}
+                  strokeWidth={1.75}
                 />
                 <span
                   className={`w-5 h-5 rounded-full border flex items-center justify-center ${
                     onboardingChoice === 'pattern'
-                      ? 'border-amber-500 bg-amber-500 text-slate-950'
+                      ? 'border-amber-500 bg-amber-500 text-[#0B1220]'
                       : 'border-slate-300 dark:border-slate-600'
                   }`}
                 >
-                  {onboardingChoice === 'pattern' && <Check className="w-3.5 h-3.5" />}
+                  {onboardingChoice === 'pattern' && <Check className="w-3.5 h-3.5" strokeWidth={2.5} />}
                 </span>
               </div>
               <div>
-                <p className="text-base font-bold text-slate-900 dark:text-slate-50">
+                <p className="text-base font-semibold text-[#0F172A] dark:text-[#F1F4F8]">
                   I work a repeating pattern
                 </p>
-                <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 leading-relaxed">
-                  Pick from presets like 4 on 4 off, 6 on 3 off, 5 on 2 off, 2-2-3, or build any
-                  custom cycle.
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  4 on 4 off, 6 on 3 off, 5 on 2 off, 2-2-3, or custom.
                 </p>
               </div>
             </button>
@@ -320,445 +431,364 @@ export const DashboardView: React.FC<Props> = ({
               role="radio"
               aria-checked={onboardingChoice === 'vary'}
               onClick={() => setOnboardingChoice('vary')}
-              className={`min-h-[120px] p-5 rounded-2xl border text-left flex flex-col justify-between gap-3 transition-all cursor-pointer ${
+              className={`tap-press min-h-[104px] p-5 rounded-2xl border text-left flex flex-col justify-between gap-3 cursor-pointer ${
                 onboardingChoice === 'vary'
-                  ? 'border-amber-500 bg-amber-500/10 ring-1 ring-amber-500'
-                  : 'border-slate-200 dark:border-white/[0.08] bg-slate-50/70 dark:bg-[#171F33] hover:border-slate-300 dark:hover:border-white/[0.18]'
+                  ? 'border-amber-500/70 bg-amber-500/[0.08]'
+                  : 'border-slate-900/[0.08] dark:border-white/[0.08] bg-white dark:bg-[#111B2E]'
               }`}
             >
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center justify-between">
                 <CalendarPlus
                   className={`w-5 h-5 ${
                     onboardingChoice === 'vary'
-                      ? 'text-amber-500'
+                      ? 'text-amber-600 dark:text-amber-400'
                       : 'text-slate-500 dark:text-slate-400'
                   }`}
+                  strokeWidth={1.75}
                 />
                 <span
                   className={`w-5 h-5 rounded-full border flex items-center justify-center ${
                     onboardingChoice === 'vary'
-                      ? 'border-amber-500 bg-amber-500 text-slate-950'
+                      ? 'border-amber-500 bg-amber-500 text-[#0B1220]'
                       : 'border-slate-300 dark:border-slate-600'
                   }`}
                 >
-                  {onboardingChoice === 'vary' && <Check className="w-3.5 h-3.5" />}
+                  {onboardingChoice === 'vary' && <Check className="w-3.5 h-3.5" strokeWidth={2.5} />}
                 </span>
               </div>
               <div>
-                <p className="text-base font-bold text-slate-900 dark:text-slate-50">
+                <p className="text-base font-semibold text-[#0F172A] dark:text-[#F1F4F8]">
                   My shifts vary
                 </p>
-                <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 leading-relaxed">
-                  Add one-off shifts, overnights, split days, or several irregular days quickly on
-                  any date.
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  Add one-off, overnight, or multiple shifts on any day.
                 </p>
               </div>
             </button>
           </div>
 
-          <div className="pt-1 flex flex-col sm:flex-row sm:items-center gap-3">
+          <div className="pt-1">
             {onboardingChoice === 'pattern' && (
               <button
                 type="button"
                 disabled={!isOnline}
                 onClick={onOpenPatternBuilder}
-                className="w-full sm:w-auto min-h-[48px] px-6 rounded-2xl bg-amber-500 hover:bg-amber-400 active:scale-[0.98] text-slate-950 text-sm font-bold inline-flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-50"
+                className="tap-press w-full sm:w-auto min-h-[48px] px-6 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#0B1220] text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
               >
-                <Repeat className="w-4 h-4" />
+                <Repeat className="w-4 h-4" strokeWidth={1.9} />
                 <span>Set up a repeating pattern</span>
               </button>
             )}
 
             {onboardingChoice === 'vary' && (
-              <button
-                type="button"
-                disabled={!isOnline}
-                onClick={() => onOpenQuickAdd()}
-                className="w-full sm:w-auto min-h-[48px] px-6 rounded-2xl bg-amber-500 hover:bg-amber-400 active:scale-[0.98] text-slate-950 text-sm font-bold inline-flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-50"
-              >
-                <CalendarPlus className="w-4 h-4" />
-                <span>Add shifts</span>
-              </button>
-            )}
-
-            {onboardingChoice === null && (
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Select an option above to continue.
-              </p>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={!isOnline}
+                  onClick={() => onOpenQuickAdd()}
+                  className="tap-press w-full sm:w-auto min-h-[48px] px-6 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#0B1220] text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                >
+                  <CalendarPlus className="w-4 h-4" strokeWidth={1.9} />
+                  <span>Add shifts</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!isOnline}
+                  onClick={() => onOpenRosterImport('screenshot')}
+                  className="tap-press w-full sm:w-auto min-h-[48px] px-5 rounded-xl border border-slate-900/10 dark:border-white/10 bg-white dark:bg-[#111B2E] text-[#0F172A] dark:text-[#F1F4F8] text-sm font-medium inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                >
+                  <Upload className="w-4 h-4 text-teal-600 dark:text-teal-400" strokeWidth={1.8} />
+                  <span>Import screenshot or .ics</span>
+                </button>
+              </div>
             )}
           </div>
         </section>
       ) : (
         <>
-          {/* TOP HERO CARD: NEXT SHIFT & LIVE COUNTDOWN */}
-          <section className="rounded-3xl border border-slate-200/80 dark:border-white/[0.08] bg-white dark:bg-[#111726] p-5 sm:p-7 space-y-5">
-            {/* Active Shift Strip when currently on shift */}
+          {/* =============================================================== */}
+          {/* 1. NEXT SHIFT WITH COUNTDOWN                                    */}
+          {/* =============================================================== */}
+          <section aria-label="Next shift" className="space-y-5">
+            {/* Active Shift Line (shown cleanly above if currently on shift) */}
             {summary.activeShift && activeRemaining && (
-              <div className="pb-4 border-b border-slate-200/70 dark:border-white/[0.08] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="flex items-center gap-3 min-w-0">
-                  <span
-                    className={`px-3 py-1 rounded-xl border text-xs font-bold shrink-0 ${
-                      getShiftColorStyle(summary.activeShift.color).cellBg
-                    } ${getShiftColorStyle(summary.activeShift.color).cellBorder} ${
-                      getShiftColorStyle(summary.activeShift.color).codeText
-                    }`}
-                  >
+              <div className="flex flex-wrap items-baseline justify-between gap-2 pb-4 border-b border-slate-900/[0.07] dark:border-white/[0.07]">
+                <p className="text-sm text-slate-600 dark:text-slate-300 tabular-nums">
+                  <span className="font-semibold text-amber-700 dark:text-amber-400">
+                    On shift now
+                  </span>
+                  <span aria-hidden="true"> · </span>
+                  <span className="font-medium text-[#0F172A] dark:text-[#F1F4F8]">
                     {summary.activeShift.label}
                   </span>
-                  <div className="min-w-0">
-                    <p className="text-sm font-bold text-slate-900 dark:text-slate-50">
-                      On shift now
-                    </p>
-                    <p className="text-xs font-mono-tabular text-slate-500 dark:text-slate-400">
-                      {summary.activeShift.startTime}–{summary.activeShift.endTime}
-                      {summary.activeShift.crossesMidnight ? ' (+1d)' : ''} ·{' '}
-                      {formatMinutesAsHours(summary.activeShift.paidMinutes)} paid
-                    </p>
-                  </div>
-                </div>
-                <div className="sm:text-right">
-                  <p className="text-xs text-slate-500 dark:text-slate-400">Ends in</p>
-                  <p className="text-2xl font-extrabold font-mono-tabular text-amber-600 dark:text-amber-400 leading-tight">
-                    {activeRemaining.compact}
-                  </p>
-                </div>
+                  <span aria-hidden="true"> · </span>
+                  <span>
+                    {summary.activeShift.startTime}–{summary.activeShift.endTime}
+                    {summary.activeShift.crossesMidnight ? ' (+1d)' : ''}
+                  </span>
+                </p>
+                <p className="text-sm font-semibold tabular-nums text-amber-700 dark:text-amber-400">
+                  Ends in {activeRemaining.compact}
+                </p>
               </div>
             )}
 
-            {/* Primary Focal Anchor: Next Shift + Big Countdown Numbers */}
-            <div className="space-y-4">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 inline-flex items-center gap-1.5">
-                  <Clock className="w-3.5 h-3.5 text-amber-500" />
-                  <span>Next shift</span>
-                </span>
-                {summary.nextShift && (
+            {summary.nextShift && nextShiftCountdown ? (
+              <div className="space-y-4">
+                <div className="flex items-baseline justify-between gap-3">
+                  <div className="space-y-1 min-w-0">
+                    <p className="text-sm text-slate-500 dark:text-slate-400">Next shift</p>
+                    <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-[#0F172A] dark:text-[#F1F4F8] flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+                      <span className="text-amber-700 dark:text-amber-400">
+                        {summary.nextShift.label}
+                      </span>
+                      <span className="text-base sm:text-lg font-medium text-slate-600 dark:text-slate-300 tabular-nums">
+                        {formatShortDate(summary.nextShift.date)} · {summary.nextShift.startTime}–
+                        {summary.nextShift.endTime}
+                        {summary.nextShift.crossesMidnight ? ' (+1d)' : ''}
+                      </span>
+                    </h1>
+                  </div>
+
                   <button
                     type="button"
                     onClick={() => onInspectDate(summary.nextShift!.date)}
-                    className="text-xs font-semibold text-amber-600 dark:text-amber-400 hover:underline cursor-pointer"
+                    className="tap-press min-h-[44px] px-2 -mr-2 rounded-xl text-sm font-medium text-slate-500 dark:text-slate-400 hover:text-[#0F172A] dark:hover:text-[#F1F4F8] inline-flex items-center gap-0.5 cursor-pointer shrink-0"
                   >
-                    Details
+                    <span>Edit</span>
+                    <ChevronRight className="w-4 h-4" strokeWidth={1.75} />
                   </button>
-                )}
-              </div>
+                </div>
 
-              {summary.nextShift && nextShiftCountdown ? (
-                <div className="space-y-4">
-                  <div className="flex flex-wrap items-center gap-3">
-                    <span
-                      className={`px-3 py-1 rounded-xl border text-sm font-bold ${
-                        getShiftColorStyle(summary.nextShift.color).cellBg
-                      } ${getShiftColorStyle(summary.nextShift.color).cellBorder} ${
-                        getShiftColorStyle(summary.nextShift.color).codeText
-                      }`}
-                    >
-                      {summary.nextShift.label}
-                    </span>
-                    <span className="text-sm sm:text-base font-semibold text-slate-700 dark:text-slate-200 font-mono-tabular">
-                      {formatShortDate(summary.nextShift.date)} · {summary.nextShift.startTime}–
-                      {summary.nextShift.endTime}
-                      {summary.nextShift.crossesMidnight ? ' (+1d)' : ''}
-                    </span>
-                  </div>
+                {/* Open, Aligned Tabular Countdown (no boxed tiles) */}
+                <div
+                  className="flex items-baseline gap-5 sm:gap-8 pt-1"
+                  aria-label="Countdown to next shift"
+                >
+                  {[
+                    { val: nextShiftCountdown.days, unit: 'd' },
+                    { val: nextShiftCountdown.hours, unit: 'h' },
+                    { val: nextShiftCountdown.minutes, unit: 'm' },
+                    { val: nextShiftCountdown.seconds, unit: 's' },
+                  ].map((part) => (
+                    <div key={part.unit} className="flex items-baseline gap-1">
+                      <span className="text-4xl sm:text-5xl font-semibold tabular-nums tracking-tight text-[#0F172A] dark:text-[#F1F4F8] leading-none">
+                        {String(part.val).padStart(2, '0')}
+                      </span>
+                      <span className="text-base sm:text-lg font-normal text-slate-400 dark:text-slate-500">
+                        {part.unit}
+                      </span>
+                    </div>
+                  ))}
+                </div>
 
-                  {/* Large Clear Tabular Countdown */}
-                  <div className="grid grid-cols-4 gap-2 sm:gap-3 max-w-md">
-                    {[
-                      { val: nextShiftCountdown.days, unit: 'days' },
-                      { val: nextShiftCountdown.hours, unit: 'hrs' },
-                      { val: nextShiftCountdown.minutes, unit: 'min' },
-                      { val: nextShiftCountdown.seconds, unit: 'sec' },
-                    ].map((part) => (
-                      <div
-                        key={part.unit}
-                        className="rounded-2xl bg-slate-100/80 dark:bg-[#171F33] px-3 py-3 text-center"
-                      >
-                        <p className="text-2xl sm:text-4xl font-extrabold font-mono-tabular tracking-tight text-slate-900 dark:text-slate-50 leading-none">
-                          {String(part.val).padStart(2, '0')}
-                        </p>
-                        <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400 mt-1.5">
-                          {part.unit}
-                        </p>
-                      </div>
-                    ))}
-                  </div>
-
-                  <p className="text-xs font-mono-tabular text-slate-500 dark:text-slate-400">
+                {/* Quiet Metadata + Optional Next Free Together Line */}
+                <div className="space-y-2 pt-0.5">
+                  <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 tabular-nums">
                     {formatMinutesAsHours(summary.nextShift.paidMinutes)} paid
                     {summary.nextShift.unpaidBreakMinutes > 0
-                      ? ` · ${summary.nextShift.unpaidBreakMinutes}m unpaid break`
+                      ? ` · ${summary.nextShift.unpaidBreakMinutes}m break`
                       : ''}
                     {summary.nextShift.dstDeltaMinutes !== 0
-                      ? ` · Clock change (${summary.nextShift.dstDeltaMinutes > 0 ? `+${formatMinutesAsHours(summary.nextShift.dstDeltaMinutes)}` : `-${formatMinutesAsHours(Math.abs(summary.nextShift.dstDeltaMinutes))}`})`
+                      ? ` · Clock change (${
+                          summary.nextShift.dstDeltaMinutes > 0
+                            ? `+${formatMinutesAsHours(summary.nextShift.dstDeltaMinutes)}`
+                            : `-${formatMinutesAsHours(Math.abs(summary.nextShift.dstDeltaMinutes))}`
+                        })`
                       : ''}
                   </p>
-                </div>
-              ) : (
-                <div className="space-y-3 py-1">
-                  <p className="text-xl font-bold text-slate-700 dark:text-slate-200">
-                    No upcoming shifts scheduled
-                  </p>
-                  <div className="flex flex-wrap gap-2">
+
+                  {partnership && (
                     <button
                       type="button"
-                      disabled={!isOnline}
-                      onClick={() => onOpenQuickAdd()}
-                      className="min-h-[42px] px-4 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer disabled:opacity-40"
+                      onClick={() => onNavigate('together')}
+                      className="tap-press min-h-[44px] -ml-2 px-2 rounded-xl text-left inline-flex items-center gap-1.5 text-sm text-teal-700 dark:text-teal-300 hover:bg-teal-500/[0.08] cursor-pointer"
                     >
-                      Add shifts
+                      {nextTogether && togetherCountdown ? (
+                        <span className="tabular-nums">
+                          <span className="font-medium">
+                            {nextTogether.isNow
+                              ? `Free with ${partnerFirstName || 'partner'} now`
+                              : `Next free with ${partnerFirstName || 'partner'}`}
+                          </span>
+                          <span aria-hidden="true"> · </span>
+                          <span>
+                            {nextTogether.isFullDayOff
+                              ? `${formatShortDate(nextTogether.date)}, all day`
+                              : `${formatShortDate(nextTogether.date)}, ${nextTogether.startTimeLabel}–${nextTogether.endTimeLabel}`}
+                          </span>
+                        </span>
+                      ) : (
+                        <span>
+                          {partnerHasSchedule
+                            ? `No shared free time in the next 30 days`
+                            : `Waiting for ${partnerFirstName || 'partner'}’s schedule`}
+                        </span>
+                      )}
+                      <ChevronRight className="w-4 h-4 shrink-0 opacity-75" strokeWidth={1.75} />
                     </button>
-                    {!rotaConfig && (
-                      <button
-                        type="button"
-                        disabled={!isOnline}
-                        onClick={onOpenPatternBuilder}
-                        className="min-h-[42px] px-4 rounded-xl border border-slate-200 dark:border-white/[0.1] text-slate-700 dark:text-slate-200 text-xs font-semibold cursor-pointer disabled:opacity-40"
-                      >
-                        Set up a repeating pattern
-                      </button>
-                    )}
-                  </div>
+                  )}
                 </div>
-              )}
-            </div>
-          </section>
-
-          {/* NEXT TIME TOGETHER CARD (Shown directly below Next Shift once partner linking exists) */}
-          {partnership && (
-            <section className="rounded-3xl border border-slate-200/80 dark:border-white/[0.08] bg-white dark:bg-[#111726] p-5 sm:p-6 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 inline-flex items-center gap-1.5">
-                  <Users className="w-3.5 h-3.5 text-amber-500" />
-                  <span>Next time together · {partnerDisplayName || 'Partner'}</span>
-                </span>
-                <button
-                  type="button"
-                  onClick={() => onNavigate('together')}
-                  className="text-xs font-semibold text-amber-600 dark:text-amber-400 hover:underline inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                >
-                  <span>Together</span>
-                  <ArrowRight className="w-3.5 h-3.5" />
-                </button>
               </div>
-
-              {!partnerHasSchedule ? (
+            ) : nextCrewDuty.next && nextShiftCountdown ? (
+              <div className="space-y-4">
                 <div className="space-y-1">
-                  <p className="text-lg font-bold text-slate-900 dark:text-slate-50">
-                    Waiting for {partnerDisplayName || 'your partner'}&rsquo;s schedule
+                  <p className="text-sm text-slate-500 dark:text-slate-400">
+                    {nextCrewDuty.next.shift.kind === 'trip' || nextCrewDuty.next.shift.isAwayFromHome
+                      ? 'Next trip'
+                      : 'Next duty'}
                   </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Once {partnerDisplayName || 'your partner'} adds shifts, your next shared free
-                    window will appear here automatically.
-                    {partnerAvailability?.status
-                      ? ` Currently ${partnerAvailability.status}.`
-                      : ''}
-                  </p>
+                  <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-[#0F172A] dark:text-[#F1F4F8] flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+                    <span className="text-amber-700 dark:text-amber-400">
+                      {nextCrewDuty.next.shift.title}
+                    </span>
+                    <span className="text-base sm:text-lg font-medium text-slate-600 dark:text-slate-300 tabular-nums">
+                      {formatUtcInHomeDateTime(nextCrewDuty.next.startMs, homeTz)} →{' '}
+                      {formatUtcInHomeDateTime(nextCrewDuty.next.endMs, homeTz)}
+                    </span>
+                  </h1>
                 </div>
-              ) : nextTogether && togetherCountdown ? (
-                <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
-                  <div className="space-y-1">
-                    <p className="text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-900 dark:text-slate-50 font-mono-tabular">
-                      {nextTogether.isNow
-                        ? 'Together now'
-                        : togetherCountdown.days > 0
-                          ? `In ${togetherCountdown.days}d ${String(togetherCountdown.hours).padStart(2, '0')}h`
-                          : `In ${String(togetherCountdown.hours).padStart(2, '0')}h ${String(togetherCountdown.minutes).padStart(2, '0')}m`}
-                    </p>
-                    <p className="text-sm font-medium text-slate-600 dark:text-slate-300 font-mono-tabular">
-                      {nextTogether.isFullDayOff
-                        ? `${formatShortDate(nextTogether.date)} · Both off all day`
-                        : `${formatShortDate(nextTogether.date)} · ${nextTogether.startTimeLabel}–${nextTogether.endTimeLabel}`}
-                    </p>
-                  </div>
-                  <p className="text-xs font-mono-tabular text-slate-500 dark:text-slate-400">
-                    {nextTogether.isNow
-                      ? `${formatMinutesAsHours(Math.round(nextTogether.remainingMs / 60000))} remaining`
-                      : `${formatMinutesAsHours(nextTogether.durationMinutes)} free together`}
-                  </p>
-                </div>
-              ) : (
-                <p className="text-sm text-slate-500 dark:text-slate-400">
-                  No shared daytime window found in the next 30 days.
-                </p>
-              )}
-            </section>
-          )}
 
-          {/* 2-COLUMN COMPACT CONTROL METRICS (Status + Next Days Off) */}
-          <section className="grid grid-cols-2 gap-3 sm:gap-4">
-            <div className="rounded-3xl border border-slate-200/80 dark:border-white/[0.08] bg-white dark:bg-[#111726] p-4 sm:p-5 flex flex-col justify-between gap-3">
-              <div className="space-y-1.5">
-                <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Status</p>
-                <p className="text-xl sm:text-2xl font-extrabold tracking-tight text-slate-900 dark:text-slate-50">
-                  {statusLabel}
-                </p>
-                <p className="text-xs text-slate-500 dark:text-slate-400 leading-snug line-clamp-2">
-                  {summary.statusDetail}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => onInspectDate(summary.todayDate)}
-                className="text-left text-xs font-semibold text-amber-600 dark:text-amber-400 hover:underline cursor-pointer"
-              >
-                Edit today
-              </button>
-            </div>
-
-            <div className="rounded-3xl border border-slate-200/80 dark:border-white/[0.08] bg-white dark:bg-[#111726] p-4 sm:p-5 flex flex-col justify-between gap-3">
-              <div className="space-y-1.5">
-                <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                  Next days off
-                </p>
-                {summary.nextDaysOffRun ? (
-                  <>
-                    <p className="text-2xl sm:text-3xl font-extrabold tracking-tight font-mono-tabular text-slate-900 dark:text-slate-50">
-                      {summary.nextDaysOffRun.lengthDays}{' '}
-                      <span className="text-sm sm:text-base font-semibold text-slate-500 dark:text-slate-400 font-sans">
-                        {summary.nextDaysOffRun.lengthDays === 1 ? 'day' : 'days'}
+                <div
+                  className="flex items-baseline gap-5 sm:gap-8 pt-1"
+                  aria-label="Countdown to next duty"
+                >
+                  {[
+                    { val: nextShiftCountdown.days, unit: 'd' },
+                    { val: nextShiftCountdown.hours, unit: 'h' },
+                    { val: nextShiftCountdown.minutes, unit: 'm' },
+                    { val: nextShiftCountdown.seconds, unit: 's' },
+                  ].map((part) => (
+                    <div key={part.unit} className="flex items-baseline gap-1">
+                      <span className="text-4xl sm:text-5xl font-semibold tabular-nums tracking-tight text-[#0F172A] dark:text-[#F1F4F8] leading-none">
+                        {String(part.val).padStart(2, '0')}
                       </span>
-                    </p>
-                    <p className="text-xs text-slate-500 dark:text-slate-400">
-                      {summary.nextDaysOffRun.isCurrent
-                        ? 'Currently off'
-                        : summary.nextDaysOffRun.startsInDays === 1
-                          ? 'Starts tomorrow'
-                          : summary.nextDaysOffRun.startsInDays === 0
-                            ? 'After current shift'
-                            : `In ${summary.nextDaysOffRun.startsInDays} days`}
-                    </p>
-                  </>
-                ) : (
-                  <p className="text-sm font-semibold text-slate-500 dark:text-slate-400">
-                    None scheduled
-                  </p>
+                      <span className="text-base sm:text-lg font-normal text-slate-400 dark:text-slate-500">
+                        {part.unit}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+
+                {partnership && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('together')}
+                    className="tap-press min-h-[44px] -ml-2 px-2 rounded-xl text-left inline-flex items-center gap-1.5 text-sm text-teal-700 dark:text-teal-300 hover:bg-teal-500/[0.08] cursor-pointer"
+                  >
+                    {nextTogether && togetherCountdown ? (
+                      <span className="tabular-nums">
+                        <span className="font-medium">
+                          {nextTogether.isNow
+                            ? `Free with ${partnerFirstName || 'partner'} now`
+                            : `Next free with ${partnerFirstName || 'partner'}`}
+                        </span>
+                        <span aria-hidden="true"> · </span>
+                        <span>
+                          {nextTogether.isFullDayOff
+                            ? `${formatShortDate(nextTogether.date)}, all day`
+                            : `${formatShortDate(nextTogether.date)}, ${nextTogether.startTimeLabel}–${nextTogether.endTimeLabel}`}
+                        </span>
+                      </span>
+                    ) : (
+                      <span>
+                        {partnerHasSchedule
+                          ? `No shared free time in the next 30 days`
+                          : `Waiting for ${partnerFirstName || 'partner'}’s schedule`}
+                      </span>
+                    )}
+                    <ChevronRight className="w-4 h-4 shrink-0 opacity-75" strokeWidth={1.75} />
+                  </button>
                 )}
               </div>
-              {summary.nextDaysOffRun && (
-                <button
-                  type="button"
-                  onClick={() => onInspectDate(summary.nextDaysOffRun!.startDate)}
-                  className="text-left text-xs font-mono-tabular font-semibold text-amber-600 dark:text-amber-400 hover:underline cursor-pointer truncate"
-                >
-                  {formatShortDate(summary.nextDaysOffRun.startDate)}
-                </button>
-              )}
-            </div>
+            ) : (
+              <div className="space-y-4">
+                <p className="text-sm text-slate-500 dark:text-slate-400">Next shift</p>
+                <p className="text-2xl font-semibold tracking-tight text-[#0F172A] dark:text-[#F1F4F8]">
+                  No upcoming shifts
+                </p>
+                {!rotaConfig && (
+                  <button
+                    type="button"
+                    disabled={!isOnline}
+                    onClick={onOpenPatternBuilder}
+                    className="tap-press min-h-[44px] px-4 rounded-xl bg-slate-900/[0.06] dark:bg-white/[0.08] text-sm font-medium text-[#0F172A] dark:text-[#F1F4F8] inline-flex items-center gap-2 cursor-pointer disabled:opacity-40"
+                  >
+                    <Repeat className="w-4 h-4" strokeWidth={1.75} />
+                    <span>Set up a repeating pattern</span>
+                  </button>
+                )}
+              </div>
+            )}
           </section>
 
-          {/* NEXT 7 DAYS (Each shift has its own colour AND explicit text label) */}
-          <section className="rounded-3xl border border-slate-200/80 dark:border-white/[0.08] bg-white dark:bg-[#111726] p-4 sm:p-6 space-y-4">
-            <div className="flex items-center justify-between gap-3">
-              <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-slate-50 inline-flex items-center gap-2">
-                <CalendarDays className="w-4 h-4 text-amber-500" />
-                <span>Next 7 days</span>
-              </h2>
-              <button
-                type="button"
-                onClick={() => onNavigate('calendar')}
-                className="min-h-[40px] px-3 rounded-xl text-xs sm:text-sm font-semibold text-amber-600 dark:text-amber-400 hover:bg-amber-500/10 inline-flex items-center gap-1 transition-colors cursor-pointer shrink-0 whitespace-nowrap"
-              >
-                <span>Calendar</span>
-                <ArrowRight className="w-4 h-4" />
-              </button>
-            </div>
+          {/* =============================================================== */}
+          {/* 2. SIGNATURE 7-DAY REAL-TIME TIMELINE                           */}
+          {/* =============================================================== */}
+          <div className="pt-8 border-t border-slate-900/[0.07] dark:border-white/[0.07]">
+            <SevenDayTimeline
+              rows={timelineRows}
+              hasPartner={Boolean(partnership)}
+              partnerFirstName={partnerFirstName}
+              onInspectDate={onInspectDate}
+              onOpenCalendar={() => onNavigate('calendar')}
+            />
+          </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-2">
-              {summary.next7Days.map((day, idx) => {
-                const style = getShiftColorStyle(day.color);
-                const overrideText = formatOverrideLabel(day);
-                const isToday = idx === 0;
+          {/* =============================================================== */}
+          {/* 3. UPCOMING DAYS OFF                                            */}
+          {/* =============================================================== */}
+          <section
+            aria-label="Upcoming days off"
+            className="pt-8 border-t border-slate-900/[0.07] dark:border-white/[0.07] space-y-4"
+          >
+            <h2 className="text-base sm:text-lg font-semibold tracking-tight text-[#0F172A] dark:text-[#F1F4F8]">
+              Upcoming days off
+            </h2>
 
-                return (
-                  <button
-                    key={day.date}
-                    type="button"
-                    onClick={() => onInspectDate(day.date)}
-                    className={`min-h-[64px] lg:min-h-[122px] px-3.5 py-3 lg:p-3 rounded-2xl border text-left flex lg:flex-col items-center lg:items-stretch justify-between gap-3 lg:gap-2 transition-colors cursor-pointer ${style.cellBg} ${style.cellBorder} ${
-                      day.hasClashes
-                        ? 'ring-2 ring-rose-500'
-                        : isToday
-                          ? 'ring-2 ring-amber-500'
-                          : ''
-                    }`}
-                  >
-                    {/* Date column */}
-                    <div className="flex items-baseline lg:items-start lg:justify-between gap-2 shrink-0 w-20 lg:w-full">
-                      <span
-                        className={`text-lg lg:text-xl font-extrabold font-mono-tabular leading-none ${
-                          isToday
-                            ? 'text-amber-600 dark:text-amber-400'
-                            : 'text-slate-900 dark:text-slate-50'
-                        }`}
-                      >
-                        {formatDayNumber(day.date)}
-                      </span>
-                      <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                        {isToday ? 'Today' : formatWeekdayOnly(day.date)}
-                      </span>
-                    </div>
+            {upcomingDaysOffRuns.length === 0 ? (
+              <p className="text-sm text-slate-500 dark:text-slate-400">
+                No days off scheduled in the next 60 days.
+              </p>
+            ) : (
+              <div className="divide-y divide-slate-900/[0.06] dark:divide-white/[0.06]">
+                {upcomingDaysOffRuns.map((run, idx) => {
+                  const isFirst = idx === 0;
+                  return (
+                    <button
+                      key={run.startDate}
+                      type="button"
+                      onClick={() => onInspectDate(run.startDate)}
+                      className="tap-press w-full min-h-[56px] py-3.5 flex items-center justify-between gap-4 text-left cursor-pointer rounded-xl -mx-2 px-2 hover:bg-slate-900/[0.03] dark:hover:bg-white/[0.03]"
+                    >
+                      <div className="flex items-baseline gap-4 min-w-0">
+                        <span
+                          className={`tabular-nums shrink-0 ${
+                            isFirst
+                              ? 'text-2xl sm:text-3xl font-semibold text-teal-700 dark:text-teal-300'
+                              : 'text-lg font-semibold text-teal-700/80 dark:text-teal-300/80'
+                          }`}
+                        >
+                          {run.lengthDays}{' '}
+                          <span className="text-sm font-medium">
+                            {run.lengthDays === 1 ? 'day' : 'days'}
+                          </span>
+                        </span>
 
-                    {/* Shift Colour + Text Label + Times */}
-                    <div className="flex-1 min-w-0 lg:w-full space-y-0.5">
-                      {day.shifts.length > 1 ? (
-                        <>
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {day.shifts.slice(0, 2).map((sh) => {
-                              const shStyle = getShiftColorStyle(sh.color);
-                              return (
-                                <span
-                                  key={sh.id}
-                                  className={`text-xs font-bold truncate ${shStyle.codeText}`}
-                                >
-                                  {sh.label}
-                                </span>
-                              );
-                            })}
-                          </div>
-                          <p className="text-xs font-mono-tabular text-slate-600 dark:text-slate-300 truncate">
-                            {day.shifts
-                              .slice(0, 2)
-                              .map((sh) => `${sh.startTime}–${sh.endTime}`)
-                              .join(' · ')}
-                          </p>
-                        </>
-                      ) : day.shifts.length === 1 ? (
-                        <>
-                          <p className={`text-sm font-bold truncate ${style.codeText}`}>
-                            {day.shifts[0].label}
-                          </p>
-                          <p className="text-xs font-mono-tabular text-slate-600 dark:text-slate-300">
-                            {day.shifts[0].startTime}–{day.shifts[0].endTime}
-                            {day.shifts[0].crossesMidnight ? ' +1d' : ''}
-                          </p>
-                        </>
-                      ) : (
-                        <>
-                          <p className={`text-sm font-bold truncate ${style.codeText}`}>
-                            {day.isLeave ? day.label : 'Off'}
-                          </p>
-                          <p className="text-xs text-slate-500 dark:text-slate-400">
-                            {day.isLeave ? 'Leave' : 'Rest day'}
-                          </p>
-                        </>
-                      )}
+                        <span className="text-sm font-medium text-[#0F172A] dark:text-[#F1F4F8] tabular-nums truncate">
+                          {formatRangeDates(run.startDate, run.endDate)}
+                        </span>
+                      </div>
 
-                      {day.hasClashes && (
-                        <p className="text-[11px] font-bold text-rose-600 dark:text-rose-400">
-                          Clash
-                        </p>
-                      )}
-                      {!day.hasClashes && overrideText && (
-                        <p className="text-[11px] font-semibold text-amber-600 dark:text-amber-400">
-                          {overrideText}
-                        </p>
-                      )}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
+                      <div className="flex items-center gap-1.5 shrink-0 text-xs sm:text-sm text-slate-500 dark:text-slate-400 tabular-nums">
+                        <span>{formatRelativeStart(run.startsInDays, run.isCurrent)}</span>
+                        <ChevronRight className="w-4 h-4 opacity-60" strokeWidth={1.75} />
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </section>
         </>
       )}

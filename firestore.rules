@@ -122,13 +122,37 @@ service cloud.firestore {
 
     function isValidPartnerAvailability(data, uid) {
       return data.keys().hasAll(['ownerId', 'displayName', 'status', 'statusUntil', 'label', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'displayName', 'status', 'statusUntil', 'label', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'displayName', 'status', 'statusUntil', 'label',
+          'homeTimeZone', 'travelBeforeMinutes', 'travelAfterMinutes', 'nightShiftSleepMinutes',
+          'updatedAt'
+        ])
         && data.ownerId == uid
         && isValidId(data.ownerId)
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
         && data.status in ['working', 'sleeping', 'away', 'free']
         && data.statusUntil is string && data.statusUntil.size() <= 40
         && data.label is string && data.label.size() <= 120
+        && (
+          !('homeTimeZone' in data)
+          || (
+            data.homeTimeZone is string
+            && data.homeTimeZone.size() <= 60
+            && (data.homeTimeZone.size() == 0 || data.homeTimeZone.matches('^[A-Za-z0-9_/+\\-]+$'))
+          )
+        )
+        && (
+          !('travelBeforeMinutes' in data)
+          || (data.travelBeforeMinutes is number && data.travelBeforeMinutes >= 0 && data.travelBeforeMinutes <= 240)
+        )
+        && (
+          !('travelAfterMinutes' in data)
+          || (data.travelAfterMinutes is number && data.travelAfterMinutes >= 0 && data.travelAfterMinutes <= 240)
+        )
+        && (
+          !('nightShiftSleepMinutes' in data)
+          || (data.nightShiftSleepMinutes is number && data.nightShiftSleepMinutes >= 0 && data.nightShiftSleepMinutes <= 720)
+        )
         && data.updatedAt is timestamp;
     }
 
@@ -138,7 +162,8 @@ service cloud.firestore {
           'ownerId', 'title', 'kind', 'shiftCategory', 'startAt', 'endAt', 'location', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'ownerId', 'title', 'kind', 'shiftCategory', 'startAt', 'endAt', 'location', 'createdAt', 'updatedAt'
+          'ownerId', 'title', 'kind', 'shiftCategory', 'startAt', 'endAt', 'location',
+          'isAwayFromHome', 'source', 'externalUid', 'createdAt', 'updatedAt'
         ])
         && data.ownerId == uid
         && isValidId(data.ownerId)
@@ -148,6 +173,9 @@ service cloud.firestore {
         && data.startAt is string && data.startAt.size() >= 10 && data.startAt.size() <= 40
         && data.endAt is string && data.endAt.size() >= 10 && data.endAt.size() <= 40
         && data.location is string && data.location.size() <= 100
+        && (!('isAwayFromHome' in data) || data.isAwayFromHome is bool)
+        && (!('source' in data) || data.source in ['manual', 'ics', 'screenshot'])
+        && (!('externalUid' in data) || (data.externalUid is string && data.externalUid.size() <= 128))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -185,7 +213,7 @@ service cloud.firestore {
         && data.ownerId == uid
         && isValidId(data.ownerId)
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
-        && data.kind in ['event', 'reminder']
+        && data.kind in ['event', 'date_plan', 'reminder']
         && data.startAt is string && data.startAt.size() >= 10 && data.startAt.size() <= 40
         && data.endAt is string && data.endAt.size() <= 40
         && data.location is string && data.location.size() <= 100
@@ -205,7 +233,7 @@ service cloud.firestore {
         && data.ownerId == uid
         && isValidId(data.ownerId)
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
-        && data.kind in ['event', 'reminder']
+        && data.kind in ['event', 'date_plan', 'reminder']
         && data.startAt is string && data.startAt.size() >= 10 && data.startAt.size() <= 40
         && data.endAt is string && data.endAt.size() <= 40
         && data.location is string && data.location.size() <= 100
@@ -365,18 +393,19 @@ service cloud.firestore {
     function isValidPartnerInvite(data, inviteCode) {
       return data.keys().hasAll([
           'inviteCode', 'inviterUid', 'inviterDisplayName', 'status',
-          'acceptedByUid', 'createdAt', 'expiresAt', 'updatedAt'
+          'acceptedByUid', 'acceptedByDisplayName', 'createdAt', 'expiresAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
           'inviteCode', 'inviterUid', 'inviterDisplayName', 'status',
-          'acceptedByUid', 'createdAt', 'expiresAt', 'updatedAt'
+          'acceptedByUid', 'acceptedByDisplayName', 'createdAt', 'expiresAt', 'updatedAt'
         ])
         && data.inviteCode == inviteCode
         && isValidInviteCode(data.inviteCode)
         && isValidId(data.inviterUid)
         && data.inviterDisplayName is string && data.inviterDisplayName.size() >= 1 && data.inviterDisplayName.size() <= 80
-        && data.status in ['pending', 'accepted', 'revoked']
+        && data.status in ['pending', 'awaiting_confirmation', 'confirmed', 'revoked']
         && data.acceptedByUid is string && data.acceptedByUid.size() <= 128
+        && data.acceptedByDisplayName is string && data.acceptedByDisplayName.size() <= 80
         && data.createdAt is timestamp
         && data.expiresAt is timestamp
         && data.updatedAt is timestamp;
@@ -500,6 +529,32 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    // Owner-only learned roster code definitions (never holds screenshots or employer credentials).
+    function isValidRosterCode(data, uid) {
+      return data.keys().hasAll([
+          'ownerId', 'code', 'label', 'isOff', 'isAwayFromHome',
+          'startTime', 'endTime', 'shiftCategory', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'code', 'label', 'isOff', 'isAwayFromHome',
+          'startTime', 'endTime', 'shiftCategory', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == uid
+        && isValidId(data.ownerId)
+        && data.code is string
+        && data.code.size() >= 1
+        && data.code.size() <= 24
+        && data.code.matches('^[A-Z0-9_/+\\-\\. ]+$')
+        && data.label is string && data.label.size() >= 1 && data.label.size() <= 60
+        && data.isOff is bool
+        && data.isAwayFromHome is bool
+        && isValidOptionalTimeStr(data.startTime)
+        && isValidOptionalTimeStr(data.endTime)
+        && data.shiftCategory in ['day', 'night', 'swing', 'on_call', 'travel', 'off']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // =========================================================================
     // USER ROOT & SUBCOLLECTIONS
     // =========================================================================
@@ -545,7 +600,9 @@ service cloud.firestore {
           && incoming().ownerId == existing().ownerId
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly([
-            'displayName', 'status', 'statusUntil', 'label', 'updatedAt'
+            'displayName', 'status', 'statusUntil', 'label',
+            'homeTimeZone', 'travelBeforeMinutes', 'travelAfterMinutes', 'nightShiftSleepMinutes',
+            'updatedAt'
           ]);
         allow delete: if isVerifiedOwner(uid) && isValidId(uid) && docId == 'current';
       }
@@ -678,7 +735,8 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly([
-            'title', 'kind', 'shiftCategory', 'startAt', 'endAt', 'location', 'updatedAt'
+            'title', 'kind', 'shiftCategory', 'startAt', 'endAt', 'location',
+            'isAwayFromHome', 'source', 'externalUid', 'updatedAt'
           ]);
         allow delete: if isVerifiedOwner(uid) && isValidId(uid) && isValidId(shiftId);
       }
@@ -963,15 +1021,40 @@ service cloud.firestore {
           ]);
         allow delete: if isVerifiedOwner(uid) && isValidId(uid) && isValidId(noteId);
       }
+
+      // -----------------------------------------------------------------------
+      // TIER A (STRICTLY PRIVATE — OWNER ONLY): LEARNED ROSTER CODES
+      // -----------------------------------------------------------------------
+      match /rosterCodes/{codeId} {
+        allow get: if isOwner(uid) && isValidId(uid) && isValidId(codeId);
+        allow list: if isOwner(uid) && isValidId(uid) && existing().ownerId == uid;
+        allow create: if isVerifiedOwner(uid)
+          && isValidId(uid)
+          && isValidId(codeId)
+          && isValidRosterCode(incoming(), uid)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isVerifiedOwner(uid)
+          && isValidId(uid)
+          && isValidId(codeId)
+          && isValidRosterCode(incoming(), uid)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'code', 'label', 'isOff', 'isAwayFromHome', 'startTime', 'endTime', 'shiftCategory', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(uid) && isValidId(uid) && isValidId(codeId);
+      }
     }
 
     // =========================================================================
-    // TIER C: PARTNER INVITATIONS (ONE-TIME HIGH-ENTROPY CODE)
+    // TIER C: PARTNER INVITATIONS (24-HOUR ONE-TIME CODE + TWO-STEP CONFIRM)
     // =========================================================================
     match /partnerInvites/{inviteCode} {
       // Recipient can look up a single invite ONLY while it is pending & unexpired
       // (or if they are the inviter/acceptor, or if the doc does not exist).
-      // Prevents unrelated users from reading accepted, revoked, or expired invites.
+      // Prevents unrelated users from reading accepted, confirmed, revoked, or expired invites.
       allow get: if isSignedIn()
         && isValidInviteCode(inviteCode)
         && (
@@ -980,25 +1063,31 @@ service cloud.firestore {
           || existing().acceptedByUid == request.auth.uid
           || (existing().status == 'pending' && existing().expiresAt > request.time)
         );
-      // Only the inviter can list their own created invites.
-      allow list: if isSignedIn() && existing().inviterUid == request.auth.uid;
+      // Inviter can list their created invites; acceptor can list invites awaiting confirmation.
+      allow list: if isSignedIn()
+        && (
+          existing().inviterUid == request.auth.uid
+          || existing().acceptedByUid == request.auth.uid
+        );
 
+      // Invite expires after 24 hours (with 1h clock-skew tolerance ceiling in rules).
       allow create: if isVerifiedUser()
         && isValidInviteCode(inviteCode)
         && isValidPartnerInvite(incoming(), inviteCode)
         && incoming().inviterUid == request.auth.uid
         && incoming().status == 'pending'
         && incoming().acceptedByUid == ''
+        && incoming().acceptedByDisplayName == ''
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && incoming().expiresAt > request.time
-        && incoming().expiresAt <= request.time + duration.value(30, 'd');
+        && incoming().expiresAt <= request.time + duration.value(25, 'h');
 
-      // Action-based update with Terminal State Locking (existing().status == 'pending').
+      // Two-step mutual consent with Terminal State Locking (confirmed / revoked are immutable).
       allow update: if isVerifiedUser()
         && isValidInviteCode(inviteCode)
         && isValidPartnerInvite(incoming(), inviteCode)
-        && existing().status == 'pending'
+        && existing().status in ['pending', 'awaiting_confirmation']
         && incoming().inviteCode == existing().inviteCode
         && incoming().inviterUid == existing().inviterUid
         && incoming().inviterDisplayName == existing().inviterDisplayName
@@ -1006,25 +1095,54 @@ service cloud.firestore {
         && incoming().expiresAt == existing().expiresAt
         && incoming().updatedAt == request.time
         && (
-          // Action 1: Inviter revokes their pending invite
+          // Action 1: Inviter revokes a pending invite or declines an awaiting_confirmation request
           (
             existing().inviterUid == request.auth.uid
             && incoming().status == 'revoked'
-            && incoming().acceptedByUid == ''
+            && incoming().acceptedByUid == existing().acceptedByUid
+            && incoming().acceptedByDisplayName == existing().acceptedByDisplayName
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
           )
           ||
-          // Action 2: Different user accepts a non-expired pending invite atomically with NEW partnership creation
+          // Action 2: Acceptor withdraws their awaiting_confirmation request before inviter confirms
           (
-            existing().inviterUid != request.auth.uid
+            existing().status == 'awaiting_confirmation'
+            && existing().acceptedByUid == request.auth.uid
+            && incoming().status == 'revoked'
+            && incoming().acceptedByUid == existing().acceptedByUid
+            && incoming().acceptedByDisplayName == existing().acceptedByDisplayName
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+          ||
+          // Action 3: Partner enters code and accepts -> awaits inviter confirmation (NO partnership yet)
+          (
+            existing().status == 'pending'
+            && existing().inviterUid != request.auth.uid
             && existing().expiresAt > request.time
-            && incoming().status == 'accepted'
+            && incoming().status == 'awaiting_confirmation'
             && incoming().acceptedByUid == request.auth.uid
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'acceptedByUid', 'updatedAt'])
+            && incoming().acceptedByDisplayName.size() >= 1
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'acceptedByUid', 'acceptedByDisplayName', 'updatedAt'
+            ])
             && !exists(/databases/$(database)/documents/partnerships/$(pairId(existing().inviterUid, request.auth.uid)))
-            && existsAfter(/databases/$(database)/documents/partnerships/$(pairId(existing().inviterUid, request.auth.uid)))
-            && getAfter(/databases/$(database)/documents/partnerships/$(pairId(existing().inviterUid, request.auth.uid))).data.inviteCode == inviteCode
-            && getAfter(/databases/$(database)/documents/partnerships/$(pairId(existing().inviterUid, request.auth.uid))).data.status == 'active'
+          )
+          ||
+          // Action 4: Inviter confirms -> atomically marks invite confirmed AND creates active partnership
+          (
+            existing().status == 'awaiting_confirmation'
+            && existing().inviterUid == request.auth.uid
+            && existing().acceptedByUid.size() >= 1
+            && existing().acceptedByUid != request.auth.uid
+            && existing().expiresAt > request.time
+            && incoming().status == 'confirmed'
+            && incoming().acceptedByUid == existing().acceptedByUid
+            && incoming().acceptedByDisplayName == existing().acceptedByDisplayName
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            && !exists(/databases/$(database)/documents/partnerships/$(pairId(existing().inviterUid, existing().acceptedByUid)))
+            && existsAfter(/databases/$(database)/documents/partnerships/$(pairId(existing().inviterUid, existing().acceptedByUid)))
+            && getAfter(/databases/$(database)/documents/partnerships/$(pairId(existing().inviterUid, existing().acceptedByUid))).data.inviteCode == inviteCode
+            && getAfter(/databases/$(database)/documents/partnerships/$(pairId(existing().inviterUid, existing().acceptedByUid))).data.status == 'active'
           )
         );
 
@@ -1043,25 +1161,32 @@ service cloud.firestore {
       allow list: if isSignedIn()
         && request.auth.uid in existing().members;
 
-      // Atomic creation: impossible to forge without an unexpired pending invite from the other user,
-      // and inviterDisplayName on the partnership must match the invite's authentic inviterDisplayName.
+      // Atomic creation ONLY when the inviter confirms an unexpired invite that the partner already accepted.
+      // Impossible for partner to self-link before inviter confirms, and impossible for inviter to force-link
+      // without the partner first accepting the one-time code.
       allow create: if isVerifiedUser()
         && isValidPairId(pid)
         && isValidPartnership(incoming(), pid)
         && request.auth.uid in incoming().members
         && incoming().linkedAt == request.time
         && exists(/databases/$(database)/documents/partnerInvites/$(incoming().inviteCode))
-        && get(/databases/$(database)/documents/partnerInvites/$(incoming().inviteCode)).data.status == 'pending'
+        && get(/databases/$(database)/documents/partnerInvites/$(incoming().inviteCode)).data.status == 'awaiting_confirmation'
         && get(/databases/$(database)/documents/partnerInvites/$(incoming().inviteCode)).data.expiresAt > request.time
-        && get(/databases/$(database)/documents/partnerInvites/$(incoming().inviteCode)).data.inviterUid != request.auth.uid
-        && get(/databases/$(database)/documents/partnerInvites/$(incoming().inviteCode)).data.inviterUid in incoming().members
+        && get(/databases/$(database)/documents/partnerInvites/$(incoming().inviteCode)).data.inviterUid == request.auth.uid
+        && get(/databases/$(database)/documents/partnerInvites/$(incoming().inviteCode)).data.acceptedByUid != request.auth.uid
+        && get(/databases/$(database)/documents/partnerInvites/$(incoming().inviteCode)).data.acceptedByUid in incoming().members
         && (
           incoming().userA == get(/databases/$(database)/documents/partnerInvites/$(incoming().inviteCode)).data.inviterUid
-            ? incoming().userADisplayName == get(/databases/$(database)/documents/partnerInvites/$(incoming().inviteCode)).data.inviterDisplayName
-            : incoming().userBDisplayName == get(/databases/$(database)/documents/partnerInvites/$(incoming().inviteCode)).data.inviterDisplayName
+            ? (
+                incoming().userADisplayName == get(/databases/$(database)/documents/partnerInvites/$(incoming().inviteCode)).data.inviterDisplayName
+                && incoming().userBDisplayName == get(/databases/$(database)/documents/partnerInvites/$(incoming().inviteCode)).data.acceptedByDisplayName
+              )
+            : (
+                incoming().userBDisplayName == get(/databases/$(database)/documents/partnerInvites/$(incoming().inviteCode)).data.inviterDisplayName
+                && incoming().userADisplayName == get(/databases/$(database)/documents/partnerInvites/$(incoming().inviteCode)).data.acceptedByDisplayName
+              )
         )
-        && getAfter(/databases/$(database)/documents/partnerInvites/$(incoming().inviteCode)).data.status == 'accepted'
-        && getAfter(/databases/$(database)/documents/partnerInvites/$(incoming().inviteCode)).data.acceptedByUid == request.auth.uid;
+        && getAfter(/databases/$(database)/documents/partnerInvites/$(incoming().inviteCode)).data.status == 'confirmed';
 
       // Immutable once created; unlink by deleting the document.
       allow update: if false;

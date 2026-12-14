@@ -28,6 +28,7 @@ import type {
   PartnerInvite,
   PartnerShift,
   Partnership,
+  RosterCode,
   RotaConfig,
   SharedEvent,
   ShiftType,
@@ -42,6 +43,7 @@ import { TogetherView } from './components/TogetherView';
 import { AccountModal } from './components/AccountModal';
 import { QuickAddIrregularModal } from './components/QuickAddIrregularModal';
 import { RepeatingPatternModal } from './components/RepeatingPatternModal';
+import { RosterImportModal } from './components/RosterImportModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
@@ -87,6 +89,11 @@ export default function App() {
   const [quickAddState, setQuickAddState] = useState<{ open: boolean; initialDate?: string }>({
     open: false,
   });
+  const [rosterImportModal, setRosterImportModal] = useState<{
+    open: boolean;
+    initialTab?: 'screenshot' | 'ics' | 'codes';
+  }>({ open: false });
+  const [importToast, setImportToast] = useState<string | null>(null);
 
   const [themePref, setThemePref] = useState<ThemePreference>(() => {
     const saved = localStorage.getItem('shiftlife_theme');
@@ -119,9 +126,13 @@ export default function App() {
   );
 
   // Together / Partner sharing live state (strictly read-only for linked partner)
+  const [myAvailability, setMyAvailability] = useState<PartnerAvailability | null>(null);
   const [shifts, setShifts] = useState<PartnerShift[]>([]);
+  const [rosterCodes, setRosterCodes] = useState<RosterCode[]>([]);
   const [sharedEvents, setSharedEvents] = useState<SharedEvent[]>([]);
+  const [privateEventsCount, setPrivateEventsCount] = useState(0);
   const [myInvites, setMyInvites] = useState<PartnerInvite[]>([]);
+  const [acceptedInvites, setAcceptedInvites] = useState<PartnerInvite[]>([]);
   const [partnerships, setPartnerships] = useState<Partnership[]>([]);
   const partnership = partnerships[0] ?? null;
   const [partnerAvailability, setPartnerAvailability] = useState<PartnerAvailability | null>(null);
@@ -137,7 +148,7 @@ export default function App() {
       setDarkMode(isDark);
       document.documentElement.classList.toggle('dark', isDark);
       const meta = document.querySelector('meta[name="theme-color"]');
-      if (meta) meta.setAttribute('content', isDark ? '#090D16' : '#F4F6FA');
+      if (meta) meta.setAttribute('content', isDark ? '#0B1220' : '#F4F7FA');
     };
     apply();
     localStorage.setItem('shiftlife_theme', themePref);
@@ -151,6 +162,7 @@ export default function App() {
 
   const resetSensitiveState = (preserveOfflineCache: boolean) => {
     setAccount(null);
+    setMyAvailability(null);
     setPartnerships([]);
     setPartnerAvailability(null);
     setPartnerShiftTypes([]);
@@ -159,11 +171,16 @@ export default function App() {
     setPartnerShifts([]);
     setPartnerSharedEvents([]);
     setShifts([]);
+    setRosterCodes([]);
     setSharedEvents([]);
+    setPrivateEventsCount(0);
     setMyInvites([]);
+    setAcceptedInvites([]);
     setShowAccountModal(false);
     setShowPatternBuilder(false);
     setQuickAddState({ open: false });
+    setRosterImportModal({ open: false });
+    setImportToast(null);
     if (!preserveOfflineCache) {
       setOfflineSnapshot(null);
       setShiftTypes([]);
@@ -314,15 +331,39 @@ export default function App() {
 
     unsubs.push(
       onSnapshot(
+        doc(db, 'users', uid, 'partnerAvailability', 'current'),
+        (snap) => {
+          setMyAvailability(snap.exists() ? (snap.data() as PartnerAvailability) : null);
+        },
+        (err) => handleFirestoreError(err, OperationType.GET, `users/${uid}/partnerAvailability/current`)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
         query(
           collection(db, `users/${uid}/partnerShifts`),
           where('ownerId', '==', uid),
-          limit(100)
+          limit(400)
         ),
         (snap) => {
           setShifts(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as PartnerShift));
         },
         (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/partnerShifts`)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(
+          collection(db, `users/${uid}/rosterCodes`),
+          where('ownerId', '==', uid),
+          limit(100)
+        ),
+        (snap) => {
+          setRosterCodes(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as RosterCode));
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/rosterCodes`)
       )
     );
 
@@ -342,9 +383,33 @@ export default function App() {
 
     unsubs.push(
       onSnapshot(
+        query(
+          collection(db, `users/${uid}/privateEvents`),
+          where('ownerId', '==', uid),
+          limit(100)
+        ),
+        (snap) => {
+          setPrivateEventsCount(snap.docs.length);
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/privateEvents`)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
         query(collection(db, 'partnerInvites'), where('inviterUid', '==', uid), limit(20)),
         (snap) => {
           setMyInvites(snap.docs.map((d) => d.data() as PartnerInvite));
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'partnerInvites')
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, 'partnerInvites'), where('acceptedByUid', '==', uid), limit(20)),
+        (snap) => {
+          setAcceptedInvites(snap.docs.map((d) => d.data() as PartnerInvite));
         },
         (err) => handleFirestoreError(err, OperationType.LIST, 'partnerInvites')
       )
@@ -475,7 +540,7 @@ export default function App() {
         query(
           collection(db, `users/${partnerUid}/partnerShifts`),
           where('ownerId', '==', partnerUid),
-          limit(100)
+          limit(400)
         ),
         (snap) => {
           setPartnerShifts(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as PartnerShift));
@@ -523,6 +588,10 @@ export default function App() {
     setQuickAddState({ open: true, initialDate });
   };
 
+  const handleOpenRosterImport = (initialTab: 'screenshot' | 'ics' | 'codes' = 'screenshot') => {
+    setRosterImportModal({ open: true, initialTab });
+  };
+
   const handleClearInitialInvite = () => {
     setPendingInviteCode(null);
     const url = new URL(window.location.href);
@@ -550,12 +619,10 @@ export default function App() {
     (!authReady || (firebaseUser && !account && initializingAccount && isOnline))
   ) {
     return (
-      <div className="min-h-screen bg-[#F4F6FA] dark:bg-[#090D16] flex items-center justify-center p-6">
+      <div className="min-h-screen bg-[#F4F7FA] dark:bg-[#0B1220] flex items-center justify-center p-6">
         <div className="flex flex-col items-center gap-3">
-          <img src="/icon.svg" alt="ShiftLife" className="w-10 h-10 rounded-xl" />
-          <p className="text-sm font-medium text-slate-500 dark:text-slate-400">
-            Loading ShiftLife...
-          </p>
+          <img src="/icon.svg" alt="ShiftLife" className="w-9 h-9 rounded-xl" />
+          <p className="text-sm text-slate-500 dark:text-slate-400">Loading ShiftLife...</p>
         </div>
       </div>
     );
@@ -575,13 +642,13 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-[#F4F6FA] dark:bg-[#090D16] text-slate-900 dark:text-slate-100 flex">
-      {/* Desktop Sidebar Navigation (expands gracefully on wide viewports) */}
-      <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:fixed lg:inset-y-0 border-r border-slate-200/80 dark:border-white/[0.07] bg-white dark:bg-[#0D1220] px-4 py-6 justify-between">
+    <div className="min-h-screen bg-[#F4F7FA] dark:bg-[#0B1220] text-[#0F172A] dark:text-[#F1F4F8] flex">
+      {/* Desktop Sidebar Navigation */}
+      <aside className="hidden lg:flex lg:flex-col lg:w-60 lg:fixed lg:inset-y-0 border-r border-slate-900/[0.07] dark:border-white/[0.06] bg-[#EEF2F7]/70 dark:bg-[#0E1729] px-4 py-6 justify-between">
         <div className="space-y-8">
-          <div className="px-2 flex items-center gap-2.5">
-            <img src="/icon.svg" alt="ShiftLife" className="w-8 h-8 rounded-lg" />
-            <span className="text-lg font-bold tracking-tight whitespace-nowrap text-slate-900 dark:text-slate-50">
+          <div className="px-3 flex items-center gap-2.5">
+            <img src="/icon.svg" alt="ShiftLife" className="w-7 h-7 rounded-lg" />
+            <span className="text-base font-semibold tracking-tight whitespace-nowrap text-[#0F172A] dark:text-[#F1F4F8]">
               ShiftLife
             </span>
           </div>
@@ -595,13 +662,13 @@ export default function App() {
                   key={item.id}
                   type="button"
                   onClick={() => setSection(item.id)}
-                  className={`w-full min-h-[46px] px-3.5 py-2.5 rounded-2xl text-sm font-semibold flex items-center gap-3 transition-colors cursor-pointer whitespace-nowrap ${
+                  className={`tap-press w-full min-h-[44px] px-3 py-2.5 rounded-xl text-sm font-medium flex items-center gap-3 cursor-pointer whitespace-nowrap ${
                     active
-                      ? 'bg-amber-500 text-slate-950'
-                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/[0.06] hover:text-slate-900 dark:hover:text-slate-50'
+                      ? 'bg-slate-900/[0.07] dark:bg-white/[0.08] text-[#0F172A] dark:text-[#F1F4F8] font-semibold'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-[#0F172A] dark:hover:text-[#F1F4F8] hover:bg-slate-900/[0.04] dark:hover:bg-white/[0.04]'
                   }`}
                 >
-                  <Icon className="w-4 h-4 shrink-0" />
+                  <Icon className="w-[18px] h-[18px] shrink-0" />
                   <span>{item.label}</span>
                 </button>
               );
@@ -609,27 +676,27 @@ export default function App() {
           </nav>
         </div>
 
-        <div className="space-y-2.5 pt-4 border-t border-slate-200/70 dark:border-white/[0.07]">
+        <div className="space-y-2.5 pt-4 border-t border-slate-900/[0.07] dark:border-white/[0.06]">
           <PWAInstallButton />
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
             <button
               type="button"
               onClick={handleToggleTheme}
               aria-label={darkMode ? 'Switch to light theme' : 'Switch to dark theme'}
-              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl border border-slate-200 dark:border-white/[0.08] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/[0.06] cursor-pointer shrink-0"
+              className="tap-press min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-400 hover:bg-slate-900/[0.05] dark:hover:bg-white/[0.06] hover:text-[#0F172A] dark:hover:text-[#F1F4F8] cursor-pointer shrink-0"
             >
-              {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+              {darkMode ? <Sun className="w-[18px] h-[18px]" strokeWidth={1.75} /> : <Moon className="w-[18px] h-[18px]" strokeWidth={1.75} />}
             </button>
 
             {account && (
               <button
                 type="button"
                 onClick={() => setShowAccountModal(true)}
-                className="flex-1 min-h-[44px] px-3 rounded-xl border border-slate-200 dark:border-white/[0.08] text-left flex items-center gap-2 hover:bg-slate-100 dark:hover:bg-white/[0.06] cursor-pointer min-w-0"
+                className="tap-press flex-1 min-h-[44px] px-2.5 rounded-xl text-left flex items-center gap-2 hover:bg-slate-900/[0.05] dark:hover:bg-white/[0.06] cursor-pointer min-w-0"
               >
-                <UserCog className="w-4 h-4 text-slate-500 shrink-0" />
-                <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 truncate">
+                <UserCog className="w-[18px] h-[18px] text-slate-500 dark:text-slate-400 shrink-0" strokeWidth={1.75} />
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300 truncate">
                   {effectiveDisplayName}
                 </span>
               </button>
@@ -641,53 +708,70 @@ export default function App() {
                 onClick={handleSignOut}
                 aria-label="Sign out"
                 title="Sign out"
-                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl border border-slate-200 dark:border-white/[0.08] text-slate-500 hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer shrink-0"
+                className="tap-press min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-500 dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-500/10 cursor-pointer shrink-0"
               >
-                <LogOut className="w-4 h-4" />
+                <LogOut className="w-[18px] h-[18px]" strokeWidth={1.75} />
               </button>
             )}
           </div>
         </div>
       </aside>
 
-      {/* Main Responsive Viewport (iPhone-first, expands cleanly to 1440px desktop) */}
-      <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
-        {/* Compact iPhone Top App Bar */}
-        <header className="lg:hidden sticky top-0 z-30 h-14 pt-safe px-4 border-b border-slate-200/80 dark:border-white/[0.07] bg-[#F4F6FA]/90 dark:bg-[#090D16]/90 backdrop-blur-md flex items-center justify-between gap-3">
+      {/* Main Responsive Viewport (iPhone-first, expands cleanly on desktop) */}
+      <div className="flex-1 lg:pl-60 flex flex-col min-w-0">
+        {/* Compact iPhone Top App Bar (52px — keeps aggregate sticky height under 15%) */}
+        <header className="lg:hidden sticky top-0 z-30 h-[52px] pt-safe px-4 bg-[#F4F7FA]/90 dark:bg-[#0B1220]/90 backdrop-blur-md border-b border-slate-900/[0.06] dark:border-white/[0.06] flex items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <img src="/icon.svg" alt="ShiftLife" className="w-7 h-7 rounded-lg" />
-            <span className="text-base font-bold tracking-tight whitespace-nowrap text-slate-900 dark:text-slate-50">
+            <img src="/icon.svg" alt="ShiftLife" className="w-6 h-6 rounded-md" />
+            <span className="text-[15px] font-semibold tracking-tight whitespace-nowrap text-[#0F172A] dark:text-[#F1F4F8]">
               ShiftLife
             </span>
           </div>
 
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-0.5">
             <PWAInstallButton compact />
             <button
               type="button"
               onClick={handleToggleTheme}
               aria-label={darkMode ? 'Switch to light theme' : 'Switch to dark theme'}
-              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-white/[0.06] cursor-pointer"
+              className="tap-press min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-900/[0.05] dark:hover:bg-white/[0.06] cursor-pointer"
             >
-              {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+              {darkMode ? <Sun className="w-[19px] h-[19px]" strokeWidth={1.75} /> : <Moon className="w-[19px] h-[19px]" strokeWidth={1.75} />}
             </button>
             {account && (
               <button
                 type="button"
                 onClick={() => setShowAccountModal(true)}
                 aria-label="Account and privacy settings"
-                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-white/[0.06] cursor-pointer"
+                className="tap-press min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-900/[0.05] dark:hover:bg-white/[0.06] cursor-pointer"
               >
-                <UserCog className="w-4 h-4" />
+                <UserCog className="w-[19px] h-[19px]" strokeWidth={1.75} />
               </button>
             )}
           </div>
         </header>
 
-        <main className="flex-1 w-full max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 pt-5 pb-28 lg:py-8">
+        <main className="flex-1 w-full max-w-4xl mx-auto px-4 sm:px-6 lg:px-10 pt-5 pb-24 lg:py-10">
+          {importToast && (
+            <div
+              role="status"
+              className="mb-5 flex items-center justify-between gap-3 rounded-2xl border border-teal-500/30 bg-teal-500/12 px-4 py-3 text-sm text-teal-900 dark:text-teal-200"
+            >
+              <span>{importToast}</span>
+              <button
+                type="button"
+                onClick={() => setImportToast(null)}
+                className="text-xs font-medium opacity-75 hover:opacity-100 cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
           {section === 'dashboard' && (
             <DashboardView
               displayName={effectiveDisplayName}
+              myAvailability={myAvailability}
               shiftTypes={shiftTypes}
               rotaConfig={rotaConfig}
               dayOverrides={dayOverrides}
@@ -706,6 +790,7 @@ export default function App() {
               onInspectDate={handleInspectDate}
               onOpenQuickAdd={handleOpenQuickAdd}
               onOpenPatternBuilder={() => setShowPatternBuilder(true)}
+              onOpenRosterImport={handleOpenRosterImport}
             />
           )}
 
@@ -716,10 +801,13 @@ export default function App() {
               rotaConfig={rotaConfig}
               dayOverrides={dayOverrides}
               manualShifts={manualShifts}
+              myPartnerShifts={shifts}
+              homeTimeZone={myAvailability?.homeTimeZone || rotaConfig?.timeZone}
               isOnline={isOnline && !offlineFallbackActive}
               initialSelectedDate={calendarJumpDate}
               onClearInitialSelectedDate={() => setCalendarJumpDate(null)}
               onOpenQuickAdd={handleOpenQuickAdd}
+              onOpenRosterImport={handleOpenRosterImport}
             />
           )}
 
@@ -733,6 +821,7 @@ export default function App() {
               isOnline={isOnline && !offlineFallbackActive}
               onInspectDate={handleInspectDate}
               onOpenPatternBuilder={() => setShowPatternBuilder(true)}
+              onOpenRosterImport={handleOpenRosterImport}
             />
           )}
 
@@ -740,6 +829,7 @@ export default function App() {
             <TogetherView
               uid={effectiveUid}
               account={account}
+              myAvailability={myAvailability}
               partnership={partnership}
               extraPartnerships={partnerships.slice(1)}
               partnerDisplayName={partnerDisplayName}
@@ -756,8 +846,11 @@ export default function App() {
               mySharedEvents={sharedEvents}
               partnerSharedEvents={partnerSharedEvents}
               myInvites={myInvites}
+              acceptedInvites={acceptedInvites}
+              privateEventsCount={privateEventsCount}
               initialInviteCode={pendingInviteCode}
               onClearInitialInvite={handleClearInitialInvite}
+              onOpenRosterImport={handleOpenRosterImport}
             />
           )}
 
@@ -773,9 +866,9 @@ export default function App() {
       {/* iPhone-First Fixed Bottom Navigation Bar */}
       <nav
         aria-label="Bottom navigation"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-slate-200/80 dark:border-white/[0.08] bg-white/95 dark:bg-[#0D1220]/95 backdrop-blur-md pb-safe"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-slate-900/[0.07] dark:border-white/[0.07] bg-[#F4F7FA]/95 dark:bg-[#0B1220]/95 backdrop-blur-md pb-safe"
       >
-        <div className="grid grid-cols-4 h-16 max-w-lg mx-auto">
+        <div className="grid grid-cols-4 h-[58px] max-w-lg mx-auto">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = section === item.id;
@@ -784,14 +877,20 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => setSection(item.id)}
-                className={`min-h-[44px] flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${
+                className={`tap-press relative min-h-[44px] flex flex-col items-center justify-center gap-1 cursor-pointer ${
                   active
-                    ? 'text-amber-600 dark:text-amber-400'
-                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    ? 'text-[#0F172A] dark:text-[#F1F4F8]'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
                 }`}
               >
-                <Icon className="w-[21px] h-[21px] shrink-0" />
-                <span className="text-[11px] font-semibold tracking-tight leading-none whitespace-nowrap">
+                {active && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute top-0 left-1/2 -translate-x-1/2 w-6 h-[2px] rounded-full bg-[#0F172A] dark:bg-[#F1F4F8]"
+                  />
+                )}
+                <Icon className="w-[20px] h-[20px] shrink-0" />
+                <span className={`text-[11px] leading-none whitespace-nowrap ${active ? 'font-semibold' : 'font-medium'}`}>
                   {item.shortLabel}
                 </span>
               </button>
@@ -825,6 +924,19 @@ export default function App() {
           isOnline={isOnline && !offlineFallbackActive}
           initialDate={quickAddState.initialDate}
           onClose={() => setQuickAddState({ open: false })}
+        />
+      )}
+
+      {/* Unified Roster Import Modal (Screenshot via Gemini + .ics + Learned Roster Codes) */}
+      {rosterImportModal.open && firebaseUser && (
+        <RosterImportModal
+          uid={firebaseUser.uid}
+          homeTimeZone={myAvailability?.homeTimeZone || rotaConfig?.timeZone || 'Europe/London'}
+          existingPartnerShifts={shifts}
+          rosterCodes={rosterCodes}
+          initialTab={rosterImportModal.initialTab}
+          onClose={() => setRosterImportModal({ open: false })}
+          onSaved={(msg) => setImportToast(msg)}
         />
       )}
 

@@ -91,6 +91,20 @@
           "type": "string",
           "maxLength": 120
         },
+        "homeTimeZone": {
+          "type": "string",
+          "maxLength": 60,
+          "pattern": "^[A-Za-z0-9_/+\\-]+$"
+        },
+        "travelBeforeMinutes": {
+          "type": "number"
+        },
+        "travelAfterMinutes": {
+          "type": "number"
+        },
+        "nightShiftSleepMinutes": {
+          "type": "number"
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time"
@@ -142,6 +156,17 @@
         "location": {
           "type": "string",
           "maxLength": 100
+        },
+        "isAwayFromHome": {
+          "type": "boolean"
+        },
+        "source": {
+          "type": "string",
+          "enum": ["manual", "ics", "screenshot"]
+        },
+        "externalUid": {
+          "type": "string",
+          "maxLength": 128
         },
         "createdAt": {
           "type": "string",
@@ -240,7 +265,7 @@
         },
         "kind": {
           "type": "string",
-          "enum": ["event", "reminder"]
+          "enum": ["event", "date_plan", "reminder"]
         },
         "startAt": {
           "type": "string",
@@ -302,7 +327,7 @@
         },
         "kind": {
           "type": "string",
-          "enum": ["event", "reminder"]
+          "enum": ["event", "date_plan", "reminder"]
         },
         "startAt": {
           "type": "string",
@@ -795,11 +820,15 @@
         },
         "status": {
           "type": "string",
-          "enum": ["pending", "accepted", "revoked"]
+          "enum": ["pending", "awaiting_confirmation", "confirmed", "revoked"]
         },
         "acceptedByUid": {
           "type": "string",
           "maxLength": 128
+        },
+        "acceptedByDisplayName": {
+          "type": "string",
+          "maxLength": 80
         },
         "createdAt": {
           "type": "string",
@@ -820,6 +849,7 @@
         "inviterDisplayName",
         "status",
         "acceptedByUid",
+        "acceptedByDisplayName",
         "createdAt",
         "expiresAt",
         "updatedAt"
@@ -1127,6 +1157,68 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "RosterCode": {
+      "title": "RosterCode",
+      "description": "Owner-only learned roster code meaning (e.g. E1 -> Early 06:00-14:00) used when importing screenshots or calendar files.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24,
+          "pattern": "^[A-Z0-9_/+\\-\\. ]+$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "isOff": {
+          "type": "boolean"
+        },
+        "isAwayFromHome": {
+          "type": "boolean"
+        },
+        "startTime": {
+          "type": "string",
+          "maxLength": 5
+        },
+        "endTime": {
+          "type": "string",
+          "maxLength": 5
+        },
+        "shiftCategory": {
+          "type": "string",
+          "enum": ["day", "night", "swing", "on_call", "travel", "off"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "code",
+        "label",
+        "isOff",
+        "isAwayFromHome",
+        "startTime",
+        "endTime",
+        "shiftCategory",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -1201,6 +1293,10 @@
     "/users/{uid}/notes/{noteId}": {
       "schema": { "$ref": "#/entities/PrivateNote" },
       "description": "Strictly private notes. Owner only."
+    },
+    "/users/{uid}/rosterCodes/{codeId}": {
+      "schema": { "$ref": "#/entities/RosterCode" },
+      "description": "Strictly private learned roster code dictionary for screenshot and calendar import. Owner only."
     },
     "/partnerInvites/{inviteCode}": {
       "schema": { "$ref": "#/entities/PartnerInvite" },

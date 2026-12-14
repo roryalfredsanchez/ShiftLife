@@ -5,13 +5,15 @@ export type CurrencyCode = 'USD' | 'GBP' | 'EUR' | 'AUD' | 'CAD';
 export type AvailabilityStatus = 'working' | 'sleeping' | 'away' | 'free';
 export type ShiftKind = 'shift' | 'trip';
 export type ShiftCategory = 'day' | 'night' | 'swing' | 'on_call' | 'travel' | 'off';
-export type EventKind = 'event' | 'reminder';
+export type EventKind = 'event' | 'date_plan' | 'reminder';
 export type SleepType = 'night' | 'day_recovery' | 'nap';
 export type WellbeingMood = 'great' | 'steady' | 'stretched' | 'drained';
 export type MoneyEntryType = 'pay' | 'overtime' | 'expense' | 'bill';
 export type Recurrence = 'none' | 'weekly' | 'fortnightly' | 'monthly';
 export type TaskPriority = 'low' | 'medium' | 'high';
-export type InviteStatus = 'pending' | 'accepted' | 'revoked';
+export type InviteStatus = 'pending' | 'awaiting_confirmation' | 'confirmed' | 'revoked';
+export type PartnerShiftSource = 'manual' | 'ics' | 'screenshot';
+export type RosterUncertaintyFlag = 'date' | 'time' | 'timezone' | 'unknown_code';
 
 export type ShiftColor =
   | 'amber'
@@ -200,12 +202,22 @@ export interface UserAccount {
   updatedAt?: Timestamp;
 }
 
+export interface AvailabilityBuffers {
+  travelBeforeMinutes: number;
+  travelAfterMinutes: number;
+  nightShiftSleepMinutes: number;
+}
+
 export interface PartnerAvailability {
   ownerId: string;
   displayName: string;
   status: AvailabilityStatus;
   statusUntil: string;
   label: string;
+  homeTimeZone?: string;
+  travelBeforeMinutes?: number;
+  travelAfterMinutes?: number;
+  nightShiftSleepMinutes?: number;
   updatedAt?: Timestamp;
 }
 
@@ -215,9 +227,12 @@ export interface PartnerShift {
   title: string;
   kind: ShiftKind;
   shiftCategory: ShiftCategory;
-  startAt: string;
-  endAt: string;
+  startAt: string; // Stored as UTC ISO-8601 (e.g. 2026-12-20T06:30:00.000Z)
+  endAt: string;   // Stored as UTC ISO-8601
   location: string;
+  isAwayFromHome?: boolean;
+  source?: PartnerShiftSource;
+  externalUid?: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -369,6 +384,7 @@ export interface PartnerInvite {
   inviterDisplayName: string;
   status: InviteStatus;
   acceptedByUid: string;
+  acceptedByDisplayName: string;
   createdAt?: Timestamp;
   expiresAt?: Timestamp;
   updatedAt?: Timestamp;
@@ -384,4 +400,18 @@ export interface Partnership {
   inviteCode: string;
   status: 'active';
   linkedAt?: Timestamp;
+}
+
+export interface RosterCode {
+  id: string;
+  ownerId: string;
+  code: string; // Uppercase normalized roster code (e.g. E1, L2, SBY, OFF)
+  label: string; // Simple label (e.g. Early, Late, Standby, Off)
+  isOff: boolean;
+  isAwayFromHome: boolean;
+  startTime: string; // HH:MM or ''
+  endTime: string; // HH:MM or ''
+  shiftCategory: ShiftCategory;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
 }

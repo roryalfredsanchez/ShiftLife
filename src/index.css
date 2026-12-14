@@ -15,14 +15,20 @@
     letter-spacing: 0.005em;
   }
 
-  .font-mono-tabular {
-    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
-    font-variant-numeric: tabular-nums;
+  .font-mono-tabular,
+  .tabular-nums {
+    font-family: "Plus Jakarta Sans", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+    font-variant-numeric: tabular-nums lining-nums;
+    font-feature-settings: "tnum" 1, "lnum" 1;
   }
 }
 
-.tabular-nums {
-  font-variant-numeric: tabular-nums;
+.tap-press {
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1), background-color 150ms ease, color 150ms ease;
+}
+
+.tap-press:active {
+  transform: scale(0.985);
 }
 
 .pb-safe {

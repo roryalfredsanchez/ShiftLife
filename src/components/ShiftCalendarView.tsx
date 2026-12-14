@@ -12,12 +12,14 @@ import {
   Plus,
   RotateCcw,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import type {
   DayOverride,
   DayOverrideType,
   ManualShift,
+  PartnerShift,
   ResolvedRotaDay,
   RotaConfig,
   ShiftColor,
@@ -26,6 +28,7 @@ import type {
 import {
   deleteDayOverride,
   deleteManualShift,
+  deletePartnerShiftOnly,
   saveDayOverride,
   saveManualShift,
 } from '../services/firestoreService';
@@ -41,6 +44,11 @@ import {
   indexShiftTypes,
   resolveRotaDay,
 } from '../utils/rotaEngine';
+import {
+  formatUtcInHomeDateTime,
+  formatUtcInHomeTimeHHMM,
+  parseUtcOrLocalTimestamp,
+} from '../utils/togetherEngine';
 import { getShiftColorStyle, SHIFT_COLORS } from '../utils/shiftColors';
 
 interface Props {
@@ -49,10 +57,13 @@ interface Props {
   rotaConfig: RotaConfig | null;
   dayOverrides: DayOverride[];
   manualShifts: ManualShift[];
+  myPartnerShifts?: PartnerShift[];
+  homeTimeZone?: string;
   isOnline: boolean;
   initialSelectedDate: string | null;
   onClearInitialSelectedDate: () => void;
   onOpenQuickAdd: (initialDate?: string) => void;
+  onOpenRosterImport?: (tab?: 'screenshot' | 'ics' | 'codes') => void;
 }
 
 const WEEKDAYS_MON_FIRST = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
@@ -109,12 +120,15 @@ export const ShiftCalendarView: React.FC<Props> = ({
   rotaConfig,
   dayOverrides,
   manualShifts,
+  myPartnerShifts = [],
+  homeTimeZone,
   isOnline,
   initialSelectedDate,
   onClearInitialSelectedDate,
   onOpenQuickAdd,
+  onOpenRosterImport,
 }) => {
-  const timeZone = rotaConfig?.timeZone || DEFAULT_TIME_ZONE;
+  const timeZone = homeTimeZone || rotaConfig?.timeZone || DEFAULT_TIME_ZONE;
   const todayIso = useMemo(() => getIsoDateInTimeZone(Date.now(), timeZone), [timeZone]);
   const [todayYear, todayMonth] = useMemo(() => {
     const [y, m] = todayIso.split('-').map(Number);
@@ -156,6 +170,35 @@ export const ShiftCalendarView: React.FC<Props> = ({
   const overridesMap = useMemo(() => indexOverrides(dayOverrides), [dayOverrides]);
   const manualMap = useMemo(() => indexManualShiftsByDate(manualShifts), [manualShifts]);
   const workingTemplates = useMemo(() => shiftTypes.filter((s) => !s.isOff), [shiftTypes]);
+
+  const importedByDate = useMemo(() => {
+    const map: Record<string, PartnerShift[]> = {};
+    for (const ps of myPartnerShifts) {
+      const startMs = parseUtcOrLocalTimestamp(ps.startAt, timeZone);
+      const endMs = parseUtcOrLocalTimestamp(ps.endAt, timeZone);
+      if (Number.isNaN(startMs)) continue;
+      const startIso = getIsoDateInTimeZone(startMs, timeZone);
+      const endIso = !Number.isNaN(endMs) ? getIsoDateInTimeZone(endMs, timeZone) : startIso;
+      if (!map[startIso]) map[startIso] = [];
+      map[startIso].push(ps);
+      // For multi-day trips, also tag intermediate days so calendar reflects away days
+      if (ps.isAwayFromHome || ps.kind === 'trip') {
+        let cursorMs = startMs + 24 * 60 * 60_000;
+        let safety = 0;
+        while (!Number.isNaN(endMs) && cursorMs <= endMs && safety < 31) {
+          const dIso = getIsoDateInTimeZone(cursorMs, timeZone);
+          if (dIso !== startIso) {
+            if (!map[dIso]) map[dIso] = [];
+            if (!map[dIso].some((x) => x.id === ps.id)) map[dIso].push(ps);
+          }
+          if (dIso >= endIso) break;
+          cursorMs += 24 * 60 * 60_000;
+          safety++;
+        }
+      }
+    }
+    return map;
+  }, [myPartnerShifts, timeZone]);
 
   useEffect(() => {
     if (!initialSelectedDate) return;
@@ -424,6 +467,18 @@ export const ShiftCalendarView: React.FC<Props> = ({
             <span>Add shifts</span>
           </button>
 
+          {onOpenRosterImport && (
+            <button
+              type="button"
+              disabled={!isOnline}
+              onClick={() => onOpenRosterImport('screenshot')}
+              className="min-h-[44px] px-3.5 rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#111726] text-slate-800 dark:text-slate-100 text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 hover:bg-slate-100 dark:hover:bg-white/[0.05] cursor-pointer disabled:opacity-40"
+            >
+              <Upload className="w-4 h-4 text-teal-600 dark:text-teal-400" />
+              <span>Import roster</span>
+            </button>
+          )}
+
           <button
             type="button"
             disabled={monthIdx <= 0}
@@ -531,7 +586,9 @@ export const ShiftCalendarView: React.FC<Props> = ({
             const isToday = day.date === todayIso;
             const dayNum = Number(day.date.split('-')[2]);
             const calDst = getCalendarDateDstTransition(day.date, timeZone);
-            const hasMulti = day.shifts.length > 1;
+            const dayImported = importedByDate[day.date] ?? [];
+            const totalItems = day.shifts.length + dayImported.length;
+            const hasMulti = totalItems > 1;
 
             return (
               <button
@@ -563,14 +620,20 @@ export const ShiftCalendarView: React.FC<Props> = ({
                         className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-rose-600 dark:text-rose-400"
                       />
                     )}
-                    {!day.hasClashes && (day.isOverridden || day.manualShiftCount > 0) && (
+                    {!day.hasClashes && (day.isOverridden || day.manualShiftCount > 0 || dayImported.length > 0) && (
                       <span
                         title={
-                          day.manualShiftCount > 0
-                            ? `${day.manualShiftCount} manual shift(s)`
-                            : `Overridden: ${day.overrideType}`
+                          dayImported.length > 0
+                            ? `${dayImported.length} imported duty/trip`
+                            : day.manualShiftCount > 0
+                              ? `${day.manualShiftCount} manual shift(s)`
+                              : `Overridden: ${day.overrideType}`
                         }
-                        className="w-1.5 h-1.5 rounded-full bg-amber-500 dark:bg-amber-400"
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          dayImported.length > 0
+                            ? 'bg-teal-500 dark:bg-teal-400'
+                            : 'bg-amber-500 dark:bg-amber-400'
+                        }`}
                       />
                     )}
                     {(day.dstDeltaMinutes !== 0 || calDst !== 'none') && (
@@ -601,9 +664,18 @@ export const ShiftCalendarView: React.FC<Props> = ({
                           </div>
                         );
                       })}
-                      {day.shifts.length > 2 && (
+                      {day.shifts.length < 2 &&
+                        dayImported.slice(0, 2 - day.shifts.length).map((ps) => (
+                          <div key={ps.id} className="flex items-center gap-1 min-w-0">
+                            <span className="w-1.5 h-1.5 rounded-full shrink-0 bg-teal-500" />
+                            <span className="text-[10px] sm:text-[11px] font-bold truncate leading-tight text-teal-800 dark:text-teal-300">
+                              {ps.title}
+                            </span>
+                          </div>
+                        ))}
+                      {totalItems > 2 && (
                         <p className="text-[9px] font-bold font-mono-tabular text-slate-500 dark:text-slate-400 leading-none">
-                          +{day.shifts.length - 2} more
+                          +{totalItems - 2} more
                         </p>
                       )}
                     </>
@@ -619,6 +691,23 @@ export const ShiftCalendarView: React.FC<Props> = ({
                       </div>
                       <p className="hidden sm:block text-[10px] font-mono-tabular text-slate-600 dark:text-slate-300 truncate pl-2.5">
                         {day.shifts[0].startTime}–{day.shifts[0].endTime}
+                      </p>
+                    </>
+                  ) : dayImported.length === 1 ? (
+                    <>
+                      <div className="flex items-center gap-1 min-w-0">
+                        <span className="w-1.5 h-1.5 rounded-full shrink-0 bg-teal-500" />
+                        <span className="text-[10px] sm:text-xs font-bold truncate leading-tight text-teal-800 dark:text-teal-300">
+                          {dayImported[0].title}
+                        </span>
+                      </div>
+                      <p className="hidden sm:block text-[10px] font-mono-tabular text-slate-600 dark:text-slate-300 truncate pl-2.5">
+                        {(() => {
+                          const s = parseUtcOrLocalTimestamp(dayImported[0].startAt, timeZone);
+                          const e = parseUtcOrLocalTimestamp(dayImported[0].endAt, timeZone);
+                          if (Number.isNaN(s) || Number.isNaN(e)) return '';
+                          return `${formatUtcInHomeTimeHHMM(s, timeZone)}–${formatUtcInHomeTimeHHMM(e, timeZone)}`;
+                        })()}
                       </p>
                     </>
                   ) : (
@@ -722,6 +811,53 @@ export const ShiftCalendarView: React.FC<Props> = ({
               </div>
             )}
 
+            {/* Imported Roster Shifts / Trips on This Date */}
+            {(importedByDate[selectedDate] ?? []).length > 0 && (
+              <div className="space-y-2">
+                <span className="block text-xs font-semibold text-teal-700 dark:text-teal-300">
+                  Imported shifts &amp; duties ({(importedByDate[selectedDate] ?? []).length})
+                </span>
+                {(importedByDate[selectedDate] ?? []).map((ps) => {
+                  const sMs = parseUtcOrLocalTimestamp(ps.startAt, timeZone);
+                  const eMs = parseUtcOrLocalTimestamp(ps.endAt, timeZone);
+                  return (
+                    <div
+                      key={ps.id}
+                      className="rounded-2xl border border-teal-500/30 bg-teal-500/[0.07] p-3.5 flex items-center justify-between gap-2.5"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="w-2 h-2 rounded-full shrink-0 bg-teal-500" />
+                          <span className="text-sm font-bold text-slate-900 dark:text-slate-100 truncate">
+                            {ps.title}
+                          </span>
+                          <span className="text-xs text-slate-500 dark:text-slate-400">
+                            · {ps.source === 'screenshot' ? 'Screenshot' : ps.source === 'ics' ? '.ics' : 'Duty'}
+                            {ps.isAwayFromHome ? ' · Away from home' : ''}
+                          </span>
+                        </div>
+                        {!Number.isNaN(sMs) && !Number.isNaN(eMs) && (
+                          <p className="text-xs font-mono-tabular text-slate-600 dark:text-slate-300 mt-1">
+                            {formatUtcInHomeDateTime(sMs, timeZone)} →{' '}
+                            {formatUtcInHomeDateTime(eMs, timeZone)}
+                          </p>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={!isOnline}
+                        onClick={() => void deletePartnerShiftOnly(uid, ps.id)}
+                        aria-label={`Delete ${ps.title}`}
+                        className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer disabled:opacity-40 shrink-0"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
             {/* Existing Shifts List on This Date */}
             <div className="space-y-2">
               <div className="flex items-center justify-between text-xs">
@@ -739,7 +875,7 @@ export const ShiftCalendarView: React.FC<Props> = ({
                 <div className="rounded-2xl border border-slate-200/80 dark:border-white/[0.08] bg-slate-50 dark:bg-[#0B0F1A] px-3.5 py-3 text-xs text-slate-500 dark:text-slate-400">
                   {selectedDay.isLeave
                     ? `Marked as ${selectedDay.label}. Add a one-off shift below or revert leave.`
-                    : 'No working shifts on this date yet. Add a shift below.'}
+                    : 'No pattern or manual shifts on this date yet. Add a shift below.'}
                 </div>
               ) : (
                 <div className="space-y-2">

@@ -8,6 +8,7 @@ import {
   Plus,
   Repeat,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import type { DayOverride, ManualShift, RotaConfig, ShiftColor, ShiftType } from '../types';
@@ -37,6 +38,7 @@ interface Props {
   onPatternSaved?: () => void;
   onInspectDate?: (dateIso: string) => void;
   onOpenPatternBuilder: () => void;
+  onOpenRosterImport: (tab?: 'screenshot' | 'ics' | 'codes') => void;
 }
 
 const BREAK_PRESETS = [0, 20, 30, 45, 60];
@@ -63,6 +65,7 @@ export const ShiftSetupView: React.FC<Props> = ({
   onPatternSaved,
   onInspectDate,
   onOpenPatternBuilder,
+  onOpenRosterImport,
 }) => {
   // Shift Type editor state
   const [editingTypeId, setEditingTypeId] = useState<string | null>(null);
@@ -297,15 +300,26 @@ export const ShiftSetupView: React.FC<Props> = ({
             Setup
           </h1>
         </div>
-        <button
-          type="button"
-          disabled={!isOnline}
-          onClick={onOpenPatternBuilder}
-          className="min-h-[46px] px-5 rounded-2xl bg-amber-500 hover:bg-amber-400 active:scale-[0.98] text-slate-950 text-sm font-bold inline-flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-50 whitespace-nowrap"
-        >
-          <Repeat className="w-4 h-4" />
-          <span>Set up a repeating pattern</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={!isOnline}
+            onClick={() => onOpenRosterImport('screenshot')}
+            className="min-h-[46px] px-4 rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#111726] hover:bg-slate-100 dark:hover:bg-white/[0.05] text-slate-900 dark:text-slate-100 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-50 whitespace-nowrap"
+          >
+            <Upload className="w-4 h-4 text-teal-600 dark:text-teal-400" />
+            <span>Import roster</span>
+          </button>
+          <button
+            type="button"
+            disabled={!isOnline}
+            onClick={onOpenPatternBuilder}
+            className="min-h-[46px] px-5 rounded-2xl bg-amber-500 hover:bg-amber-400 active:scale-[0.98] text-slate-950 text-sm font-bold inline-flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-50 whitespace-nowrap"
+          >
+            <Repeat className="w-4 h-4" />
+            <span>Set up a repeating pattern</span>
+          </button>
+        </div>
       </div>
 
       {/* SECTION 1: SHIFT TYPES (Every shift has its own colour AND clear text label) */}
