@@ -176,6 +176,9 @@ const FOCUS_OPTIONS: Array<{
   { id: 'together', label: 'Time together', partnerOnly: true },
 ];
 
+const EMPTY_SAVINGS_GOALS: SavingsGoal[] = [];
+const EMPTY_SHARED_SAVINGS_GOALS: SharedSavingsGoal[] = [];
+
 export const InsightsView: React.FC<Props> = ({
   uid,
   isOnline,
@@ -198,7 +201,7 @@ export const InsightsView: React.FC<Props> = ({
   habits,
   goals,
   projects,
-  savingsGoals = [],
+  savingsGoals = EMPTY_SAVINGS_GOALS,
   partnership,
   partnerDisplayName,
   partnerAvailability,
@@ -209,7 +212,7 @@ export const InsightsView: React.FC<Props> = ({
   partnerShifts,
   partnerSharedEvents,
   coupleIdeas,
-  sharedSavingsGoals = [],
+  sharedSavingsGoals = EMPTY_SHARED_SAVINGS_GOALS,
   onNavigate,
   onInspectDate,
 }) => {
@@ -324,8 +327,14 @@ export const InsightsView: React.FC<Props> = ({
     const validAvailable = new Set(insights.daysOff.upcomingOffDates.map((d) => d.date));
     setSelectedDates((prev) => {
       const kept = prev.filter((d) => validAvailable.has(d));
-      if (kept.length > 0) return kept;
-      return insights.daysOff.upcomingOffDates.slice(0, 2).map((d) => d.date);
+      const next =
+        kept.length > 0
+          ? kept
+          : insights.daysOff.upcomingOffDates.slice(0, 2).map((d) => d.date);
+      if (next.length === prev.length && next.every((d, i) => d === prev[i])) {
+        return prev;
+      }
+      return next;
     });
   }, [insights.daysOff.upcomingOffDates]);
 

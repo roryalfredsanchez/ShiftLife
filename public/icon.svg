@@ -1,33 +1,34 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="ShiftLife">
   <defs>
-    <linearGradient id="amberSchedule" x1="76" y1="126" x2="352" y2="282" gradientUnits="userSpaceOnUse">
+    <linearGradient id="amberTile" x1="88" y1="88" x2="326" y2="326" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#FBBF24" />
       <stop offset="100%" stop-color="#F59E0B" />
     </linearGradient>
-    <linearGradient id="tealSchedule" x1="160" y1="230" x2="436" y2="386" gradientUnits="userSpaceOnUse">
+    <linearGradient id="indigoTile" x1="186" y1="186" x2="424" y2="424" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6366F1" />
+      <stop offset="100%" stop-color="#4F46E5" />
+    </linearGradient>
+    <linearGradient id="tealOverlap" x1="186" y1="186" x2="326" y2="326" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#2DD4BF" />
-      <stop offset="100%" stop-color="#0D9488" />
+      <stop offset="100%" stop-color="#14B8A6" />
     </linearGradient>
-    <linearGradient id="overlapGlow" x1="160" y1="230" x2="352" y2="282" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFBEB" />
-      <stop offset="100%" stop-color="#E6FFFA" />
-    </linearGradient>
-    <clipPath id="clipUpperSchedule">
-      <rect x="76" y="126" width="276" height="156" rx="78" />
+    <clipPath id="amberClip">
+      <rect x="88" y="88" width="238" height="238" rx="52" />
     </clipPath>
   </defs>
 
   <!-- Full-bleed solid midnight-navy background with square edges (no pre-rounded corners) -->
   <rect x="0" y="0" width="512" height="512" fill="#070D19" />
 
-  <!-- Schedule A (Amber) -->
-  <rect x="76" y="126" width="276" height="156" rx="78" fill="url(#amberSchedule)" />
+  <!-- Upper-left Schedule Tile (Amber) -->
+  <rect x="88" y="88" width="238" height="238" rx="52" fill="url(#amberTile)" />
 
-  <!-- Schedule B (Teal) -->
-  <rect x="160" y="230" width="276" height="156" rx="78" fill="url(#tealSchedule)" />
+  <!-- Lower-right Schedule Tile (Indigo) -->
+  <rect x="186" y="186" width="238" height="238" rx="52" fill="url(#indigoTile)" />
 
-  <!-- Overlapping time-together intersection -->
-  <g clip-path="url(#clipUpperSchedule)">
-    <rect x="160" y="230" width="276" height="156" rx="78" fill="url(#overlapGlow)" />
+  <!-- Overlapping Time-Together Window (Teal) -->
+  <g clip-path="url(#amberClip)">
+    <rect x="186" y="186" width="238" height="238" rx="52" fill="url(#tealOverlap)" />
+    <rect x="186" y="186" width="238" height="238" rx="52" fill="none" stroke="#99F6E4" stroke-opacity="0.55" stroke-width="4" />
   </g>
 </svg>

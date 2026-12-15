@@ -996,35 +996,54 @@ export default function App() {
     offlineSnapshot?.displayName ||
     'ShiftLife Member';
 
+  const hasAccountDoc = Boolean(account);
+  const accountSevenDayPref = account?.sevenDayViewStyle;
+  const accountCombinedPref = account?.combinedCalendarViewStyle;
+  const accountHomeLayoutKey = Array.isArray(account?.homeLayout)
+    ? account.homeLayout.join('|')
+    : '';
+  const extraPartnerships = useMemo(() => partnerships.slice(1), [partnerships]);
+
   // Hydrate per-user view preferences & Home layout from Firestore account (with offline local cache fallback)
   useEffect(() => {
     if (!effectiveUid) return;
-    if (account) {
-      const nextSeven = resolveSevenDayViewStyle(account.sevenDayViewStyle);
-      const nextCombined = resolveCombinedCalendarViewStyle(account.combinedCalendarViewStyle);
-      const nextLayout = decodeHomeLayout(account.homeLayout);
-      setSevenDayViewStyle(nextSeven);
-      setCombinedCalendarViewStyle(nextCombined);
-      setHomeLayout(nextLayout);
+    if (hasAccountDoc) {
+      const nextSeven = resolveSevenDayViewStyle(accountSevenDayPref);
+      const nextCombined = resolveCombinedCalendarViewStyle(accountCombinedPref);
+      const rawLayout = accountHomeLayoutKey ? accountHomeLayoutKey.split('|') : undefined;
+      const nextLayout = decodeHomeLayout(rawLayout);
+      const nextEncoded = encodeHomeLayout(nextLayout);
+      const nextEncodedKey = nextEncoded.join('|');
+      setSevenDayViewStyle((prev) => (prev === nextSeven ? prev : nextSeven));
+      setCombinedCalendarViewStyle((prev) => (prev === nextCombined ? prev : nextCombined));
+      setHomeLayout((prev) =>
+        encodeHomeLayout(prev).join('|') === nextEncodedKey ? prev : nextLayout
+      );
       saveCachedViewPrefs(effectiveUid, {
         sevenDayViewStyle: nextSeven,
         combinedCalendarViewStyle: nextCombined,
-        homeLayout: encodeHomeLayout(nextLayout),
+        homeLayout: nextEncoded,
       });
       return;
     }
     const cached = loadCachedViewPrefs(effectiveUid);
     if (cached) {
-      setSevenDayViewStyle(cached.sevenDayViewStyle);
-      setCombinedCalendarViewStyle(cached.combinedCalendarViewStyle);
-      setHomeLayout(decodeHomeLayout(cached.homeLayout));
+      const cachedDecoded = decodeHomeLayout(cached.homeLayout);
+      const cachedKey = encodeHomeLayout(cachedDecoded).join('|');
+      setSevenDayViewStyle((prev) =>
+        prev === cached.sevenDayViewStyle ? prev : cached.sevenDayViewStyle
+      );
+      setCombinedCalendarViewStyle((prev) =>
+        prev === cached.combinedCalendarViewStyle ? prev : cached.combinedCalendarViewStyle
+      );
+      setHomeLayout((prev) => (encodeHomeLayout(prev).join('|') === cachedKey ? prev : cachedDecoded));
     }
   }, [
     effectiveUid,
-    account?.sevenDayViewStyle,
-    account?.combinedCalendarViewStyle,
-    account?.homeLayout,
-    account,
+    hasAccountDoc,
+    accountSevenDayPref,
+    accountCombinedPref,
+    accountHomeLayoutKey,
   ]);
 
   const handleChangeSevenDayViewStyle = (style: SevenDayViewStyle) => {
@@ -1485,7 +1504,7 @@ export default function App() {
               account={account}
               myAvailability={myAvailability}
               partnership={partnership}
-              extraPartnerships={partnerships.slice(1)}
+              extraPartnerships={extraPartnerships}
               partnerDisplayName={partnerDisplayName}
               partnerAvailability={partnerAvailability}
               myRotaConfig={rotaConfig}

@@ -197,6 +197,13 @@ function formatInviteExpiry(invite: PartnerInvite, nowMs: number): string {
   return `Expires in ${Math.max(1, mins)}m`;
 }
 
+const EMPTY_PARTNERSHIPS: Partnership[] = [];
+const EMPTY_ROSTER_CODES: RosterCode[] = [];
+const EMPTY_PRIVATE_EVENTS: PrivateEvent[] = [];
+const EMPTY_OVERTIME_LOGS: NonNullable<Props['myOvertimeLogs']> = [];
+const EMPTY_SHARED_BILLS: SharedBill[] = [];
+const EMPTY_SHARED_SAVINGS_GOALS: SharedSavingsGoal[] = [];
+
 export const TogetherView: React.FC<Props> = ({
   uid,
   subTab = 'plans',
@@ -205,7 +212,7 @@ export const TogetherView: React.FC<Props> = ({
   account,
   myAvailability,
   partnership,
-  extraPartnerships = [],
+  extraPartnerships = EMPTY_PARTNERSHIPS,
   partnerDisplayName,
   partnerAvailability,
   myRotaConfig,
@@ -214,9 +221,9 @@ export const TogetherView: React.FC<Props> = ({
   myDayOverrides,
   myManualShifts,
   myShifts,
-  myRosterCodes = [],
-  myPrivateEvents = [],
-  myOvertimeLogs = [],
+  myRosterCodes = EMPTY_ROSTER_CODES,
+  myPrivateEvents = EMPTY_PRIVATE_EVENTS,
+  myOvertimeLogs = EMPTY_OVERTIME_LOGS,
   partnerRotaConfig,
   partnerRotaPatterns,
   partnerShiftTypes,
@@ -234,8 +241,8 @@ export const TogetherView: React.FC<Props> = ({
   shoppingItems,
   coupleIdeas,
   householdNotes,
-  sharedBills = [],
-  sharedSavingsGoals = [],
+  sharedBills = EMPTY_SHARED_BILLS,
+  sharedSavingsGoals = EMPTY_SHARED_SAVINGS_GOALS,
   currency = 'GBP',
   initialInviteCode,
   onClearInitialInvite,
