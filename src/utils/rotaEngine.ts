@@ -802,6 +802,12 @@ export function resolveRotaDay(
     if (dstDeltaMinutes < -15) dstTransition = 'spring_forward';
     else if (dstDeltaMinutes > 15) dstTransition = 'autumn_fall_back';
 
+    const baseDayOffKind: 'none' | 'rest' | 'leave' = raw.isLeave
+      ? 'leave'
+      : raw.patternOrOverrideShift === null
+        ? 'rest'
+        : 'none';
+
     return {
       date: dateIso,
       cycleIndex: raw.cycleIndex,
@@ -813,6 +819,7 @@ export function resolveRotaDay(
       code: raw.allShifts.length === 1 ? primary.code : `${raw.allShifts.length}x`,
       color: primary.color,
       isOff: false,
+      baseDayOffKind,
       isLeave: raw.isLeave,
       isSickness: raw.isSickness,
       isOvertime: raw.allShifts.some((s) => s.isOvertime),
@@ -847,6 +854,7 @@ export function resolveRotaDay(
     code: raw.patternCode,
     color: raw.patternColor,
     isOff: true,
+    baseDayOffKind: raw.isLeave ? 'leave' : 'rest',
     isLeave: raw.isLeave,
     isSickness: raw.isSickness,
     isOvertime: false,

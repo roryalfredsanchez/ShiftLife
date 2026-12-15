@@ -12,7 +12,6 @@ import {
   Eye,
   Home,
   Link2,
-  Pencil,
   Plane,
   Plus,
   RotateCcw,
@@ -26,6 +25,7 @@ import {
 } from 'lucide-react';
 import type {
   AvailabilityStatus,
+  CombinedCalendarViewStyle,
   CoupleIdea,
   CurrencyCode,
   DayOverride,
@@ -36,6 +36,8 @@ import type {
   PartnerInvite,
   PartnerShift,
   Partnership,
+  PrivateEvent,
+  RosterCode,
   RotaConfig,
   RotaPattern,
   SharedBill,
@@ -51,7 +53,6 @@ import {
   createEventOrReminder,
   createPartnerInvite,
   deleteEventOrReminder,
-  deletePartnerShiftOnly,
   lookupPartnerInvite,
   revokePartnerInvite,
   saveShiftSwapBatch,
@@ -108,6 +109,8 @@ interface Props {
   myDayOverrides: DayOverride[];
   myManualShifts: ManualShift[];
   myShifts: PartnerShift[];
+  myRosterCodes?: RosterCode[];
+  myPrivateEvents?: PrivateEvent[];
   myOvertimeLogs?: import('../types').OvertimeLog[];
   partnerRotaConfig: RotaConfig | null;
   partnerRotaPatterns: RotaPattern[];
@@ -132,6 +135,8 @@ interface Props {
   initialInviteCode: string | null;
   onClearInitialInvite: () => void;
   onOpenRosterImport: (tab?: 'screenshot' | 'ics' | 'codes') => void;
+  combinedCalendarViewStyle?: CombinedCalendarViewStyle;
+  onChangeCombinedCalendarViewStyle?: (style: CombinedCalendarViewStyle) => void;
 }
 
 const HOME_TIME_ZONES = [
@@ -161,6 +166,7 @@ const STATUS_OPTIONS: Array<{ value: AvailabilityStatus; label: string }> = [
 const BUSY_REASON_TEXT: Record<BusyReason, string> = {
   trip_away: 'away on trip',
   work: 'on shift',
+  event: 'has a plan',
   sleep: 'post-night sleep',
   travel: 'travelling',
 };
@@ -208,6 +214,8 @@ export const TogetherView: React.FC<Props> = ({
   myDayOverrides,
   myManualShifts,
   myShifts,
+  myRosterCodes = [],
+  myPrivateEvents = [],
   myOvertimeLogs = [],
   partnerRotaConfig,
   partnerRotaPatterns,
@@ -232,6 +240,8 @@ export const TogetherView: React.FC<Props> = ({
   initialInviteCode,
   onClearInitialInvite,
   onOpenRosterImport,
+  combinedCalendarViewStyle = 'compact_list',
+  onChangeCombinedCalendarViewStyle,
 }) => {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [showPrivacyPreview, setShowPrivacyPreview] = useState(false);
@@ -426,20 +436,29 @@ export const TogetherView: React.FC<Props> = ({
     [acceptedInvites, nowMs]
   );
 
-  // Merged shared events (mine + partner's read-only)
+  // Merged shared plans & events (mine + partner's read-only; reminders live exclusively on Schedule)
   const mergedSharedEvents = useMemo(() => {
-    const mine = mySharedEvents.map((ev) => ({
-      ...ev,
-      isMine: true,
-      ownerLabel: 'You',
-    }));
-    const theirs = partnerSharedEvents.map((ev) => ({
-      ...ev,
-      isMine: false,
-      ownerLabel: partnerFirstName,
-    }));
+    const mine = mySharedEvents
+      .filter((ev) => ev.kind !== 'reminder')
+      .map((ev) => ({
+        ...ev,
+        isMine: true,
+        ownerLabel: 'You',
+      }));
+    const theirs = partnerSharedEvents
+      .filter((ev) => ev.kind !== 'reminder')
+      .map((ev) => ({
+        ...ev,
+        isMine: false,
+        ownerLabel: partnerFirstName,
+      }));
     return [...mine, ...theirs].sort((a, b) => a.startAt.localeCompare(b.startAt));
   }, [mySharedEvents, partnerSharedEvents, partnerFirstName]);
+
+  const myAllScheduleEvents = useMemo(
+    () => [...myPrivateEvents, ...mySharedEvents],
+    [myPrivateEvents, mySharedEvents]
+  );
 
   // Together engine computations
   const insights = useMemo(() => {
@@ -451,10 +470,12 @@ export const TogetherView: React.FC<Props> = ({
         rotaConfig: myRotaConfig,
         rotaPatterns: myRotaPatterns,
         shiftTypes: myShiftTypes,
+        rosterCodes: myRosterCodes,
         dayOverrides: myDayOverrides,
         manualShifts: myManualShifts,
         partnerShifts: myShifts,
         overtimeLogs: myOvertimeLogs,
+        events: myAllScheduleEvents,
         buffers: myBuffers,
         homeTimeZone: homeTz,
       },
@@ -464,6 +485,7 @@ export const TogetherView: React.FC<Props> = ({
         shiftTypes: partnerShiftTypes,
         manualShifts: partnerManualShifts,
         partnerShifts,
+        events: partnerSharedEvents,
         buffers: partnerBuffers,
         homeTimeZone: partnerHomeTz,
       },
@@ -476,16 +498,19 @@ export const TogetherView: React.FC<Props> = ({
     myRotaConfig,
     myRotaPatterns,
     myShiftTypes,
+    myRosterCodes,
     myDayOverrides,
     myManualShifts,
     myShifts,
     myOvertimeLogs,
+    myAllScheduleEvents,
     myBuffers,
     partnerRotaConfig,
     partnerRotaPatterns,
     partnerShiftTypes,
     partnerManualShifts,
     partnerShifts,
+    partnerSharedEvents,
     partnerBuffers,
   ]);
 
@@ -494,21 +519,25 @@ export const TogetherView: React.FC<Props> = ({
     [todayIso, calendarOffsetDays]
   );
 
+  const calendarRangeDays = combinedCalendarViewStyle === 'split_month' ? 28 : 14;
+
   const combinedDays = useMemo(() => {
     if (!partnership) return [];
     return buildCombinedCalendarDays({
       startDateIso: calendarStartIso,
-      dayCount: 14,
+      dayCount: calendarRangeDays,
       todayIso,
       homeTimeZone: homeTz,
       mySchedule: {
         rotaConfig: myRotaConfig,
         rotaPatterns: myRotaPatterns,
         shiftTypes: myShiftTypes,
+        rosterCodes: myRosterCodes,
         dayOverrides: myDayOverrides,
         manualShifts: myManualShifts,
         partnerShifts: myShifts,
         overtimeLogs: myOvertimeLogs,
+        events: myAllScheduleEvents,
         buffers: myBuffers,
         homeTimeZone: homeTz,
       },
@@ -518,6 +547,7 @@ export const TogetherView: React.FC<Props> = ({
         shiftTypes: partnerShiftTypes,
         manualShifts: partnerManualShifts,
         partnerShifts,
+        events: partnerSharedEvents,
         buffers: partnerBuffers,
         homeTimeZone: partnerHomeTz,
       },
@@ -526,22 +556,26 @@ export const TogetherView: React.FC<Props> = ({
   }, [
     partnership,
     calendarStartIso,
+    calendarRangeDays,
     todayIso,
     homeTz,
     partnerHomeTz,
     myRotaConfig,
     myRotaPatterns,
     myShiftTypes,
+    myRosterCodes,
     myDayOverrides,
     myManualShifts,
     myShifts,
     myOvertimeLogs,
+    myAllScheduleEvents,
     myBuffers,
     partnerRotaConfig,
     partnerRotaPatterns,
     partnerShiftTypes,
     partnerManualShifts,
     partnerShifts,
+    partnerSharedEvents,
     partnerBuffers,
     mergedSharedEvents,
   ]);
@@ -668,10 +702,12 @@ export const TogetherView: React.FC<Props> = ({
         rotaConfig: myRotaConfig,
         rotaPatterns: myRotaPatterns,
         shiftTypes: myShiftTypes,
+        rosterCodes: myRosterCodes,
         dayOverrides: myDayOverrides,
         manualShifts: myManualShifts,
         partnerShifts: myShifts,
         overtimeLogs: myOvertimeLogs,
+        events: myAllScheduleEvents,
         buffers: myBuffers,
         homeTimeZone: homeTz,
       },
@@ -681,6 +717,7 @@ export const TogetherView: React.FC<Props> = ({
         shiftTypes: partnerShiftTypes,
         manualShifts: partnerManualShifts,
         partnerShifts,
+        events: partnerSharedEvents,
         buffers: partnerBuffers,
         homeTimeZone: partnerHomeTz,
       },
@@ -711,16 +748,19 @@ export const TogetherView: React.FC<Props> = ({
     myRotaConfig,
     myRotaPatterns,
     myShiftTypes,
+    myRosterCodes,
     myDayOverrides,
     myManualShifts,
     myShifts,
     myOvertimeLogs,
+    myAllScheduleEvents,
     myBuffers,
     partnerRotaConfig,
     partnerRotaPatterns,
     partnerShiftTypes,
     partnerManualShifts,
     partnerShifts,
+    partnerSharedEvents,
     partnerBuffers,
     partnerHomeTz,
     myShiftTypesMap,
@@ -774,16 +814,6 @@ export const TogetherView: React.FC<Props> = ({
     setSwapDate2(addDays(todayIso, 2));
     setSwapError(null);
   };
-
-  const upcomingMyDuties = useMemo(() => {
-    const cutoff = nowMs - 24 * 3_600_000;
-    return [...myShifts]
-      .filter((s) => {
-        const endMs = parseUtcOrLocalTimestamp(s.endAt, homeTz);
-        return Number.isNaN(endMs) || endMs >= cutoff;
-      })
-      .sort((a, b) => a.startAt.localeCompare(b.startAt));
-  }, [myShifts, nowMs, homeTz]);
 
   // Handlers
   const handleCreateInvite = async () => {
@@ -911,15 +941,12 @@ export const TogetherView: React.FC<Props> = ({
     setSharedError(null);
     const trimmed = sharedTitle.trim();
     if (!trimmed) {
-      setSharedError('Add a title for your shared plan or reminder.');
+      setSharedError('Add a title for your shared plan.');
       return;
     }
     const startUtcMs = resolveWallClockToUtcMs(sharedDate, sharedStartTime, homeTz, true);
-    let endUtcMs =
-      sharedKind === 'reminder'
-        ? startUtcMs
-        : resolveWallClockToUtcMs(sharedDate, sharedEndTime, homeTz, true);
-    if (sharedKind !== 'reminder' && endUtcMs <= startUtcMs) {
+    let endUtcMs = resolveWallClockToUtcMs(sharedDate, sharedEndTime, homeTz, true);
+    if (endUtcMs <= startUtcMs) {
       endUtcMs = resolveWallClockToUtcMs(addDays(sharedDate, 1), sharedEndTime, homeTz, true);
     }
 
@@ -927,9 +954,9 @@ export const TogetherView: React.FC<Props> = ({
     try {
       await createEventOrReminder(uid, {
         title: trimmed,
-        kind: sharedKind,
+        kind: sharedKind === 'event' ? 'event' : 'date_plan',
         startAt: new Date(startUtcMs).toISOString(),
-        endAt: sharedKind === 'reminder' ? '' : new Date(endUtcMs).toISOString(),
+        endAt: new Date(endUtcMs).toISOString(),
         location: sharedLocation.trim(),
         note: sharedNote.trim(),
         isShared: true,
@@ -1381,10 +1408,15 @@ export const TogetherView: React.FC<Props> = ({
               days={combinedDays}
               partnerFirstName={partnerFirstName}
               homeTimeZone={homeTz}
-              rangeLabel={formatDateRange(calendarStartIso, addDays(calendarStartIso, 13))}
-              onPrevRange={() => setCalendarOffsetDays((d) => d - 14)}
+              rangeLabel={formatDateRange(
+                calendarStartIso,
+                addDays(calendarStartIso, calendarRangeDays - 1)
+              )}
+              viewStyle={combinedCalendarViewStyle}
+              onChangeViewStyle={onChangeCombinedCalendarViewStyle}
+              onPrevRange={() => setCalendarOffsetDays((d) => d - calendarRangeDays)}
               onTodayRange={() => setCalendarOffsetDays(0)}
-              onNextRange={() => setCalendarOffsetDays((d) => d + 14)}
+              onNextRange={() => setCalendarOffsetDays((d) => d + calendarRangeDays)}
             />
           </div>
 
@@ -1801,15 +1833,15 @@ export const TogetherView: React.FC<Props> = ({
             )}
           </section>
 
-          {/* 5. SHARED EVENTS, DATE PLANS & REMINDERS */}
+          {/* 5. SHARED EVENTS & DATE PLANS */}
           <section
-            aria-label="Shared events, date plans and reminders"
+            aria-label="Shared events and date plans"
             className="pt-8 border-t border-slate-900/[0.07] dark:border-white/[0.07] space-y-4"
           >
             <div className="flex items-center justify-between gap-3">
               <h2 className="text-base sm:text-lg font-semibold tracking-tight text-[#0F172A] dark:text-[#F1F4F8] flex items-center gap-2">
                 <CalendarHeart className="w-4 h-4 text-teal-600 dark:text-teal-400" />
-                <span>Shared plans &amp; reminders</span>
+                <span>Shared plans</span>
               </h2>
               <button
                 type="button"
@@ -1831,7 +1863,6 @@ export const TogetherView: React.FC<Props> = ({
                     [
                       { id: 'date_plan', label: 'Date plan' },
                       { id: 'event', label: 'Shared event' },
-                      { id: 'reminder', label: 'Reminder' },
                     ] as const
                   ).map((opt) => (
                     <button
@@ -1857,9 +1888,7 @@ export const TogetherView: React.FC<Props> = ({
                   placeholder={
                     sharedKind === 'date_plan'
                       ? 'e.g. Dinner in town'
-                      : sharedKind === 'reminder'
-                        ? 'e.g. Pick up passport'
-                        : 'e.g. Family lunch'
+                      : 'e.g. Family lunch'
                   }
                   className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#F4F7FA] dark:bg-[#0B1220] border border-slate-900/10 dark:border-white/10 text-sm text-[#0F172A] dark:text-[#F1F4F8]"
                 />
@@ -1879,15 +1908,13 @@ export const TogetherView: React.FC<Props> = ({
                     onChange={(e) => setSharedStartTime(e.target.value)}
                     className="min-h-[44px] px-3 rounded-xl bg-[#F4F7FA] dark:bg-[#0B1220] border border-slate-900/10 dark:border-white/10 text-sm tabular-nums text-[#0F172A] dark:text-[#F1F4F8]"
                   />
-                  {sharedKind !== 'reminder' && (
-                    <input
-                      type="time"
-                      aria-label="End time"
-                      value={sharedEndTime}
-                      onChange={(e) => setSharedEndTime(e.target.value)}
-                      className="min-h-[44px] px-3 rounded-xl bg-[#F4F7FA] dark:bg-[#0B1220] border border-slate-900/10 dark:border-white/10 text-sm tabular-nums text-[#0F172A] dark:text-[#F1F4F8]"
-                    />
-                  )}
+                  <input
+                    type="time"
+                    aria-label="End time"
+                    value={sharedEndTime}
+                    onChange={(e) => setSharedEndTime(e.target.value)}
+                    className="min-h-[44px] px-3 rounded-xl bg-[#F4F7FA] dark:bg-[#0B1220] border border-slate-900/10 dark:border-white/10 text-sm tabular-nums text-[#0F172A] dark:text-[#F1F4F8]"
+                  />
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -1936,18 +1963,13 @@ export const TogetherView: React.FC<Props> = ({
 
             {mergedSharedEvents.length === 0 ? (
               <p className="text-sm text-slate-500 dark:text-slate-400">
-                No shared events, date plans, or reminders yet.
+                No shared events or date plans yet.
               </p>
             ) : (
               <div className="divide-y divide-slate-900/[0.06] dark:divide-white/[0.06]">
                 {mergedSharedEvents.map((ev) => {
                   const startMs = parseUtcOrLocalTimestamp(ev.startAt, homeTz);
-                  const kindLabel =
-                    ev.kind === 'date_plan'
-                      ? 'Date plan'
-                      : ev.kind === 'reminder'
-                        ? 'Reminder'
-                        : 'Event';
+                  const kindLabel = ev.kind === 'date_plan' ? 'Date plan' : 'Event';
                   return (
                     <div
                       key={`${ev.ownerId}_${ev.id}`}
@@ -2037,18 +2059,18 @@ export const TogetherView: React.FC<Props> = ({
         </>
       )}
 
-      {/* MY DUTIES, MULTI-DAY TRIPS & AVAILABILITY BUFFERS */}
+      {/* MULTI-DAY TRIPS & AVAILABILITY BUFFERS (Imported files list lives on Schedule) */}
       <section
-        aria-label="Duties, trips and availability buffers"
+        aria-label="Trips and availability buffers"
         className="pt-8 border-t border-slate-900/[0.07] dark:border-white/[0.07] space-y-6"
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-base sm:text-lg font-semibold tracking-tight text-[#0F172A] dark:text-[#F1F4F8]">
-              Duties &amp; availability buffers
+              Availability buffers
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Add multi-day trips away from home or tune travel and post-night sleep buffers.
+              Add a multi-day away trip or tune travel and post-night sleep buffers.
             </p>
           </div>
 
@@ -2059,66 +2081,10 @@ export const TogetherView: React.FC<Props> = ({
               className="tap-press min-h-[44px] px-3.5 rounded-xl bg-white dark:bg-[#111B2E] border border-slate-900/10 dark:border-white/10 text-xs sm:text-sm font-medium text-[#0F172A] dark:text-[#F1F4F8] inline-flex items-center gap-1.5 cursor-pointer"
             >
               <Plane className="w-4 h-4 text-amber-600 dark:text-amber-400" strokeWidth={1.75} />
-              <span>Add duty / trip</span>
+              <span>Add away trip</span>
             </button>
           </div>
         </div>
-
-        {/* Upcoming Duties & Trips list */}
-        {upcomingMyDuties.length > 0 && (
-          <div className="divide-y divide-slate-900/[0.06] dark:divide-white/[0.06] rounded-2xl bg-white dark:bg-[#111B2E] border border-slate-900/[0.07] dark:border-white/[0.07] px-4">
-            {upcomingMyDuties.slice(0, 10).map((sh) => {
-              const sMs = parseUtcOrLocalTimestamp(sh.startAt, homeTz);
-              const eMs = parseUtcOrLocalTimestamp(sh.endAt, homeTz);
-              return (
-                <div
-                  key={sh.id}
-                  className="py-3 flex items-center justify-between gap-3"
-                >
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium text-[#0F172A] dark:text-[#F1F4F8] truncate">
-                      {sh.title}
-                      {sh.isAwayFromHome || sh.kind === 'trip' ? (
-                        <span className="text-xs font-normal text-violet-600 dark:text-violet-300">
-                          {' '}
-                          · Away from home
-                        </span>
-                      ) : null}
-                    </p>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums mt-0.5">
-                      {!Number.isNaN(sMs) && !Number.isNaN(eMs)
-                        ? `${formatUtcInHomeDateTime(sMs, homeTz)} → ${formatUtcInHomeDateTime(
-                            eMs,
-                            homeTz
-                          )}`
-                        : `${sh.startAt} → ${sh.endAt}`}
-                      {sh.source === 'ics' ? ' · .ics' : ''}
-                    </p>
-                  </div>
-
-                  <div className="flex items-center gap-1 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => setCrewModal({ open: true, tab: 'manual', editing: sh })}
-                      aria-label={`Edit ${sh.title}`}
-                      className="tap-press min-h-[38px] min-w-[38px] rounded-lg flex items-center justify-center text-slate-400 hover:text-[#0F172A] dark:hover:text-[#F1F4F8] hover:bg-slate-900/[0.05] dark:hover:bg-white/[0.06] cursor-pointer"
-                    >
-                      <Pencil className="w-4 h-4" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => deletePartnerShiftOnly(uid, sh.id)}
-                      aria-label={`Delete ${sh.title}`}
-                      className="tap-press min-h-[38px] min-w-[38px] rounded-lg flex items-center justify-center text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
 
         {/* Travel Time, Post-Night Sleep & Live Availability Card */}
         <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-[#111B2E] border border-slate-900/[0.07] dark:border-white/[0.07] space-y-4">

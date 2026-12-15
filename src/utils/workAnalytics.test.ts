@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type {
   DayOverride,
   LeaveAllowanceConfig,
+  LeaveRequest,
   OvertimeLog,
   RotaPattern,
   ShiftType,
@@ -19,6 +20,7 @@ import {
   getMonthRange,
   getWeekRange,
   getYearRange,
+  resolveKnownLeaveDayHours,
   resolveLeaveYearBounds,
 } from './workAnalytics';
 
@@ -434,4 +436,160 @@ describe('Version 3 — Multiple Dated Rota Patterns, Hours, Annual Leave, Overt
     expect(summary.nightMinutes).toBe(600);
     expect(summary.importedMinutes).toBe(600 + 32 * 60);
   });
+
+  it('tracks leave in both days & hours, deduplicates across calendar + requests, supports optional allowance, and never counts unapproved requests as taken', () => {
+    // Unknown leave-day hours when neither allowance nor shift types define hours
+    expect(
+      resolveKnownLeaveDayHours({
+        allowanceConfig: null,
+        shiftTypes: [],
+        rotaConfig: null,
+        rotaPatterns: [],
+      })
+    ).toEqual({ hours: null, source: 'unknown' });
+
+    const allowanceOptional: LeaveAllowanceConfig = {
+      ownerId: 'u1',
+      unit: 'days',
+      annualAllowance: 0,
+      carriedOver: 0,
+      leaveYearStartMonth: 4,
+      leaveYearStartDay: 1,
+      hasAllowance: false,
+      hoursPerLeaveDay: 8,
+      leaveCodes: ['AL', 'HOL'],
+    };
+
+    expect(
+      resolveKnownLeaveDayHours({
+        allowanceConfig: allowanceOptional,
+        shiftTypes: [],
+        rotaConfig: null,
+        rotaPatterns: [],
+      })
+    ).toEqual({ hours: 8, source: 'configured' });
+
+    const overrides: DayOverride[] = [
+      // Past approved leave on 2026-04-10 (ALSO present in approved LeaveRequest below -> must NOT double-count!)
+      {
+        id: '2026-04-10',
+        ownerId: 'u1',
+        date: '2026-04-10',
+        overrideType: 'annual_leave',
+        shiftTypeId: '',
+        customLabel: 'Annual Leave',
+        startTime: '',
+        endTime: '',
+        unpaidBreakMinutes: 0,
+        note: '',
+        leaveStatus: 'approved',
+        leaveHours: 8,
+      },
+      // Past REQUESTED (unapproved) leave on 2026-04-12 -> MUST NOT count as taken!
+      {
+        id: '2026-04-12',
+        ownerId: 'u1',
+        date: '2026-04-12',
+        overrideType: 'annual_leave',
+        shiftTypeId: '',
+        customLabel: 'Annual Leave',
+        startTime: '',
+        endTime: '',
+        unpaidBreakMinutes: 0,
+        note: '',
+        leaveStatus: 'requested',
+        leaveHours: 8,
+      },
+    ];
+
+    const requests: LeaveRequest[] = [
+      // Approved request overlapping 2026-04-10 (already in dayOverrides) + future booked 2026-06-15
+      {
+        id: 'lr_app_1',
+        ownerId: 'u1',
+        title: 'Spring break',
+        startDate: '2026-04-10',
+        endDate: '2026-04-10',
+        deductionAmount: 1,
+        deductionHours: 8,
+        hoursPerDay: 8,
+        dates: ['2026-04-10'],
+        status: 'approved',
+        note: '',
+        sharedEventId: '',
+      },
+      {
+        id: 'lr_app_2',
+        ownerId: 'u1',
+        title: 'Summer break',
+        startDate: '2026-06-15',
+        endDate: '2026-06-16',
+        deductionAmount: 2,
+        deductionHours: 16,
+        hoursPerDay: 8,
+        dates: ['2026-06-15', '2026-06-16'],
+        status: 'approved',
+        note: '',
+        sharedEventId: '',
+      },
+      // Unapproved requested leave in the past + future -> must go into pending only, NEVER taken/booked!
+      {
+        id: 'lr_req_1',
+        ownerId: 'u1',
+        title: 'Pending autumn',
+        startDate: '2026-09-01',
+        endDate: '2026-09-02',
+        deductionAmount: 2,
+        deductionHours: 16,
+        hoursPerDay: 8,
+        dates: ['2026-09-01', '2026-09-02'],
+        status: 'requested',
+        note: '',
+        sharedEventId: '',
+      },
+      // Declined request -> ignored completely
+      {
+        id: 'lr_dec_1',
+        ownerId: 'u1',
+        title: 'Declined',
+        startDate: '2026-04-20',
+        endDate: '2026-04-20',
+        deductionAmount: 1,
+        deductionHours: 8,
+        hoursPerDay: 8,
+        dates: ['2026-04-20'],
+        status: 'declined',
+        note: '',
+        sharedEventId: '',
+      },
+    ];
+
+    const summary = computeLeaveBalanceSummary({
+      todayIso: '2026-05-01',
+      allowanceConfig: allowanceOptional,
+      dayOverrides: overrides,
+      leaveRequests: requests,
+      rotaConfig: null,
+      rotaPatterns: [],
+      shiftTypes: [],
+    });
+
+    // Optional allowance is off -> remaining is null
+    expect(summary.hasAllowance).toBe(false);
+    expect(summary.remainingDays).toBeNull();
+    expect(summary.remainingHours).toBeNull();
+
+    // Taken: ONLY 2026-04-10 (1 day / 8h), NOT double-counted and NOT counting unapproved 2026-04-12 or declined 2026-04-20
+    expect(summary.takenDays).toBe(1);
+    expect(summary.takenHours).toBe(8);
+
+    // Booked: 2026-06-15 & 2026-06-16 (2 days / 16h)
+    expect(summary.bookedDays).toBe(2);
+    expect(summary.bookedHours).toBe(16);
+
+    // Pending: 2026-04-12 (requested override) + 2026-09-01 & 2026-09-02 (requested leave request) = 3 days / 24h
+    expect(summary.pendingDays).toBe(3);
+    expect(summary.pendingHours).toBe(24);
+  });
 });
+

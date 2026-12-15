@@ -15,16 +15,26 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { auth } from '../firebase';
+import { auth, formatUserFriendlyError } from '../firebase';
 import type {
+  DayOverride,
+  LeaveAllowanceConfig,
+  LeaveRequest,
   PartnerShift,
+  RotaConfig,
+  RotaPattern,
   RosterCode,
   RosterUncertaintyFlag,
   ShiftCategory,
+  ShiftColor,
+  ShiftType,
 } from '../types';
 import {
+  clearAllRosterCodes,
   commitRosterImportBatch,
   deleteRosterCode,
+  resetLeaveImportRules,
+  saveLeaveAllowance,
   saveRosterCode,
 } from '../services/firestoreService';
 import { parseIcsCalendar } from '../utils/icsParser';
@@ -32,6 +42,10 @@ import {
   applyRosterCodeToDraft,
   buildDraftsFromIcs,
   buildDraftsFromScreenshot,
+  buildRosterColorGroups,
+  DEFAULT_LEAVE_CODES,
+  defaultColorForShift,
+  getEffectiveLeaveCodes,
   normalizeRosterCode,
   recomputeDraftMatches,
   resolveDraftUtcRange,
@@ -43,13 +57,21 @@ import {
   DEFAULT_TIME_ZONE,
   getIsoDateInTimeZone,
 } from '../utils/rotaEngine';
+import { getShiftColorStyle, SHIFT_COLORS } from '../utils/shiftColors';
 import { formatUtcInHomeDateTime } from '../utils/togetherEngine';
+import { resolveKnownLeaveDayHours } from '../utils/workAnalytics';
 
 interface Props {
   uid: string;
   homeTimeZone: string;
   existingPartnerShifts: PartnerShift[];
   rosterCodes: RosterCode[];
+  dayOverrides?: DayOverride[];
+  leaveAllowance?: LeaveAllowanceConfig | null;
+  leaveRequests?: LeaveRequest[];
+  shiftTypes?: ShiftType[];
+  rotaConfig?: RotaConfig | null;
+  rotaPatterns?: RotaPattern[];
   initialTab?: 'screenshot' | 'ics' | 'codes';
   onClose: () => void;
   onSaved?: (message: string) => void;
@@ -205,14 +227,16 @@ async function compressScreenshotForScan(
     return { base64, mimeType: detectedMime, finalBytes: file.size };
   }
 
+  const TARGET_OPTIMISED_BYTES = 1.2 * 1024 * 1024;
+
   // Try createImageBitmap first (automatically respects phone EXIF orientation)
   if (typeof createImageBitmap === 'function') {
     let bitmap: ImageBitmap | null = null;
     try {
       bitmap = await createImageBitmap(file);
-      let rendered = renderSourceToJpegBase64(bitmap, bitmap.width, bitmap.height, 1600, 0.84);
-      if (rendered.approxBytes > MAX_UPLOAD_BYTES) {
-        rendered = renderSourceToJpegBase64(bitmap, bitmap.width, bitmap.height, 1280, 0.72);
+      let rendered = renderSourceToJpegBase64(bitmap, bitmap.width, bitmap.height, 1400, 0.8);
+      if (rendered.approxBytes > TARGET_OPTIMISED_BYTES) {
+        rendered = renderSourceToJpegBase64(bitmap, bitmap.width, bitmap.height, 1120, 0.7);
       }
       if (rendered.approxBytes <= MAX_UPLOAD_BYTES) {
         return { base64: rendered.base64, mimeType: 'image/jpeg', finalBytes: rendered.approxBytes };
@@ -235,9 +259,9 @@ async function compressScreenshotForScan(
         image.src = objectUrl;
       });
 
-      let rendered = renderSourceToJpegBase64(img, img.naturalWidth, img.naturalHeight, 1600, 0.84);
-      if (rendered.approxBytes > MAX_UPLOAD_BYTES) {
-        rendered = renderSourceToJpegBase64(img, img.naturalWidth, img.naturalHeight, 1280, 0.72);
+      let rendered = renderSourceToJpegBase64(img, img.naturalWidth, img.naturalHeight, 1400, 0.8);
+      if (rendered.approxBytes > TARGET_OPTIMISED_BYTES) {
+        rendered = renderSourceToJpegBase64(img, img.naturalWidth, img.naturalHeight, 1120, 0.7);
       }
       if (rendered.approxBytes <= MAX_UPLOAD_BYTES) {
         return { base64: rendered.base64, mimeType: 'image/jpeg', finalBytes: rendered.approxBytes };
@@ -272,6 +296,12 @@ export const RosterImportModal: React.FC<Props> = ({
   homeTimeZone,
   existingPartnerShifts,
   rosterCodes,
+  dayOverrides = [],
+  leaveAllowance = null,
+  leaveRequests = [],
+  shiftTypes = [],
+  rotaConfig = null,
+  rotaPatterns = [],
   initialTab = 'screenshot',
   onClose,
   onSaved,
@@ -297,6 +327,9 @@ export const RosterImportModal: React.FC<Props> = ({
   const [scanElapsedSec, setScanElapsedSec] = useState(0);
   const [scanSizeNote, setScanSizeNote] = useState<string>('');
   const [scanError, setScanError] = useState<string | null>(null);
+  const [scanErrorKind, setScanErrorKind] = useState<
+    'billing_credits' | 'daily_limit' | 'temporary' | 'other' | null
+  >(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const scanAbortRef = useRef<AbortController | null>(null);
   const previewListRef = useRef<HTMLDivElement | null>(null);
@@ -309,20 +342,40 @@ export const RosterImportModal: React.FC<Props> = ({
   // Unified editable preview state (NOTHING saved to Firestore until Confirm)
   const [drafts, setDrafts] = useState<RosterDraftItem[]>([]);
   const [previewOriginLabel, setPreviewOriginLabel] = useState<string>('');
+  const [importFileName, setImportFileName] = useState<string>('');
   const [detectedHintBanner, setDetectedHintBanner] = useState<string>('');
   const [previewFilter, setPreviewFilter] = useState<'all' | 'review'>('all');
   const [savingImport, setSavingImport] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+
+  // Annual leave import options & custom leave codes
+  const [localLeaveAllowance, setLocalLeaveAllowance] = useState<LeaveAllowanceConfig | null>(
+    leaveAllowance
+  );
+  useEffect(() => {
+    setLocalLeaveAllowance(leaveAllowance);
+  }, [leaveAllowance]);
+
+  const [newLeaveCodeInput, setNewLeaveCodeInput] = useState('');
+  const [savingLeaveCodes, setSavingLeaveCodes] = useState(false);
+  const [addLeaveToRequest, setAddLeaveToRequest] = useState(true);
+  const [importedLeaveStatus, setImportedLeaveStatus] = useState<'approved' | 'requested'>(
+    'approved'
+  );
+  const [leaveHoursInput, setLeaveHoursInput] = useState<string>('');
+  const [editingKnownHours, setEditingKnownHours] = useState(false);
 
   // Inline "Teach code" state for a preview row
   const [teachingDraftId, setTeachingDraftId] = useState<string | null>(null);
   const [teachCode, setTeachCode] = useState('');
   const [teachLabel, setTeachLabel] = useState('');
   const [teachIsOff, setTeachIsOff] = useState(false);
+  const [teachIsAnnualLeave, setTeachIsAnnualLeave] = useState(false);
   const [teachIsAway, setTeachIsAway] = useState(false);
   const [teachStartTime, setTeachStartTime] = useState('07:00');
   const [teachEndTime, setTeachEndTime] = useState('15:00');
   const [teachCategory, setTeachCategory] = useState<ShiftCategory>('day');
+  const [teachColor, setTeachColor] = useState<ShiftColor>('sky');
   const [savingTeach, setSavingTeach] = useState(false);
   const [teachError, setTeachError] = useState<string | null>(null);
 
@@ -331,19 +384,50 @@ export const RosterImportModal: React.FC<Props> = ({
   const [codeInput, setCodeInput] = useState('');
   const [codeLabelInput, setCodeLabelInput] = useState('');
   const [codeIsOffInput, setCodeIsOffInput] = useState(false);
+  const [codeIsAnnualLeaveInput, setCodeIsAnnualLeaveInput] = useState(false);
   const [codeIsAwayInput, setCodeIsAwayInput] = useState(false);
   const [codeStartInput, setCodeStartInput] = useState('07:00');
   const [codeEndInput, setCodeEndInput] = useState('15:00');
   const [codeCategoryInput, setCodeCategoryInput] = useState<ShiftCategory>('day');
+  const [codeColorInput, setCodeColorInput] = useState<ShiftColor>('sky');
   const [savingCode, setSavingCode] = useState(false);
   const [codeFormError, setCodeFormError] = useState<string | null>(null);
   const [deletingCodeId, setDeletingCodeId] = useState<string | null>(null);
+  const [confirmResetAllRules, setConfirmResetAllRules] = useState(false);
+  const [resettingRules, setResettingRules] = useState(false);
+  const [rulesHoursInput, setRulesHoursInput] = useState<string>(
+    leaveAllowance?.hoursPerLeaveDay ? String(leaveAllowance.hoursPerLeaveDay) : ''
+  );
+  const [savingRulesHours, setSavingRulesHours] = useState(false);
+  const [rulesNotice, setRulesNotice] = useState<string | null>(null);
 
   // Local mirror of learned codes so inline teaching updates immediately even before snapshot ticks
   const [localCodes, setLocalCodes] = useState<RosterCode[]>(rosterCodes);
   useEffect(() => {
     setLocalCodes(rosterCodes);
   }, [rosterCodes]);
+
+  const effectiveLeaveCodes = useMemo(
+    () => getEffectiveLeaveCodes(localLeaveAllowance, localCodes),
+    [localLeaveAllowance, localCodes]
+  );
+
+  const knownLeaveDayHours = useMemo(
+    () =>
+      resolveKnownLeaveDayHours({
+        allowanceConfig: localLeaveAllowance,
+        shiftTypes,
+        rotaConfig,
+        rotaPatterns,
+      }),
+    [localLeaveAllowance, shiftTypes, rotaConfig, rotaPatterns]
+  );
+
+  useEffect(() => {
+    if (knownLeaveDayHours.hours !== null && !editingKnownHours) {
+      setLeaveHoursInput(String(knownLeaveDayHours.hours));
+    }
+  }, [knownLeaveDayHours.hours, editingKnownHours]);
 
   // Live elapsed timer while scanning so user clearly sees progress
   useEffect(() => {
@@ -379,17 +463,34 @@ export const RosterImportModal: React.FC<Props> = ({
     };
   }, [selectedFile]);
 
-  // Re-evaluate duplicate/update matching if existingPartnerShifts changes while preview is open
+  // Re-evaluate duplicate/update matching if existingPartnerShifts/dayOverrides/leaveRequests change while preview is open
   useEffect(() => {
     setDrafts((prev) =>
-      prev.length > 0 ? recomputeDraftMatches(prev, existingPartnerShifts, homeTz, false) : prev
+      prev.length > 0
+        ? recomputeDraftMatches(
+            prev,
+            existingPartnerShifts,
+            homeTz,
+            false,
+            dayOverrides,
+            leaveRequests
+          )
+        : prev
     );
-  }, [existingPartnerShifts, homeTz]);
+  }, [existingPartnerShifts, dayOverrides, leaveRequests, homeTz]);
 
   const sortedCodes = useMemo(
     () => [...localCodes].sort((a, b) => a.code.localeCompare(b.code)),
     [localCodes]
   );
+
+  const colorGroups = useMemo(() => buildRosterColorGroups(drafts), [drafts]);
+
+  const parsedLeaveHours = useMemo(() => {
+    const n = Number(leaveHoursInput);
+    if (!Number.isFinite(n) || n < 0.5 || n > 24) return null;
+    return Math.round(n * 100) / 100;
+  }, [leaveHoursInput]);
 
   // Preview statistics & validation
   const previewStats = useMemo(() => {
@@ -397,6 +498,10 @@ export const RosterImportModal: React.FC<Props> = ({
     let updatedCount = 0;
     let unchangedCount = 0;
     let offCount = 0;
+    let leaveDetectedCount = 0;
+    let selectedNewLeaveCount = 0;
+    let unchangedLeaveCount = 0;
+    let selectedShiftCount = 0;
     let needsReviewCount = 0;
     let selectedActionableCount = 0;
     let selectedInvalidCount = 0;
@@ -404,6 +509,29 @@ export const RosterImportModal: React.FC<Props> = ({
     let selectedUncertainCount = 0;
 
     for (const d of drafts) {
+      if (d.isAnnualLeave) {
+        leaveDetectedCount++;
+        const validDate = /^\d{4}-\d{2}-\d{2}$/.test(d.startDate);
+        const isRowInvalid = !validDate;
+        const hasReviewFlag = d.uncertainties.length > 0 || isRowInvalid;
+        if (d.matchStatus === 'unchanged') {
+          unchangedCount++;
+          unchangedLeaveCount++;
+        } else {
+          newCount++;
+        }
+        if (hasReviewFlag) needsReviewCount++;
+        if (d.selected && d.matchStatus !== 'unchanged') {
+          selectedActionableCount++;
+          selectedNewLeaveCount++;
+          if (isRowInvalid) selectedInvalidCount++;
+          if (d.uncertainties.length > 0) selectedUncertainCount++;
+        } else if (!d.selected && isRowInvalid) {
+          unselectedInvalidCount++;
+        }
+        continue;
+      }
+
       const range = resolveDraftUtcRange(d);
       const isRowInvalid = !d.isOff && !range.valid;
       const hasReviewFlag = d.uncertainties.length > 0 || isRowInvalid;
@@ -422,6 +550,7 @@ export const RosterImportModal: React.FC<Props> = ({
 
       if (d.selected && !d.isOff && d.matchStatus !== 'unchanged') {
         selectedActionableCount++;
+        selectedShiftCount++;
         if (isRowInvalid) selectedInvalidCount++;
         if (d.uncertainties.length > 0) selectedUncertainCount++;
       } else if (!d.selected && isRowInvalid) {
@@ -434,6 +563,10 @@ export const RosterImportModal: React.FC<Props> = ({
       updatedCount,
       unchangedCount,
       offCount,
+      leaveDetectedCount,
+      selectedNewLeaveCount,
+      unchangedLeaveCount,
+      selectedShiftCount,
       needsReviewCount,
       selectedActionableCount,
       selectedInvalidCount,
@@ -442,9 +575,15 @@ export const RosterImportModal: React.FC<Props> = ({
     };
   }, [drafts]);
 
+  const needsLeaveHoursAnswer =
+    previewStats.selectedNewLeaveCount > 0 && parsedLeaveHours === null;
+
   const visibleDrafts = useMemo(() => {
     if (previewFilter === 'review') {
       return drafts.filter((d) => {
+        if (d.isAnnualLeave) {
+          return d.uncertainties.length > 0 || !/^\d{4}-\d{2}-\d{2}$/.test(d.startDate);
+        }
         const range = resolveDraftUtcRange(d);
         return d.uncertainties.length > 0 || (!d.isOff && !range.valid);
       });
@@ -452,10 +591,212 @@ export const RosterImportModal: React.FC<Props> = ({
     return drafts;
   }, [drafts, previewFilter]);
 
+  const handleAddCustomLeaveCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = normalizeRosterCode(newLeaveCodeInput);
+    if (!clean) return;
+    if (effectiveLeaveCodes.includes(clean)) {
+      setNewLeaveCodeInput('');
+      return;
+    }
+    setSavingLeaveCodes(true);
+    try {
+      const nextCodes = Array.from(
+        new Set([...(localLeaveAllowance?.leaveCodes ?? DEFAULT_LEAVE_CODES), clean])
+      );
+      await saveLeaveAllowance(uid, {
+        unit: localLeaveAllowance?.unit ?? 'days',
+        annualAllowance: localLeaveAllowance?.annualAllowance ?? 0,
+        carriedOver: localLeaveAllowance?.carriedOver ?? 0,
+        leaveYearStartMonth: localLeaveAllowance?.leaveYearStartMonth ?? 4,
+        leaveYearStartDay: localLeaveAllowance?.leaveYearStartDay ?? 1,
+        hasAllowance: localLeaveAllowance?.hasAllowance ?? Boolean(localLeaveAllowance && localLeaveAllowance.annualAllowance > 0),
+        hoursPerLeaveDay: localLeaveAllowance?.hoursPerLeaveDay,
+        leaveCodes: nextCodes,
+      });
+      setLocalLeaveAllowance((prev) => ({
+        ownerId: uid,
+        unit: prev?.unit ?? 'days',
+        annualAllowance: prev?.annualAllowance ?? 0,
+        carriedOver: prev?.carriedOver ?? 0,
+        leaveYearStartMonth: prev?.leaveYearStartMonth ?? 4,
+        leaveYearStartDay: prev?.leaveYearStartDay ?? 1,
+        hasAllowance: prev?.hasAllowance ?? Boolean(prev && prev.annualAllowance > 0),
+        hoursPerLeaveDay: prev?.hoursPerLeaveDay,
+        leaveCodes: nextCodes,
+      }));
+      setNewLeaveCodeInput('');
+    } finally {
+      setSavingLeaveCodes(false);
+    }
+  };
+
+  const handleRemoveCustomLeaveCode = async (codeToRemove: string) => {
+    if (codeToRemove === 'AL') return;
+    setSavingLeaveCodes(true);
+    try {
+      const nextCodes = (localLeaveAllowance?.leaveCodes ?? DEFAULT_LEAVE_CODES).filter(
+        (c) => normalizeRosterCode(c) !== codeToRemove
+      );
+      if (!nextCodes.includes('AL')) nextCodes.unshift('AL');
+      await saveLeaveAllowance(uid, {
+        unit: localLeaveAllowance?.unit ?? 'days',
+        annualAllowance: localLeaveAllowance?.annualAllowance ?? 0,
+        carriedOver: localLeaveAllowance?.carriedOver ?? 0,
+        leaveYearStartMonth: localLeaveAllowance?.leaveYearStartMonth ?? 4,
+        leaveYearStartDay: localLeaveAllowance?.leaveYearStartDay ?? 1,
+        hasAllowance: localLeaveAllowance?.hasAllowance ?? Boolean(localLeaveAllowance && localLeaveAllowance.annualAllowance > 0),
+        hoursPerLeaveDay: localLeaveAllowance?.hoursPerLeaveDay,
+        leaveCodes: nextCodes,
+      });
+      setLocalLeaveAllowance((prev) =>
+        prev ? { ...prev, leaveCodes: nextCodes } : prev
+      );
+    } finally {
+      setSavingLeaveCodes(false);
+    }
+  };
+
+  const handleSelectColorForGroup = (groupDraftIds: string[], color: ShiftColor) => {
+    const idSet = new Set(groupDraftIds);
+    setDrafts((prev) => {
+      const next = prev.map((d) =>
+        idSet.has(d.draftId) ? { ...d, color, colorSource: 'user' as const } : d
+      );
+      return recomputeDraftMatches(
+        next,
+        existingPartnerShifts,
+        homeTz,
+        false,
+        dayOverrides,
+        leaveRequests
+      );
+    });
+  };
+
+  const handleApproveAllUncertain = () => {
+    setSaveError(null);
+    setDrafts((prev) =>
+      prev.map((d) => {
+        if (!d.selected || d.uncertainties.length === 0) return d;
+        const valid = d.isAnnualLeave
+          ? /^\d{4}-\d{2}-\d{2}$/.test(d.startDate)
+          : d.isOff || resolveDraftUtcRange(d).valid;
+        if (!valid) return d;
+        return {
+          ...d,
+          uncertainties: [],
+          uncertaintyNote: '',
+        };
+      })
+    );
+  };
+
+  const handleSkipUncertainRows = () => {
+    setSaveError(null);
+    setDrafts((prev) =>
+      prev.map((d) => (d.uncertainties.length > 0 ? { ...d, selected: false } : d))
+    );
+  };
+
+  const handleSaveRulesLeaveHours = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const n = Number(rulesHoursInput);
+    if (!Number.isFinite(n) || n < 0.5 || n > 24) {
+      setCodeFormError('Enter leave day hours between 0.5 and 24.');
+      return;
+    }
+    setCodeFormError(null);
+    setSavingRulesHours(true);
+    try {
+      const rounded = Math.round(n * 100) / 100;
+      await saveLeaveAllowance(uid, {
+        unit: localLeaveAllowance?.unit ?? 'days',
+        annualAllowance: localLeaveAllowance?.annualAllowance ?? 0,
+        carriedOver: localLeaveAllowance?.carriedOver ?? 0,
+        leaveYearStartMonth: localLeaveAllowance?.leaveYearStartMonth ?? 4,
+        leaveYearStartDay: localLeaveAllowance?.leaveYearStartDay ?? 1,
+        ukRegion: localLeaveAllowance?.ukRegion ?? 'england-and-wales',
+        hasAllowance:
+          localLeaveAllowance?.hasAllowance ??
+          Boolean(localLeaveAllowance && localLeaveAllowance.annualAllowance > 0),
+        hoursPerLeaveDay: rounded,
+        leaveCodes: localLeaveAllowance?.leaveCodes ?? effectiveLeaveCodes,
+      });
+      setLocalLeaveAllowance((prev) => ({
+        ownerId: uid,
+        unit: prev?.unit ?? 'days',
+        annualAllowance: prev?.annualAllowance ?? 0,
+        carriedOver: prev?.carriedOver ?? 0,
+        leaveYearStartMonth: prev?.leaveYearStartMonth ?? 4,
+        leaveYearStartDay: prev?.leaveYearStartDay ?? 1,
+        ukRegion: prev?.ukRegion ?? 'england-and-wales',
+        hasAllowance: prev?.hasAllowance ?? Boolean(prev && prev.annualAllowance > 0),
+        hoursPerLeaveDay: rounded,
+        leaveCodes: prev?.leaveCodes ?? effectiveLeaveCodes,
+      }));
+      setLeaveHoursInput(String(rounded));
+      setRulesNotice(`Saved ${rounded}h per leave day.`);
+    } catch (err) {
+      setCodeFormError(formatUserFriendlyError(err, 'Could not save leave day hours.'));
+    } finally {
+      setSavingRulesHours(false);
+    }
+  };
+
+  const handleResetAllLearnedRules = async () => {
+    setCodeFormError(null);
+    setRulesNotice(null);
+    setResettingRules(true);
+    try {
+      await clearAllRosterCodes(
+        uid,
+        localCodes.map((c) => c.id)
+      );
+      await resetLeaveImportRules(uid, localLeaveAllowance);
+      setLocalCodes([]);
+      setLocalLeaveAllowance((prev) =>
+        prev
+          ? {
+              ...prev,
+              leaveCodes: ['AL'],
+              hoursPerLeaveDay: undefined,
+            }
+          : prev
+      );
+      setRulesHoursInput('');
+      setLeaveHoursInput('');
+      resetCodeForm();
+      setConfirmResetAllRules(false);
+      setRulesNotice('All learned shift codes, colours, and custom leave rules have been reset.');
+    } catch (err) {
+      setCodeFormError(formatUserFriendlyError(err, 'Could not reset learned rules.'));
+    } finally {
+      setResettingRules(false);
+    }
+  };
+
   const handleSelectScreenshotFile = async (file: File | null) => {
     setScanError(null);
+    setScanErrorKind(null);
     if (!file) {
       setSelectedFile(null);
+      return;
+    }
+    // Never send .ics calendar files to AI — parse them directly with the local calendar parser!
+    if (/\.ics$/i.test(file.name) || file.type === 'text/calendar') {
+      setSelectedFile(null);
+      setTab('ics');
+      if (file.size > 2 * 1024 * 1024) {
+        setIcsError('Calendar file is larger than 2 MB.');
+        return;
+      }
+      try {
+        const text = await file.text();
+        processIcsRawText(text, file.name);
+      } catch {
+        setIcsError('Could not read the selected calendar file.');
+      }
       return;
     }
     if (file.size === 0) {
@@ -487,15 +828,18 @@ export const RosterImportModal: React.FC<Props> = ({
     setScanning(false);
     setScanStage('idle');
     setScanSizeNote('');
-    setScanError('Scan cancelled.');
+    setScanError('Scan cancelled. Your photo is still selected below.');
+    setScanErrorKind('temporary');
   };
 
   const handleScanScreenshot = async () => {
     if (!selectedFile) {
       setScanError('Choose a roster screenshot first.');
+      setScanErrorKind('other');
       return;
     }
     setScanError(null);
+    setScanErrorKind(null);
     setSaveError(null);
     setScanning(true);
     setScanStage('optimising');
@@ -508,6 +852,7 @@ export const RosterImportModal: React.FC<Props> = ({
       const idToken = await auth.currentUser?.getIdToken();
       if (!idToken) {
         setScanError('Please sign in again before scanning a screenshot.');
+        setScanErrorKind('other');
         return;
       }
 
@@ -518,13 +863,9 @@ export const RosterImportModal: React.FC<Props> = ({
 
       if (compressed.finalBytes < originalSize) {
         setScanSizeNote(
-          `Optimised ${formatBytes(originalSize)} → ${formatBytes(compressed.finalBytes)} for faster scan`
+          `Resized ${formatBytes(originalSize)} → ${formatBytes(compressed.finalBytes)} for faster scan`
         );
       }
-
-      // Immediately release File selection reference so the screenshot isn't retained in component state
-      setSelectedFile(null);
-      if (fileInputRef.current) fileInputRef.current.value = '';
 
       setScanStage('reading');
 
@@ -545,11 +886,13 @@ export const RosterImportModal: React.FC<Props> = ({
             code: c.code,
             label: c.label,
             isOff: c.isOff,
+            isAnnualLeave: c.isAnnualLeave,
             isAwayFromHome: c.isAwayFromHome,
             startTime: c.startTime,
             endTime: c.endTime,
             shiftCategory: c.shiftCategory,
           })),
+          leaveCodes: effectiveLeaveCodes,
         }),
       });
 
@@ -558,10 +901,27 @@ export const RosterImportModal: React.FC<Props> = ({
         detectedMonthHint?: string;
         entries?: RawGeminiRosterEntry[];
         error?: string;
+        errorType?:
+          | 'billing_credits'
+          | 'daily_limit'
+          | 'temporary'
+          | 'config'
+          | 'invalid_response'
+          | 'unknown';
       } | null;
 
       if (!res.ok || !data) {
-        setScanError(data?.error || 'Could not read shifts from that screenshot.');
+        // Keep selectedFile so the user doesn't have to pick their photo again!
+        const kind =
+          data?.errorType === 'billing_credits' || res.status === 402
+            ? 'billing_credits'
+            : data?.errorType === 'daily_limit'
+              ? 'daily_limit'
+              : data?.errorType === 'temporary' || res.status === 503 || res.status === 429
+                ? 'temporary'
+                : 'other';
+        setScanErrorKind(kind);
+        setScanError(data?.error || 'Could not read shifts from that screenshot. Your photo is kept below.');
         return;
       }
 
@@ -569,8 +929,9 @@ export const RosterImportModal: React.FC<Props> = ({
 
       const rawEntries = Array.isArray(data.entries) ? data.entries : [];
       if (rawEntries.length === 0) {
+        setScanErrorKind('other');
         setScanError(
-          'No shifts were detected in that image. Try a clearer crop of your roster table or calendar.'
+          'No shifts were detected in that image. Your photo is kept — try a clearer crop of your roster table or calendar.'
         );
         return;
       }
@@ -581,10 +942,18 @@ export const RosterImportModal: React.FC<Props> = ({
         detectedTimeZoneHint: data.detectedTimeZoneHint,
         rosterCodes: localCodes,
         existingPartnerShifts,
+        leaveCodes: effectiveLeaveCodes,
+        existingDayOverrides: dayOverrides,
+        existingLeaveRequests: leaveRequests,
       });
 
+      // Only release the in-memory File reference once the scan has succeeded
+      setSelectedFile(null);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+
       setDrafts(built);
-      setPreviewOriginLabel(`Screenshot · ${fileName}`);
+      setImportFileName(fileName || 'Roster screenshot');
+      setPreviewOriginLabel(`Screenshot · ${fileName || 'Photo'}`);
       const hintParts: string[] = [];
       if (data.detectedMonthHint) hintParts.push(`Month: ${data.detectedMonthHint}`);
       if (data.detectedTimeZoneHint) {
@@ -598,8 +967,11 @@ export const RosterImportModal: React.FC<Props> = ({
       if ((err as { name?: string })?.name === 'AbortError') {
         return;
       }
+      setScanErrorKind('temporary');
       setScanError(
-        err instanceof Error ? err.message : 'Network error while reading the screenshot.'
+        err instanceof Error
+          ? `${err.message} Your photo is still selected below.`
+          : 'Network error while reading the screenshot. Your photo is still selected below.'
       );
     } finally {
       scanAbortRef.current = null;
@@ -626,9 +998,13 @@ export const RosterImportModal: React.FC<Props> = ({
       homeTimeZone: homeTz,
       rosterCodes: localCodes,
       existingPartnerShifts,
+      leaveCodes: effectiveLeaveCodes,
+      existingDayOverrides: dayOverrides,
+      existingLeaveRequests: leaveRequests,
     });
 
     setDrafts(built);
+    setImportFileName(sourceLabel);
     setPreviewOriginLabel(`Calendar · ${sourceLabel}`);
     const metaParts: string[] = [`Times shown in ${homeTz}`];
     if (parsed.skippedCancelled > 0) {
@@ -709,22 +1085,28 @@ export const RosterImportModal: React.FC<Props> = ({
     setDrafts((prev) => {
       const next = prev.map((d) => {
         if (d.draftId !== draftId) return d;
-        const wasInvalid = !d.isOff && !resolveDraftUtcRange(d).valid;
+        const wasInvalid = d.isAnnualLeave
+          ? !/^\d{4}-\d{2}-\d{2}$/.test(d.startDate)
+          : !d.isOff && !resolveDraftUtcRange(d).valid;
         const updated = updater(d);
-        // Auto-clear uncertainty flags that the user has now resolved
         const range = resolveDraftUtcRange(updated);
         const dateRe = /^\d{4}-\d{2}-\d{2}$/;
         const cleanedUncertainties = updated.uncertainties.filter((flag) => {
-          if (flag === 'date' && dateRe.test(updated.startDate) && dateRe.test(updated.endDate)) {
+          if (flag === 'date' && dateRe.test(updated.startDate) && (updated.isAnnualLeave || dateRe.test(updated.endDate))) {
             return false;
           }
-          if (flag === 'time' && (updated.isOff || range.valid)) {
+          if (flag === 'time' && (updated.isOff || updated.isAnnualLeave || range.valid)) {
+            return false;
+          }
+          if (flag === 'unknown_code' && updated.isAnnualLeave) {
             return false;
           }
           return true;
         });
-        // If an incomplete row just became valid (user filled in missing date/time), auto-select it
-        const becameValid = wasInvalid && !updated.isOff && range.valid;
+        const isNowValid = updated.isAnnualLeave
+          ? dateRe.test(updated.startDate)
+          : !updated.isOff && range.valid;
+        const becameValid = wasInvalid && isNowValid;
         const userExplicitlyChangedSelection = updated.selected !== d.selected;
         return {
           ...updated,
@@ -734,7 +1116,14 @@ export const RosterImportModal: React.FC<Props> = ({
           uncertaintyNote: cleanedUncertainties.length === 0 ? '' : updated.uncertaintyNote,
         };
       });
-      return recomputeDraftMatches(next, existingPartnerShifts, homeTz, false);
+      return recomputeDraftMatches(
+        next,
+        existingPartnerShifts,
+        homeTz,
+        false,
+        dayOverrides,
+        leaveRequests
+      );
     });
   };
 
@@ -742,6 +1131,12 @@ export const RosterImportModal: React.FC<Props> = ({
     setSaveError(null);
     setDrafts((prev) =>
       prev.map((d) => {
+        if (d.isAnnualLeave) {
+          if (d.selected && !/^\d{4}-\d{2}-\d{2}$/.test(d.startDate)) {
+            return { ...d, selected: false };
+          }
+          return d;
+        }
         const range = resolveDraftUtcRange(d);
         if (d.selected && !d.isOff && !range.valid) {
           return { ...d, selected: false };
@@ -770,7 +1165,9 @@ export const RosterImportModal: React.FC<Props> = ({
         prev.filter((d) => d.draftId !== draftId),
         existingPartnerShifts,
         homeTz,
-        false
+        false,
+        dayOverrides,
+        leaveRequests
       )
     );
   };
@@ -791,7 +1188,9 @@ export const RosterImportModal: React.FC<Props> = ({
       kind: 'shift',
       shiftCategory: 'day',
       isOff: false,
+      isAnnualLeave: false,
       isAwayFromHome: false,
+      color: 'sky',
       uncertainties: [],
       uncertaintyNote: '',
       matchStatus: 'new',
@@ -799,7 +1198,16 @@ export const RosterImportModal: React.FC<Props> = ({
       docId: `ss_${Date.now().toString(36)}`,
       selected: true,
     };
-    setDrafts((prev) => recomputeDraftMatches([...prev, blank], existingPartnerShifts, homeTz, false));
+    setDrafts((prev) =>
+      recomputeDraftMatches(
+        [...prev, blank],
+        existingPartnerShifts,
+        homeTz,
+        false,
+        dayOverrides,
+        leaveRequests
+      )
+    );
   };
 
   // Inline "Teach code" workflow
@@ -809,10 +1217,12 @@ export const RosterImportModal: React.FC<Props> = ({
     setTeachCode(initialCode);
     setTeachLabel(draft.label || initialCode);
     setTeachIsOff(draft.isOff);
+    setTeachIsAnnualLeave(Boolean(draft.isAnnualLeave));
     setTeachIsAway(draft.isAwayFromHome);
     setTeachStartTime(draft.startTime || '07:00');
     setTeachEndTime(draft.endTime || '15:00');
     setTeachCategory(draft.shiftCategory === 'off' ? 'day' : draft.shiftCategory);
+    setTeachColor(draft.color || defaultColorForShift(draft));
     setTeachError(null);
   };
 
@@ -821,11 +1231,11 @@ export const RosterImportModal: React.FC<Props> = ({
     setTeachError(null);
     const cleanCode = normalizeRosterCode(teachCode);
     if (!cleanCode) {
-      setTeachError('Enter the short code as it appears on your roster (for example, E1 or SBY).');
+      setTeachError('Enter the short code as it appears on your roster (for example, E1 or AL).');
       return;
     }
     if (!teachLabel.trim()) {
-      setTeachError('Enter a simple label for this code (for example, Early or Standby).');
+      setTeachError('Enter a simple label for this code (for example, Early or Annual Leave).');
       return;
     }
 
@@ -834,11 +1244,14 @@ export const RosterImportModal: React.FC<Props> = ({
       const saved = await saveRosterCode(uid, {
         code: cleanCode,
         label: teachLabel.trim(),
-        isOff: teachIsOff,
-        isAwayFromHome: teachIsAway,
-        startTime: teachIsOff ? '' : teachStartTime,
-        endTime: teachIsOff ? '' : teachEndTime,
-        shiftCategory: teachIsOff ? 'off' : teachIsAway ? 'travel' : teachCategory,
+        isOff: teachIsOff || teachIsAnnualLeave,
+        isAnnualLeave: teachIsAnnualLeave,
+        isAwayFromHome: teachIsAnnualLeave ? false : teachIsAway,
+        startTime: teachIsOff || teachIsAnnualLeave ? '' : teachStartTime,
+        endTime: teachIsOff || teachIsAnnualLeave ? '' : teachEndTime,
+        shiftCategory:
+          teachIsOff || teachIsAnnualLeave ? 'off' : teachIsAway ? 'travel' : teachCategory,
+        color: teachColor,
       });
 
       setLocalCodes((prev) => {
@@ -858,12 +1271,19 @@ export const RosterImportModal: React.FC<Props> = ({
             saved
           );
         });
-        return recomputeDraftMatches(applied, existingPartnerShifts, homeTz, false);
+        return recomputeDraftMatches(
+          applied,
+          existingPartnerShifts,
+          homeTz,
+          false,
+          dayOverrides,
+          leaveRequests
+        );
       });
 
       setTeachingDraftId(null);
     } catch (err) {
-      setTeachError(err instanceof Error ? err.message : 'Could not save roster code.');
+      setTeachError(formatUserFriendlyError(err, 'Could not save roster code.'));
     } finally {
       setSavingTeach(false);
     }
@@ -875,10 +1295,12 @@ export const RosterImportModal: React.FC<Props> = ({
     setCodeInput('');
     setCodeLabelInput('');
     setCodeIsOffInput(false);
+    setCodeIsAnnualLeaveInput(false);
     setCodeIsAwayInput(false);
     setCodeStartInput('07:00');
     setCodeEndInput('15:00');
     setCodeCategoryInput('day');
+    setCodeColorInput('sky');
     setCodeFormError(null);
   };
 
@@ -886,11 +1308,21 @@ export const RosterImportModal: React.FC<Props> = ({
     setEditingCodeId(rc.id);
     setCodeInput(rc.code);
     setCodeLabelInput(rc.label);
-    setCodeIsOffInput(rc.isOff);
+    setCodeIsOffInput(rc.isOff && !rc.isAnnualLeave);
+    setCodeIsAnnualLeaveInput(Boolean(rc.isAnnualLeave));
     setCodeIsAwayInput(rc.isAwayFromHome);
     setCodeStartInput(rc.startTime || '07:00');
     setCodeEndInput(rc.endTime || '15:00');
     setCodeCategoryInput(rc.shiftCategory === 'off' ? 'day' : rc.shiftCategory);
+    setCodeColorInput(
+      rc.color ||
+        defaultColorForShift({
+          shiftCategory: rc.shiftCategory,
+          isAwayFromHome: rc.isAwayFromHome,
+          isAnnualLeave: rc.isAnnualLeave,
+          label: rc.label,
+        })
+    );
     setCodeFormError(null);
   };
 
@@ -899,11 +1331,11 @@ export const RosterImportModal: React.FC<Props> = ({
     setCodeFormError(null);
     const cleanCode = normalizeRosterCode(codeInput);
     if (!cleanCode) {
-      setCodeFormError('Enter a roster code (e.g. E1, N2, SBY, OFF).');
+      setCodeFormError('Enter a roster code (e.g. E1, N2, AL, OFF).');
       return;
     }
     if (!codeLabelInput.trim()) {
-      setCodeFormError('Enter a simple label (e.g. Early, Night, Standby, Off).');
+      setCodeFormError('Enter a simple label (e.g. Early, Night, Annual Leave, Off).');
       return;
     }
 
@@ -913,11 +1345,18 @@ export const RosterImportModal: React.FC<Props> = ({
         id: editingCodeId || undefined,
         code: cleanCode,
         label: codeLabelInput.trim(),
-        isOff: codeIsOffInput,
-        isAwayFromHome: codeIsAwayInput,
-        startTime: codeIsOffInput ? '' : codeStartInput,
-        endTime: codeIsOffInput ? '' : codeEndInput,
-        shiftCategory: codeIsOffInput ? 'off' : codeIsAwayInput ? 'travel' : codeCategoryInput,
+        isOff: codeIsOffInput || codeIsAnnualLeaveInput,
+        isAnnualLeave: codeIsAnnualLeaveInput,
+        isAwayFromHome: codeIsAnnualLeaveInput ? false : codeIsAwayInput,
+        startTime: codeIsOffInput || codeIsAnnualLeaveInput ? '' : codeStartInput,
+        endTime: codeIsOffInput || codeIsAnnualLeaveInput ? '' : codeEndInput,
+        shiftCategory:
+          codeIsOffInput || codeIsAnnualLeaveInput
+            ? 'off'
+            : codeIsAwayInput
+              ? 'travel'
+              : codeCategoryInput,
+        color: codeColorInput,
       });
 
       setLocalCodes((prev) => {
@@ -931,13 +1370,20 @@ export const RosterImportModal: React.FC<Props> = ({
           const applied = prev.map((d) =>
             normalizeRosterCode(d.rawCode) === cleanCode ? applyRosterCodeToDraft(d, saved) : d
           );
-          return recomputeDraftMatches(applied, existingPartnerShifts, homeTz, false);
+          return recomputeDraftMatches(
+            applied,
+            existingPartnerShifts,
+            homeTz,
+            false,
+            dayOverrides,
+            leaveRequests
+          );
         });
       }
 
       resetCodeForm();
     } catch (err) {
-      setCodeFormError(err instanceof Error ? err.message : 'Could not save roster code.');
+      setCodeFormError(formatUserFriendlyError(err, 'Could not save roster code.'));
     } finally {
       setSavingCode(false);
     }
@@ -950,7 +1396,7 @@ export const RosterImportModal: React.FC<Props> = ({
       setLocalCodes((prev) => prev.filter((c) => c.id !== codeId));
       if (editingCodeId === codeId) resetCodeForm();
     } catch (err) {
-      setCodeFormError(err instanceof Error ? err.message : 'Could not delete roster code.');
+      setCodeFormError(formatUserFriendlyError(err, 'Could not delete roster code.'));
     } finally {
       setDeletingCodeId(null);
     }
@@ -961,34 +1407,100 @@ export const RosterImportModal: React.FC<Props> = ({
     if (previewStats.selectedInvalidCount > 0) {
       setSaveError(
         `Fix the dates and times on ${previewStats.selectedInvalidCount} selected ${
-          previewStats.selectedInvalidCount === 1 ? 'shift' : 'shifts'
+          previewStats.selectedInvalidCount === 1 ? 'item' : 'items'
         } (or uncheck them) before saving.`
       );
       return;
     }
+    if (previewStats.selectedUncertainCount > 0) {
+      setSaveError(
+        `Please review or approve ${previewStats.selectedUncertainCount} flagged uncertain ${
+          previewStats.selectedUncertainCount === 1 ? 'item' : 'items'
+        } above (or skip them) before saving.`
+      );
+      return;
+    }
+    if (needsLeaveHoursAnswer) {
+      setSaveError('Enter the hours in 1 leave day above so annual leave is tracked in days and hours.');
+      return;
+    }
     if (previewStats.selectedActionableCount === 0) {
-      setSaveError('Select at least one new or updated shift to save.');
+      setSaveError('Select at least one new or updated shift or leave day to save.');
       return;
     }
 
     setSavingImport(true);
     try {
-      const result = await commitRosterImportBatch(uid, drafts);
+      const hoursPerDay = parsedLeaveHours ?? knownLeaveDayHours.hours ?? 8;
+
+      // Save hoursPerLeaveDay if user provided or updated it during leave import
+      if (
+        previewStats.selectedNewLeaveCount > 0 &&
+        parsedLeaveHours !== null &&
+        parsedLeaveHours !== localLeaveAllowance?.hoursPerLeaveDay
+      ) {
+        await saveLeaveAllowance(uid, {
+          unit: localLeaveAllowance?.unit ?? 'days',
+          annualAllowance: localLeaveAllowance?.annualAllowance ?? 0,
+          carriedOver: localLeaveAllowance?.carriedOver ?? 0,
+          leaveYearStartMonth: localLeaveAllowance?.leaveYearStartMonth ?? 4,
+          leaveYearStartDay: localLeaveAllowance?.leaveYearStartDay ?? 1,
+          hasAllowance:
+            localLeaveAllowance?.hasAllowance ??
+            Boolean(localLeaveAllowance && localLeaveAllowance.annualAllowance > 0),
+          hoursPerLeaveDay: parsedLeaveHours,
+          leaveCodes: localLeaveAllowance?.leaveCodes ?? effectiveLeaveCodes,
+        });
+      }
+
+      const result = await commitRosterImportBatch(uid, drafts, {
+        importBatchId: `imp_${Date.now().toString(36)}`,
+        importFileName: importFileName || previewOriginLabel || 'Roster import',
+        leaveOptions:
+          previewStats.selectedNewLeaveCount > 0
+            ? {
+                createLeaveRequests: addLeaveToRequest,
+                leaveStatus: importedLeaveStatus,
+                hoursPerLeaveDay: hoursPerDay,
+                leaveUnit: localLeaveAllowance?.unit ?? 'days',
+                existingDayOverrides: dayOverrides,
+                existingLeaveRequests: leaveRequests,
+              }
+            : undefined,
+        colorGroupsToRemember: colorGroups.map((grp) => ({
+          persistCode: grp.persistCode,
+          label: grp.label,
+          startTime: grp.startTime,
+          endTime: grp.endTime,
+          shiftCategory: grp.shiftCategory,
+          isAwayFromHome: grp.isAwayFromHome,
+          isAnnualLeave: grp.isAnnualLeave,
+          color: grp.color,
+        })),
+      });
+
       const parts: string[] = [];
       if (result.created > 0) {
-        parts.push(`${result.created} new ${result.created === 1 ? 'shift' : 'shifts'} saved`);
+        parts.push(`${result.created} new ${result.created === 1 ? 'shift' : 'shifts'}`);
       }
       if (result.updated > 0) {
-        parts.push(`${result.updated} existing updated`);
+        parts.push(`${result.updated} updated`);
+      }
+      if (result.leaveDaysSaved > 0) {
+        parts.push(
+          `${result.leaveDaysSaved} annual leave ${
+            result.leaveDaysSaved === 1 ? 'day' : 'days'
+          } (${importedLeaveStatus})`
+        );
       }
       const msg =
         parts.length > 0
-          ? `Roster imported: ${parts.join(', ')}.`
+          ? `Roster saved: ${parts.join(', ')}.`
           : 'Your schedule was already up to date.';
       onSaved?.(msg);
       onClose();
     } catch (err) {
-      setSaveError(err instanceof Error ? err.message : 'Could not save imported shifts.');
+      setSaveError(formatUserFriendlyError(err, 'Could not save imported roster.'));
     } finally {
       setSavingImport(false);
     }
@@ -1061,7 +1573,7 @@ export const RosterImportModal: React.FC<Props> = ({
             }`}
           >
             <BookOpen className="h-4 w-4 text-sky-500" />
-            <span>My codes ({localCodes.length})</span>
+            <span>Learned ({localCodes.length})</span>
           </button>
         </div>
 
@@ -1184,6 +1696,55 @@ export const RosterImportModal: React.FC<Props> = ({
                   </p>
                 )}
 
+                {/* Recognised annual leave codes */}
+                {!scanning && (
+                  <div className="mt-3 rounded-xl border border-slate-200/80 bg-slate-50/80 p-3 dark:border-slate-800 dark:bg-[#0E1729]/60">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Annual leave codes
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {effectiveLeaveCodes.map((code) => (
+                          <span
+                            key={code}
+                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/15 px-2 py-0.5 text-xs font-semibold text-emerald-800 dark:text-emerald-300"
+                          >
+                            <span>{code}</span>
+                            {code !== 'AL' && (
+                              <button
+                                type="button"
+                                onClick={() => void handleRemoveCustomLeaveCode(code)}
+                                disabled={savingLeaveCodes}
+                                aria-label={`Remove leave code ${code}`}
+                                className="ml-0.5 text-emerald-700/70 hover:text-rose-600 dark:text-emerald-300/70 dark:hover:text-rose-400"
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                            )}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                    <form onSubmit={handleAddCustomLeaveCode} className="mt-2 flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={newLeaveCodeInput}
+                        onChange={(e) => setNewLeaveCodeInput(e.target.value.toUpperCase())}
+                        placeholder="Add leave code (e.g. HOL, A/L)"
+                        maxLength={16}
+                        className="min-h-[36px] flex-1 rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-[#131F36] dark:text-slate-100"
+                      />
+                      <button
+                        type="submit"
+                        disabled={savingLeaveCodes || !newLeaveCodeInput.trim()}
+                        className="min-h-[36px] rounded-lg bg-slate-900 px-3 text-xs font-medium text-white transition hover:bg-slate-800 disabled:opacity-40 dark:bg-slate-700 dark:hover:bg-slate-600"
+                      >
+                        Add
+                      </button>
+                    </form>
+                  </div>
+                )}
+
                 {scanning && (
                   <div
                     role="status"
@@ -1223,7 +1784,9 @@ export const RosterImportModal: React.FC<Props> = ({
 
                     <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
                       <span>
-                        {scanSizeNote || 'Working on your screenshot — usually takes 3–8 seconds.'}
+                        {scanStage === 'reading' && scanElapsedSec >= 8
+                          ? 'Still scanning — retrying automatically or trying backup model if busy…'
+                          : scanSizeNote || 'Working on your screenshot — usually takes 3–10 seconds.'}
                       </span>
                       <button
                         type="button"
@@ -1237,9 +1800,49 @@ export const RosterImportModal: React.FC<Props> = ({
                 )}
 
                 {scanError && (
-                  <div className="mt-3 flex items-start gap-2 rounded-xl bg-rose-500/10 px-3 py-2.5 text-xs text-rose-700 dark:text-rose-300">
-                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-                    <span>{scanError}</span>
+                  <div
+                    role="alert"
+                    className={`mt-3 rounded-xl border px-3.5 py-3 text-xs ${
+                      scanErrorKind === 'daily_limit' || scanErrorKind === 'billing_credits'
+                        ? 'border-amber-500/30 bg-amber-500/10 text-amber-900 dark:text-amber-200'
+                        : 'border-rose-500/25 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                    }`}
+                  >
+                    <div className="flex items-start gap-2">
+                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <p className="font-semibold">
+                          {scanErrorKind === 'billing_credits'
+                            ? 'AI Studio credits depleted'
+                            : scanErrorKind === 'daily_limit'
+                              ? 'Daily AI limit reached'
+                              : scanErrorKind === 'temporary'
+                                ? 'Temporary AI scanner issue'
+                                : 'Could not scan photo'}
+                        </p>
+                        <p className="leading-relaxed">{scanError}</p>
+                        <div className="flex flex-wrap items-center gap-2 pt-1.5">
+                          {selectedFile && !scanning && (
+                            <button
+                              type="button"
+                              onClick={() => void handleScanScreenshot()}
+                              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-slate-900 px-3 text-xs font-semibold text-white hover:bg-slate-800 dark:bg-white dark:text-slate-950"
+                            >
+                              <RefreshCw className="h-3.5 w-3.5" />
+                              <span>Try again</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setTab('ics')}
+                            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-current/25 px-3 text-xs font-medium hover:bg-black/5 dark:hover:bg-white/10"
+                          >
+                            <CalendarArrowUp className="h-3.5 w-3.5" />
+                            <span>Import .ics (no AI needed)</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
                   </div>
                 )}
 
@@ -1251,7 +1854,7 @@ export const RosterImportModal: React.FC<Props> = ({
                     className="tap-press mt-4 flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-amber-500 px-4 py-2.5 text-sm font-semibold text-slate-950 shadow-md shadow-amber-500/20 transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <Sparkles className="h-4 w-4" />
-                    <span>Read screenshot into preview</span>
+                    <span>{scanError && selectedFile ? 'Try scanning photo again' : 'Read screenshot into preview'}</span>
                   </button>
                 )}
               </div>
@@ -1319,16 +1922,110 @@ export const RosterImportModal: React.FC<Props> = ({
             </div>
           )}
 
-          {/* TAB 3: MY ROSTER CODES */}
+          {/* TAB 3: LEARNED RULES (PRIVATE TO THIS ACCOUNT) */}
           {tab === 'codes' && (
             <div className="space-y-4">
+              {/* Learned leave rules card */}
+              <div className="rounded-2xl border border-emerald-500/30 bg-white p-4 space-y-3 dark:border-emerald-500/25 dark:bg-[#131F36]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      Learned leave rules
+                    </h3>
+                    <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
+                      Private to your account. &ldquo;AL&rdquo; is always recognised as annual leave; add any other codes your roster uses.
+                    </p>
+                  </div>
+                </div>
+
+                {/* Recognised leave codes */}
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {effectiveLeaveCodes.map((code) => (
+                      <span
+                        key={code}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/12 px-2.5 py-1 text-xs font-semibold text-emerald-900 dark:text-emerald-200"
+                      >
+                        <span>{code}</span>
+                        {code !== 'AL' && (
+                          <button
+                            type="button"
+                            disabled={savingLeaveCodes}
+                            onClick={() => void handleRemoveCustomLeaveCode(code)}
+                            aria-label={`Remove leave code ${code}`}
+                            className="text-emerald-700 hover:text-rose-600 dark:text-emerald-300 dark:hover:text-rose-400"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </span>
+                    ))}
+                  </div>
+                  <form onSubmit={handleAddCustomLeaveCode} className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={newLeaveCodeInput}
+                      onChange={(e) => setNewLeaveCodeInput(e.target.value.toUpperCase())}
+                      placeholder="Add leave code (e.g. HOL, A/L, VAC)"
+                      maxLength={24}
+                      className="min-h-[40px] flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-[#0E1729] dark:text-slate-100"
+                    />
+                    <button
+                      type="submit"
+                      disabled={savingLeaveCodes || !newLeaveCodeInput.trim()}
+                      className="min-h-[40px] rounded-xl bg-emerald-600 px-3.5 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-50"
+                    >
+                      Add
+                    </button>
+                  </form>
+                </div>
+
+                {/* Learned hours per leave day */}
+                <form
+                  onSubmit={handleSaveRulesLeaveHours}
+                  className="flex flex-wrap items-end gap-2 border-t border-slate-200/70 pt-3 dark:border-slate-800"
+                >
+                  <label className="min-w-0 flex-1">
+                    <span className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
+                      Hours in 1 leave day{' '}
+                      {localLeaveAllowance?.hoursPerLeaveDay
+                        ? `(currently ${localLeaveAllowance.hoursPerLeaveDay}h)`
+                        : '(not set — will ask on upload)'}
+                    </span>
+                    <input
+                      type="number"
+                      step="0.5"
+                      min="0.5"
+                      max="24"
+                      value={rulesHoursInput}
+                      onChange={(e) => setRulesHoursInput(e.target.value)}
+                      placeholder="e.g. 7.5, 8, 12"
+                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs tabular-nums text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-[#0E1729] dark:text-slate-100"
+                    />
+                  </label>
+                  <button
+                    type="submit"
+                    disabled={savingRulesHours || !rulesHoursInput.trim()}
+                    className="min-h-[40px] rounded-xl border border-emerald-500/40 bg-emerald-500/15 px-3.5 text-xs font-semibold text-emerald-900 hover:bg-emerald-500/25 disabled:opacity-50 dark:text-emerald-200"
+                  >
+                    {savingRulesHours ? 'Saving…' : 'Save hours'}
+                  </button>
+                </form>
+              </div>
+
+              {rulesNotice && (
+                <div className="rounded-xl border border-teal-500/30 bg-teal-500/10 px-3.5 py-2.5 text-xs font-medium text-teal-900 dark:text-teal-200">
+                  {rulesNotice}
+                </div>
+              )}
+
               <form
                 onSubmit={handleSaveCodeFromTab}
                 className="rounded-2xl border border-slate-200/80 bg-white p-4 dark:border-slate-800 dark:bg-[#131F36]"
               >
                 <div className="flex items-center justify-between gap-2">
                   <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    {editingCodeId ? 'Edit roster code' : 'Teach a roster code'}
+                    {editingCodeId ? 'Edit learned code' : 'Teach a roster code'}
                   </h3>
                   {editingCodeId && (
                     <button
@@ -1377,16 +2074,36 @@ export const RosterImportModal: React.FC<Props> = ({
                   <label className="flex min-h-[36px] cursor-pointer items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
                     <input
                       type="checkbox"
+                      checked={codeIsAnnualLeaveInput}
+                      onChange={(e) => {
+                        setCodeIsAnnualLeaveInput(e.target.checked);
+                        if (e.target.checked) {
+                          setCodeIsOffInput(false);
+                          setCodeIsAwayInput(false);
+                          setCodeColorInput('emerald');
+                          if (!codeLabelInput.trim()) setCodeLabelInput('Annual Leave');
+                        }
+                      }}
+                      className="h-4 w-4 rounded border-slate-400 accent-emerald-500"
+                    />
+                    <span>Annual leave</span>
+                  </label>
+                  <label className="flex min-h-[36px] cursor-pointer items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
+                    <input
+                      type="checkbox"
                       checked={codeIsOffInput}
                       onChange={(e) => {
                         setCodeIsOffInput(e.target.checked);
-                        if (e.target.checked) setCodeIsAwayInput(false);
+                        if (e.target.checked) {
+                          setCodeIsAwayInput(false);
+                          setCodeIsAnnualLeaveInput(false);
+                        }
                       }}
                       className="h-4 w-4 rounded border-slate-400 accent-amber-500"
                     />
                     <span>Day off / rest</span>
                   </label>
-                  {!codeIsOffInput && (
+                  {!codeIsOffInput && !codeIsAnnualLeaveInput && (
                     <label className="flex min-h-[36px] cursor-pointer items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
                       <input
                         type="checkbox"
@@ -1399,7 +2116,7 @@ export const RosterImportModal: React.FC<Props> = ({
                   )}
                 </div>
 
-                {!codeIsOffInput && (
+                {!codeIsOffInput && !codeIsAnnualLeaveInput && (
                   <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
                     <label className="block">
                       <span className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
@@ -1443,6 +2160,34 @@ export const RosterImportModal: React.FC<Props> = ({
                   </div>
                 )}
 
+                {/* Colour picker */}
+                <div className="mt-3">
+                  <span className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300">
+                    Colour ({getShiftColorStyle(codeColorInput).label})
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {SHIFT_COLORS.map((c) => {
+                      const active = codeColorInput === c.id;
+                      return (
+                        <button
+                          key={c.id}
+                          type="button"
+                          onClick={() => setCodeColorInput(c.id)}
+                          aria-label={`Select ${c.label} colour`}
+                          className={`flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition ${
+                            active
+                              ? `${c.cellBg} ${c.cellBorder} ${c.codeText} ring-1 ring-current`
+                              : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#0E1729] dark:text-slate-300'
+                          }`}
+                        >
+                          <span className={`h-2.5 w-2.5 rounded-full ${c.dot}`} />
+                          <span>{c.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
                 {codeFormError && (
                   <p className="mt-2 text-xs text-rose-600 dark:text-rose-400">{codeFormError}</p>
                 )}
@@ -1458,57 +2203,114 @@ export const RosterImportModal: React.FC<Props> = ({
               </form>
 
               <div className="space-y-2">
-                <h3 className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                  Saved codes ({sortedCodes.length})
-                </h3>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                    Learned shift codes, times &amp; colours ({sortedCodes.length})
+                  </h3>
+                  {(sortedCodes.length > 0 ||
+                    effectiveLeaveCodes.length > 1 ||
+                    Boolean(localLeaveAllowance?.hoursPerLeaveDay)) && (
+                    <div className="flex items-center gap-1.5">
+                      {confirmResetAllRules ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={resettingRules}
+                            onClick={() => void handleResetAllLearnedRules()}
+                            className="min-h-[32px] rounded-lg bg-rose-600 px-2.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+                          >
+                            {resettingRules ? 'Resetting…' : 'Confirm reset all'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={resettingRules}
+                            onClick={() => setConfirmResetAllRules(false)}
+                            className="min-h-[32px] rounded-lg px-2 text-xs text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white"
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmResetAllRules(true)}
+                          className="min-h-[32px] rounded-lg px-2.5 text-xs font-medium text-rose-600 hover:bg-rose-500/10 dark:text-rose-400"
+                        >
+                          Reset learned rules
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
                 {sortedCodes.length === 0 ? (
                   <p className="rounded-2xl border border-slate-200/80 bg-white px-4 py-6 text-center text-xs text-slate-500 dark:border-slate-800 dark:bg-[#131F36] dark:text-slate-400">
-                    No roster codes taught yet. Add your shorthand codes here or teach them directly inside a screenshot preview.
+                    No roster codes saved yet. Add your shorthand codes here, or pick colours in a roster preview to remember them automatically.
                   </p>
                 ) : (
                   <div className="space-y-2">
-                    {sortedCodes.map((rc) => (
-                      <div
-                        key={rc.id}
-                        className="flex items-center justify-between gap-3 rounded-2xl border border-slate-200/80 bg-white px-4 py-3 dark:border-slate-800 dark:bg-[#131F36]"
-                      >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <span className="rounded-lg bg-slate-100 px-2 py-0.5 text-xs font-semibold tabular-nums text-slate-900 dark:bg-slate-800 dark:text-slate-100">
-                              {rc.code}
-                            </span>
-                            <span className="truncate text-sm font-medium text-slate-900 dark:text-slate-100">
-                              {rc.label}
-                            </span>
+                    {sortedCodes.map((rc) => {
+                      const style = getShiftColorStyle(
+                        rc.color ||
+                          defaultColorForShift({
+                            shiftCategory: rc.shiftCategory,
+                            isAwayFromHome: rc.isAwayFromHome,
+                            isAnnualLeave: rc.isAnnualLeave,
+                            label: rc.label,
+                          })
+                      );
+                      return (
+                        <div
+                          key={rc.id}
+                          className="flex items-center justify-between gap-3 rounded-2xl border border-slate-200/80 bg-white px-4 py-3 dark:border-slate-800 dark:bg-[#131F36]"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-0.5 text-xs font-semibold tabular-nums ${style.cellBg} ${style.cellBorder} ${style.codeText}`}
+                              >
+                                <span className={`h-2 w-2 rounded-full ${style.dot}`} />
+                                <span>{rc.code}</span>
+                              </span>
+                              <span className="truncate text-sm font-medium text-slate-900 dark:text-slate-100">
+                                {rc.label}
+                              </span>
+                              {rc.isAnnualLeave && (
+                                <span className="rounded-lg bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-800 dark:text-emerald-300">
+                                  Annual leave
+                                </span>
+                              )}
+                            </div>
+                            <p className="mt-0.5 text-xs tabular-nums text-slate-500 dark:text-slate-400">
+                              {rc.isAnnualLeave
+                                ? `Annual leave · ${style.label}`
+                                : rc.isOff
+                                  ? `Day off / rest · ${style.label}`
+                                  : `${rc.startTime || '—'} – ${rc.endTime || '—'}${
+                                      rc.isAwayFromHome ? ' · Away from home' : ''
+                                    } · ${style.label}`}
+                            </p>
                           </div>
-                          <p className="mt-0.5 text-xs tabular-nums text-slate-500 dark:text-slate-400">
-                            {rc.isOff
-                              ? 'Day off / rest'
-                              : `${rc.startTime || '—'} – ${rc.endTime || '—'}${
-                                  rc.isAwayFromHome ? ' · Away from home' : ''
-                                }`}
-                          </p>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => startEditingCode(rc)}
+                              className="min-h-[38px] rounded-xl px-3 text-xs font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteCode(rc.id)}
+                              disabled={deletingCodeId === rc.id}
+                              aria-label={`Delete code ${rc.code}`}
+                              className="flex h-9 w-9 items-center justify-center rounded-xl text-slate-400 transition hover:bg-rose-500/10 hover:text-rose-500"
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </button>
+                          </div>
                         </div>
-                        <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => startEditingCode(rc)}
-                            className="min-h-[38px] rounded-xl px-3 text-xs font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100"
-                          >
-                            Edit
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteCode(rc.id)}
-                            disabled={deletingCodeId === rc.id}
-                            aria-label={`Delete code ${rc.code}`}
-                            className="flex h-9 w-9 items-center justify-center rounded-xl text-slate-400 transition hover:bg-rose-500/10 hover:text-rose-500"
-                          >
-                            <Trash2 className="h-4 w-4" />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -1529,6 +2331,9 @@ export const RosterImportModal: React.FC<Props> = ({
                     <p className="mt-0.5 text-teal-800/90 dark:text-teal-300/90">
                       {previewStats.newCount} new · {previewStats.updatedCount} updates ·{' '}
                       {previewStats.unchangedCount} already saved
+                      {previewStats.leaveDetectedCount > 0
+                        ? ` · ${previewStats.leaveDetectedCount} annual leave`
+                        : ''}
                       {previewStats.needsReviewCount > 0
                         ? ` · ${previewStats.needsReviewCount} flagged to review`
                         : ''}
@@ -1541,6 +2346,282 @@ export const RosterImportModal: React.FC<Props> = ({
                   </div>
                 </div>
               </div>
+
+              {/* Ask before applying uncertain items */}
+              {previewStats.selectedUncertainCount > 0 && previewStats.selectedInvalidCount === 0 && (
+                <div className="rounded-2xl border border-amber-500/40 bg-amber-500/10 p-4 text-xs text-amber-950 dark:text-amber-200 space-y-2.5">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                    <div className="min-w-0 flex-1">
+                      <p className="font-semibold">
+                        Check {previewStats.selectedUncertainCount} uncertain{' '}
+                        {previewStats.selectedUncertainCount === 1 ? 'item' : 'items'} before applying
+                      </p>
+                      <p className="mt-0.5 leading-relaxed opacity-90">
+                        Some entries had an assumed time zone, ambiguous date, or unrecognised code. Review them below, approve the assumed values, or skip them so nothing uncertain is saved without your say-so.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleApproveAllUncertain}
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-amber-500 px-3 text-xs font-semibold text-slate-950 hover:bg-amber-400"
+                    >
+                      <Check className="h-3.5 w-3.5" />
+                      <span>Approve &amp; apply assumed values</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleShowFlaggedRows}
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-amber-600/30 bg-white/70 px-3 text-xs font-medium text-amber-950 hover:bg-white dark:bg-amber-500/15 dark:text-amber-100"
+                    >
+                      <span>Review flagged</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleSkipUncertainRows}
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl px-2.5 text-xs font-medium text-amber-900 hover:bg-amber-500/15 dark:text-amber-200"
+                    >
+                      <span>Skip uncertain</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Annual leave detected panel */}
+              {previewStats.leaveDetectedCount > 0 && (
+                <div className="rounded-2xl border border-emerald-500/35 bg-emerald-500/[0.07] p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="text-sm font-semibold text-emerald-950 dark:text-emerald-200">
+                        Annual leave detected ({previewStats.leaveDetectedCount}{' '}
+                        {previewStats.leaveDetectedCount === 1 ? 'day' : 'days'})
+                      </p>
+                      <p className="text-xs text-emerald-900/80 dark:text-emerald-300/80">
+                        {previewStats.selectedNewLeaveCount > 0
+                          ? `${previewStats.selectedNewLeaveCount} new ${
+                              previewStats.selectedNewLeaveCount === 1 ? 'day' : 'days'
+                            } will be added to Calendar & Time Off.`
+                          : 'All detected leave days are already saved — re-uploading will not count them twice.'}
+                        {previewStats.unchangedLeaveCount > 0 && previewStats.selectedNewLeaveCount > 0
+                          ? ` (${previewStats.unchangedLeaveCount} already saved skipped)`
+                          : ''}
+                      </p>
+                    </div>
+                  </div>
+
+                  {previewStats.selectedNewLeaveCount > 0 && (
+                    <>
+                      {/* Hours in a leave day prompt / display */}
+                      <div className="rounded-xl border border-emerald-500/25 bg-white/80 p-3 dark:bg-[#0E1729]/70">
+                        {knownLeaveDayHours.hours !== null && !editingKnownHours ? (
+                          <div className="flex items-center justify-between gap-2 text-xs">
+                            <span className="text-slate-700 dark:text-slate-300">
+                              Hours per leave day:{' '}
+                              <strong className="tabular-nums text-slate-900 dark:text-white">
+                                {parsedLeaveHours ?? knownLeaveDayHours.hours}h
+                              </strong>{' '}
+                              <span className="text-slate-500 dark:text-slate-400">
+                                ({previewStats.selectedNewLeaveCount}d ={' '}
+                                {Math.round(
+                                  previewStats.selectedNewLeaveCount *
+                                    (parsedLeaveHours ?? knownLeaveDayHours.hours) *
+                                    10
+                                ) / 10}
+                                h)
+                              </span>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setEditingKnownHours(true)}
+                              className="font-medium text-emerald-700 hover:underline dark:text-emerald-300"
+                            >
+                              Change
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <label className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                                How many hours is 1 leave day?
+                              </label>
+                              {knownLeaveDayHours.hours !== null && (
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingKnownHours(false)}
+                                  className="text-xs text-slate-500 hover:text-slate-800 dark:text-slate-400"
+                                >
+                                  Done
+                                </button>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {[7.5, 8, 10, 12].map((preset) => (
+                                <button
+                                  key={preset}
+                                  type="button"
+                                  onClick={() => setLeaveHoursInput(String(preset))}
+                                  className={`min-h-[34px] rounded-lg border px-2.5 text-xs font-medium tabular-nums transition ${
+                                    leaveHoursInput === String(preset)
+                                      ? 'border-emerald-500 bg-emerald-500 text-slate-950'
+                                      : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#131F36] dark:text-slate-200'
+                                  }`}
+                                >
+                                  {preset}h
+                                </button>
+                              ))}
+                              <input
+                                type="number"
+                                step="0.5"
+                                min="0.5"
+                                max="24"
+                                value={leaveHoursInput}
+                                onChange={(e) => setLeaveHoursInput(e.target.value)}
+                                placeholder="Hours"
+                                className="min-h-[34px] w-24 rounded-lg border border-slate-200 bg-white px-2.5 text-xs tabular-nums text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-[#131F36] dark:text-slate-100"
+                              />
+                            </div>
+                            {parsedLeaveHours === null && (
+                              <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                                Enter a value (0.5–24h) so Time Off shows days and hours accurately.
+                              </p>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Add to Leave Request + Approved vs Requested status */}
+                      <div className="space-y-2">
+                        <label className="flex min-h-[34px] cursor-pointer items-center gap-2 text-xs font-medium text-slate-800 dark:text-slate-200">
+                          <input
+                            type="checkbox"
+                            checked={addLeaveToRequest}
+                            onChange={(e) => setAddLeaveToRequest(e.target.checked)}
+                            className="h-4 w-4 rounded border-slate-400 accent-emerald-500"
+                          />
+                          <span>Add imported leave to a Time Off leave request</span>
+                        </label>
+
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setImportedLeaveStatus('approved')}
+                            className={`flex min-h-[42px] flex-col items-start justify-center rounded-xl border px-3 py-1.5 text-left transition ${
+                              importedLeaveStatus === 'approved'
+                                ? 'border-emerald-500 bg-emerald-500/15 text-emerald-950 dark:text-emerald-200'
+                                : 'border-slate-200 bg-white/70 text-slate-600 dark:border-slate-700 dark:bg-[#0E1729]/60 dark:text-slate-400'
+                            }`}
+                          >
+                            <span className="text-xs font-semibold">Approved</span>
+                            <span className="text-[11px] opacity-80">Counts as taken / booked</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setImportedLeaveStatus('requested')}
+                            className={`flex min-h-[42px] flex-col items-start justify-center rounded-xl border border-dashed px-3 py-1.5 text-left transition ${
+                              importedLeaveStatus === 'requested'
+                                ? 'border-amber-500 bg-amber-500/15 text-amber-950 dark:text-amber-200'
+                                : 'border-slate-300 bg-white/70 text-slate-600 dark:border-slate-700 dark:bg-[#0E1729]/60 dark:text-slate-400'
+                            }`}
+                          >
+                            <span className="text-xs font-semibold">Requested</span>
+                            <span className="text-[11px] opacity-80">Pending · not counted as taken</span>
+                          </button>
+                        </div>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+
+              {/* Grouped shift colour coding panel */}
+              {colorGroups.length > 0 && (
+                <div className="rounded-2xl border border-slate-200/80 bg-white p-4 dark:border-slate-800 dark:bg-[#131F36]">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                        Shift colours
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        Grouped by code and times · Saved automatically for future uploads
+                      </p>
+                    </div>
+                  </div>
+                  <div className="mt-3 space-y-2.5">
+                    {colorGroups.map((grp) => {
+                      const activeStyle = getShiftColorStyle(grp.color);
+                      const timeText = grp.isAnnualLeave
+                        ? 'Annual leave'
+                        : grp.startTime && grp.endTime
+                          ? `${grp.startTime}–${grp.endTime}`
+                          : 'Times TBC';
+                      return (
+                        <div
+                          key={grp.groupKey}
+                          className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-2.5 dark:border-slate-800 dark:bg-[#0E1729]/60"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                              <span
+                                className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-0.5 text-xs font-semibold ${activeStyle.cellBg} ${activeStyle.cellBorder} ${activeStyle.codeText}`}
+                              >
+                                <span className={`h-2 w-2 rounded-full ${activeStyle.dot}`} />
+                                <span>{grp.rawCode || grp.label}</span>
+                              </span>
+                              {grp.rawCode && grp.label && grp.rawCode !== grp.label && (
+                                <span className="text-xs font-medium text-slate-800 dark:text-slate-200">
+                                  {grp.label}
+                                </span>
+                              )}
+                              <span className="text-xs tabular-nums text-slate-500 dark:text-slate-400">
+                                {timeText} · {grp.count} {grp.count === 1 ? 'day' : 'days'}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              {grp.colorSource === 'image' && (
+                                <span className="rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300">
+                                  Matched from image
+                                </span>
+                              )}
+                              {grp.colorSource === 'learned' && (
+                                <span className="rounded-md bg-teal-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-teal-800 dark:text-teal-300">
+                                  Remembered
+                                </span>
+                              )}
+                              <span className={`text-xs font-medium ${activeStyle.codeText}`}>
+                                {activeStyle.label}
+                              </span>
+                            </div>
+                          </div>
+                          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                            {SHIFT_COLORS.map((c) => {
+                              const selected = grp.color === c.id;
+                              return (
+                                <button
+                                  key={c.id}
+                                  type="button"
+                                  onClick={() => handleSelectColorForGroup(grp.draftIds, c.id)}
+                                  aria-label={`Set ${grp.label} to ${c.label}`}
+                                  title={c.label}
+                                  className={`flex min-h-[30px] items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition ${
+                                    selected
+                                      ? `${c.cellBg} ${c.cellBorder} ${c.codeText} ring-1 ring-current`
+                                      : 'border-slate-200/80 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#131F36] dark:text-slate-300'
+                                  }`}
+                                >
+                                  <span className={`h-2.5 w-2.5 rounded-full ${c.dot}`} />
+                                  <span>{c.label}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {/* Filter + Add row controls */}
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1585,6 +2666,7 @@ export const RosterImportModal: React.FC<Props> = ({
                     onClick={() => {
                       setDrafts([]);
                       setPreviewOriginLabel('');
+                      setImportFileName('');
                       setDetectedHintBanner('');
                       setSaveError(null);
                     }}
@@ -1599,11 +2681,16 @@ export const RosterImportModal: React.FC<Props> = ({
               <div className="space-y-3">
                 {visibleDrafts.map((draft) => {
                   const range = resolveDraftUtcRange(draft);
-                  const isRowInvalid = !draft.isOff && !range.valid;
+                  const isRowInvalid = draft.isAnnualLeave
+                    ? !/^\d{4}-\d{2}-\d{2}$/.test(draft.startDate)
+                    : !draft.isOff && !range.valid;
                   const hasFlag = draft.uncertainties.length > 0 || isRowInvalid;
                   const isTeachingThis = teachingDraftId === draft.draftId;
                   const showHomeTimeConversion =
-                    !draft.isOff && range.valid && draft.timeZone !== homeTz;
+                    !draft.isOff && !draft.isAnnualLeave && range.valid && draft.timeZone !== homeTz;
+                  const rowColorStyle = getShiftColorStyle(
+                    draft.color || defaultColorForShift(draft)
+                  );
 
                   return (
                     <div
@@ -1642,9 +2729,31 @@ export const RosterImportModal: React.FC<Props> = ({
                             )}
                             {draft.matchStatus === 'unchanged' && (
                               <span className="rounded-lg bg-slate-200/80 px-2 py-0.5 text-xs font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-400">
-                                Already saved
+                                {draft.matchedExistingSummary
+                                  ? `Already saved (${draft.matchedExistingSummary})`
+                                  : 'Already saved'}
                               </span>
                             )}
+                            {draft.isAnnualLeave ? (
+                              <span
+                                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-xs font-semibold ${
+                                  importedLeaveStatus === 'requested'
+                                    ? 'border-dashed border-amber-500/60 bg-amber-500/15 text-amber-800 dark:text-amber-200'
+                                    : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-800 dark:text-emerald-300'
+                                }`}
+                              >
+                                <span>
+                                  Annual Leave · {importedLeaveStatus === 'requested' ? 'Requested' : 'Approved'}
+                                </span>
+                              </span>
+                            ) : !draft.isOff ? (
+                              <span
+                                className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-0.5 text-xs font-medium ${rowColorStyle.cellBg} ${rowColorStyle.cellBorder} ${rowColorStyle.codeText}`}
+                              >
+                                <span className={`h-2 w-2 rounded-full ${rowColorStyle.dot}`} />
+                                <span>{rowColorStyle.label}</span>
+                              </span>
+                            ) : null}
                             {draft.rawCode && (
                               <span className="rounded-lg bg-slate-200/70 px-2 py-0.5 text-xs font-semibold tabular-nums text-slate-700 dark:bg-slate-800 dark:text-slate-300">
                                 Code: {draft.rawCode}
@@ -1741,8 +2850,33 @@ export const RosterImportModal: React.FC<Props> = ({
                         </label>
                       </div>
 
-                      {/* Off / Away toggles + Type */}
+                      {/* Off / Annual leave / Away toggles */}
                       <div className="mt-2.5 flex flex-wrap items-center gap-4">
+                        <label className="flex min-h-[34px] cursor-pointer items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(draft.isAnnualLeave)}
+                            onChange={(e) =>
+                              updateDraft(draft.draftId, (d) => ({
+                                ...d,
+                                isAnnualLeave: e.target.checked,
+                                isOff: false,
+                                isAwayFromHome: false,
+                                label: e.target.checked
+                                  ? d.label && d.label !== 'Shift'
+                                    ? d.label
+                                    : 'Annual Leave'
+                                  : d.label,
+                                shiftCategory: e.target.checked ? 'off' : 'day',
+                                color: e.target.checked ? 'emerald' : d.color || 'sky',
+                                selected: true,
+                              }))
+                            }
+                            className="h-4 w-4 rounded border-slate-400 accent-emerald-500"
+                          />
+                          <span>Annual leave</span>
+                        </label>
+
                         <label className="flex min-h-[34px] cursor-pointer items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
                           <input
                             type="checkbox"
@@ -1751,6 +2885,7 @@ export const RosterImportModal: React.FC<Props> = ({
                               updateDraft(draft.draftId, (d) => ({
                                 ...d,
                                 isOff: e.target.checked,
+                                isAnnualLeave: e.target.checked ? false : d.isAnnualLeave,
                                 shiftCategory: e.target.checked ? 'off' : 'day',
                                 selected: e.target.checked ? false : true,
                               }))
@@ -1760,7 +2895,7 @@ export const RosterImportModal: React.FC<Props> = ({
                           <span>Day off (skip saving)</span>
                         </label>
 
-                        {!draft.isOff && (
+                        {!draft.isOff && !draft.isAnnualLeave && (
                           <label className="flex min-h-[34px] cursor-pointer items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
                             <input
                               type="checkbox"
@@ -1781,7 +2916,31 @@ export const RosterImportModal: React.FC<Props> = ({
                       </div>
 
                       {/* Dates & Times */}
-                      {!draft.isOff && (
+                      {draft.isAnnualLeave ? (
+                        <div className="mt-2.5 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                          <label className="block">
+                            <span className="mb-1 block text-xs text-slate-500 dark:text-slate-400">
+                              Leave date
+                            </span>
+                            <input
+                              type="date"
+                              value={draft.startDate}
+                              onChange={(e) => {
+                                const nextDate = e.target.value;
+                                updateDraft(draft.draftId, (d) => ({
+                                  ...d,
+                                  startDate: nextDate,
+                                  endDate: nextDate,
+                                }));
+                              }}
+                              className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 text-xs tabular-nums text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-[#0E1729] dark:text-slate-100"
+                            />
+                          </label>
+                          <div className="flex items-end pb-2 text-xs text-emerald-700 dark:text-emerald-300">
+                            Adds to Calendar & Time Off ({parsedLeaveHours ?? knownLeaveDayHours.hours ?? '—'}h)
+                          </div>
+                        </div>
+                      ) : !draft.isOff ? (
                         <div className="mt-2.5 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
                           <label className="block">
                             <span className="mb-1 block text-xs text-slate-500 dark:text-slate-400">
@@ -1876,11 +3035,11 @@ export const RosterImportModal: React.FC<Props> = ({
                             />
                           </label>
                         </div>
-                      )}
+                      ) : null}
 
                       {/* Converted home time preview + category + Teach code action */}
                       <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
-                        {!draft.isOff ? (
+                        {!draft.isOff && !draft.isAnnualLeave ? (
                           <div className="flex flex-wrap items-center gap-2">
                             <select
                               aria-label="Shift type"
@@ -1912,6 +3071,10 @@ export const RosterImportModal: React.FC<Props> = ({
                               </span>
                             )}
                           </div>
+                        ) : draft.isAnnualLeave ? (
+                          <span className="text-xs text-emerald-700 dark:text-emerald-300">
+                            Will sync to Calendar and Time Off.
+                          </span>
                         ) : (
                           <span className="text-xs text-slate-500 dark:text-slate-400">
                             Off days are left open on your calendar.
@@ -1974,16 +3137,35 @@ export const RosterImportModal: React.FC<Props> = ({
                             <label className="flex cursor-pointer items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300">
                               <input
                                 type="checkbox"
+                                checked={teachIsAnnualLeave}
+                                onChange={(e) => {
+                                  setTeachIsAnnualLeave(e.target.checked);
+                                  if (e.target.checked) {
+                                    setTeachIsOff(false);
+                                    setTeachIsAway(false);
+                                    setTeachColor('emerald');
+                                  }
+                                }}
+                                className="h-4 w-4 accent-emerald-500"
+                              />
+                              <span>Annual leave</span>
+                            </label>
+                            <label className="flex cursor-pointer items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300">
+                              <input
+                                type="checkbox"
                                 checked={teachIsOff}
                                 onChange={(e) => {
                                   setTeachIsOff(e.target.checked);
-                                  if (e.target.checked) setTeachIsAway(false);
+                                  if (e.target.checked) {
+                                    setTeachIsAway(false);
+                                    setTeachIsAnnualLeave(false);
+                                  }
                                 }}
                                 className="h-4 w-4 accent-amber-500"
                               />
                               <span>Day off</span>
                             </label>
-                            {!teachIsOff && (
+                            {!teachIsOff && !teachIsAnnualLeave && (
                               <label className="flex cursor-pointer items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300">
                                 <input
                                   type="checkbox"
@@ -1996,7 +3178,7 @@ export const RosterImportModal: React.FC<Props> = ({
                             )}
                           </div>
 
-                          {!teachIsOff && (
+                          {!teachIsOff && !teachIsAnnualLeave && (
                             <div className="grid grid-cols-3 gap-2">
                               <input
                                 type="time"
@@ -2024,6 +3206,27 @@ export const RosterImportModal: React.FC<Props> = ({
                               </select>
                             </div>
                           )}
+
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {SHIFT_COLORS.map((c) => {
+                              const active = teachColor === c.id;
+                              return (
+                                <button
+                                  key={c.id}
+                                  type="button"
+                                  onClick={() => setTeachColor(c.id)}
+                                  className={`flex min-h-[28px] items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition ${
+                                    active
+                                      ? `${c.cellBg} ${c.cellBorder} ${c.codeText} ring-1 ring-current`
+                                      : 'border-slate-200 bg-white text-slate-600 dark:border-slate-700 dark:bg-[#0E1729] dark:text-slate-300'
+                                  }`}
+                                >
+                                  <span className={`h-2 w-2 rounded-full ${c.dot}`} />
+                                  <span>{c.label}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
 
                           {teachError && (
                             <p className="text-xs text-rose-600 dark:text-rose-400">{teachError}</p>
@@ -2150,11 +3353,29 @@ export const RosterImportModal: React.FC<Props> = ({
               !saveError &&
               previewStats.selectedInvalidCount === 0 &&
               previewStats.selectedActionableCount > 0 && (
-                <p className="mb-2 text-xs text-amber-700 dark:text-amber-300">
-                  {previewStats.selectedUncertainCount} selected{' '}
-                  {previewStats.selectedUncertainCount === 1 ? 'row still has' : 'rows still have'}{' '}
-                  a review flag — double-check before confirming.
-                </p>
+                <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
+                  <span>
+                    {previewStats.selectedUncertainCount} selected{' '}
+                    {previewStats.selectedUncertainCount === 1 ? 'item is' : 'items are'} flagged as
+                    uncertain — approve or skip before saving.
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handleApproveAllUncertain}
+                      className="rounded-lg bg-amber-500 px-2.5 py-1 text-xs font-semibold text-slate-950 hover:bg-amber-400"
+                    >
+                      Approve flagged
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleSkipUncertainRows}
+                      className="rounded-lg bg-slate-900/10 px-2.5 py-1 text-xs font-semibold text-slate-900 hover:bg-slate-900/20 dark:bg-white/15 dark:text-white"
+                    >
+                      Skip uncertain
+                    </button>
+                  </div>
+                </div>
               )}
 
             <div className="flex items-center justify-between gap-3">
@@ -2171,7 +3392,9 @@ export const RosterImportModal: React.FC<Props> = ({
                 disabled={
                   savingImport ||
                   previewStats.selectedActionableCount === 0 ||
-                  previewStats.selectedInvalidCount > 0
+                  previewStats.selectedInvalidCount > 0 ||
+                  previewStats.selectedUncertainCount > 0 ||
+                  needsLeaveHoursAnswer
                 }
                 className="flex min-h-[46px] flex-1 items-center justify-center gap-2 rounded-xl bg-amber-500 px-5 text-sm font-semibold text-slate-950 transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
               >
@@ -2184,8 +3407,19 @@ export const RosterImportModal: React.FC<Props> = ({
                   <>
                     <Check className="h-4 w-4" />
                     <span>
-                      Confirm & save {previewStats.selectedActionableCount}{' '}
-                      {previewStats.selectedActionableCount === 1 ? 'shift' : 'shifts'}
+                      {previewStats.selectedShiftCount > 0 && previewStats.selectedNewLeaveCount > 0
+                        ? `Confirm & save ${previewStats.selectedShiftCount} ${
+                            previewStats.selectedShiftCount === 1 ? 'shift' : 'shifts'
+                          } & ${previewStats.selectedNewLeaveCount} leave ${
+                            previewStats.selectedNewLeaveCount === 1 ? 'day' : 'days'
+                          }`
+                        : previewStats.selectedNewLeaveCount > 0
+                          ? `Confirm & save ${previewStats.selectedNewLeaveCount} leave ${
+                              previewStats.selectedNewLeaveCount === 1 ? 'day' : 'days'
+                            }`
+                          : `Confirm & save ${previewStats.selectedActionableCount} ${
+                              previewStats.selectedActionableCount === 1 ? 'shift' : 'shifts'
+                            }`}
                     </span>
                   </>
                 )}

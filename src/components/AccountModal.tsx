@@ -1,11 +1,33 @@
 import React, { useState } from 'react';
-import { Download, Info, Lock, LogOut, ShieldCheck, Sparkles, Trash2, Users, X } from 'lucide-react';
-import type { ThemePreference, UserAccount } from '../types';
+import {
+  Download,
+  Info,
+  LayoutGrid,
+  Lock,
+  LogOut,
+  RotateCcw,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  Users,
+  X,
+} from 'lucide-react';
+import type {
+  CombinedCalendarViewStyle,
+  SevenDayViewStyle,
+  ThemePreference,
+  UserAccount,
+} from '../types';
 import {
   deleteAccountAndAllData,
   exportAllUserData,
   updateUserAccount,
+  updateUserViewPreferences,
 } from '../services/firestoreService';
+import {
+  COMBINED_CALENDAR_VIEW_OPTIONS,
+  SEVEN_DAY_VIEW_OPTIONS,
+} from '../utils/homeLayout';
 import { PWAInstallButton } from './PWAInstallButton';
 import { SharedBadge } from './SharedBadge';
 
@@ -13,6 +35,11 @@ export const APP_VERSION = '2.0';
 
 interface Props {
   account: UserAccount;
+  sevenDayViewStyle: SevenDayViewStyle;
+  combinedCalendarViewStyle: CombinedCalendarViewStyle;
+  onChangeSevenDayViewStyle: (style: SevenDayViewStyle) => void;
+  onChangeCombinedCalendarViewStyle: (style: CombinedCalendarViewStyle) => void;
+  onResetHomeLayout: () => Promise<void> | void;
   onClose: () => void;
   onSignOut: () => void;
   onThemePreferenceChanged: (pref: ThemePreference) => void;
@@ -22,6 +49,11 @@ type SettingsTab = 'general' | 'app_info';
 
 export const AccountModal: React.FC<Props> = ({
   account,
+  sevenDayViewStyle,
+  combinedCalendarViewStyle,
+  onChangeSevenDayViewStyle,
+  onChangeCombinedCalendarViewStyle,
+  onResetHomeLayout,
   onClose,
   onSignOut,
   onThemePreferenceChanged,
@@ -32,9 +64,15 @@ export const AccountModal: React.FC<Props> = ({
   const [themePreference, setThemePreference] = useState<ThemePreference>(
     account.themePreference
   );
+  const [selectedSevenDay, setSelectedSevenDay] =
+    useState<SevenDayViewStyle>(sevenDayViewStyle);
+  const [selectedCombined, setSelectedCombined] =
+    useState<CombinedCalendarViewStyle>(combinedCalendarViewStyle);
 
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [resettingHome, setResettingHome] = useState(false);
+  const [homeResetNotice, setHomeResetNotice] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [deleteStep, setDeleteStep] = useState(false);
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
@@ -54,13 +92,33 @@ export const AccountModal: React.FC<Props> = ({
         defaultHourlyRate: account.defaultHourlyRate,
         overtimeMultiplier: account.overtimeMultiplier,
       });
+      await updateUserViewPreferences(account.uid, {
+        sevenDayViewStyle: selectedSevenDay,
+        combinedCalendarViewStyle: selectedCombined,
+      });
       onThemePreferenceChanged(themePreference);
+      onChangeSevenDayViewStyle(selectedSevenDay);
+      onChangeCombinedCalendarViewStyle(selectedCombined);
       setSavedNotice(true);
       setTimeout(() => setSavedNotice(false), 2000);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to save settings.');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleResetHome = async () => {
+    setResettingHome(true);
+    setErrorMsg(null);
+    try {
+      await onResetHomeLayout();
+      setHomeResetNotice(true);
+      setTimeout(() => setHomeResetNotice(false), 2200);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to reset Home layout.');
+    } finally {
+      setResettingHome(false);
     }
   };
 
@@ -98,6 +156,9 @@ export const AccountModal: React.FC<Props> = ({
       setDeleting(false);
     }
   };
+
+  const activeSevenDayMeta = SEVEN_DAY_VIEW_OPTIONS.find((o) => o.id === selectedSevenDay);
+  const activeCombinedMeta = COMBINED_CALENDAR_VIEW_OPTIONS.find((o) => o.id === selectedCombined);
 
   return (
     <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-sm p-0 sm:p-4">
@@ -200,7 +261,92 @@ export const AccountModal: React.FC<Props> = ({
                 </div>
               </div>
 
-              <div className="flex items-center justify-between gap-3">
+              {/* Per-user Calendar & View Templates (All 7 each) */}
+              <div className="pt-3 border-t border-slate-200/70 dark:border-white/[0.07] space-y-3">
+                <div className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  <LayoutGrid className="w-4 h-4 text-teal-500" />
+                  <span>Compact view templates (saved for your account)</span>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="settings-seven-day-view"
+                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                  >
+                    7-Day View template
+                  </label>
+                  <select
+                    id="settings-seven-day-view"
+                    value={selectedSevenDay}
+                    onChange={(e) => {
+                      const next = e.target.value as SevenDayViewStyle;
+                      setSelectedSevenDay(next);
+                      onChangeSevenDayViewStyle(next);
+                    }}
+                    className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm text-slate-900 dark:text-slate-100"
+                  >
+                    {SEVEN_DAY_VIEW_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.num}. {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  {activeSevenDayMeta && (
+                    <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                      {activeSevenDayMeta.shortDesc}
+                    </p>
+                  )}
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="settings-combined-view"
+                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                  >
+                    Combined Calendar template
+                  </label>
+                  <select
+                    id="settings-combined-view"
+                    value={selectedCombined}
+                    onChange={(e) => {
+                      const next = e.target.value as CombinedCalendarViewStyle;
+                      setSelectedCombined(next);
+                      onChangeCombinedCalendarViewStyle(next);
+                    }}
+                    className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm text-slate-900 dark:text-slate-100"
+                  >
+                    {COMBINED_CALENDAR_VIEW_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.num}. {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  {activeCombinedMeta && (
+                    <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                      {activeCombinedMeta.shortDesc}
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={resettingHome}
+                    onClick={() => void handleResetHome()}
+                    className="min-h-[40px] px-3.5 rounded-xl border border-slate-200 dark:border-white/[0.1] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/[0.05] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>{resettingHome ? 'Resetting...' : 'Reset Home screen tiles'}</span>
+                  </button>
+                  {homeResetNotice && (
+                    <span className="text-xs font-medium text-teal-600 dark:text-teal-400">
+                      Home reset
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-3 pt-1">
                 <span className="text-xs text-amber-600 dark:text-amber-400 font-medium">
                   {savedNotice ? 'Saved' : ''}
                 </span>

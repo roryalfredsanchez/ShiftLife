@@ -4,6 +4,7 @@ import type {
   ManualShift,
   OvertimeLog,
   PartnerShift,
+  RosterCode,
   RotaConfig,
   RotaPattern,
   ShiftColor,
@@ -16,11 +17,14 @@ import {
   generateRotaRange,
   getCalendarDateDstTransition,
   getIsoDateInTimeZone,
+  getWallClockPartsInTimeZone,
   resolveWallClockToUtcMs,
 } from './rotaEngine';
+import { resolveUnifiedShiftColor } from './shiftColors';
 import {
   collectPersonBusyIntervals,
   DEFAULT_AVAILABILITY_BUFFERS,
+  type ScheduleEventInput,
 } from './togetherEngine';
 
 export interface TimelineBlock {
@@ -48,6 +52,7 @@ export interface TimelineBlock {
   paidMinutes: number;
   unpaidBreakMinutes: number;
   dstDeltaMinutes: number;
+  blockKind?: 'shift' | 'overtime' | 'event';
 }
 
 export interface TimelineFreeBand {
@@ -65,6 +70,9 @@ export interface TimelineDayRow {
   date: string;
   isToday: boolean;
   isOff: boolean;
+  baseDayOffKind: 'none' | 'rest' | 'leave';
+  isPartlyUsed: boolean;
+  freeMinutes: number;
   isLeave: boolean;
   leaveLabel: string | null;
   hasClashes: boolean;
@@ -99,6 +107,7 @@ interface RawSpan {
   paidMinutes: number;
   unpaidBreakMinutes: number;
   dstDeltaMinutes: number;
+  blockKind: 'shift' | 'overtime' | 'event';
 }
 
 const MS_PER_MINUTE = 60_000;
@@ -140,7 +149,9 @@ function collectSpansForSchedule(
   rotaPatterns: RotaPattern[] = [],
   fallbackScheduleTz?: string,
   displayTimeZone?: string,
-  overtimeLogs: OvertimeLog[] = []
+  overtimeLogs: OvertimeLog[] = [],
+  rosterCodes: RosterCode[] = [],
+  events: ScheduleEventInput[] = []
 ): RawSpan[] {
   const scheduleTz =
     rotaConfig?.timeZone ||
@@ -182,6 +193,7 @@ function collectSpansForSchedule(
         paidMinutes: sh.paidMinutes,
         unpaidBreakMinutes: sh.unpaidBreakMinutes,
         dstDeltaMinutes: sh.dstDeltaMinutes,
+        blockKind: sh.isOvertime ? 'overtime' : 'shift',
       });
     }
   }
@@ -191,24 +203,35 @@ function collectSpansForSchedule(
     const s = parsePartnerShiftUtc(ps.startAt, scheduleTz);
     const e = parsePartnerShiftUtc(ps.endAt, scheduleTz);
     if (!Number.isNaN(s) && !Number.isNaN(e) && e > s) {
-      const startDate = getIsoDateInTimeZone(s, labelTz);
-      const endDate = getIsoDateInTimeZone(e, labelTz);
+      const dispStart = getIsoDateInTimeZone(s, labelTz);
+      const dispEnd = getIsoDateInTimeZone(e, labelTz);
       const gross = Math.round((e - s) / MS_PER_MINUTE);
+      const isTrip = ps.kind === 'trip' || Boolean(ps.isAwayFromHome);
+      const resolvedColor = resolveUnifiedShiftColor({
+        storedColor: ps.color,
+        code: ps.code,
+        title: ps.title,
+        shiftCategory: ps.shiftCategory,
+        isAwayFromHome: isTrip,
+        shiftTypes,
+        rosterCodes,
+      }).color;
       spans.push({
         id: `ps_${ps.id}`,
         label: ps.title,
-        code: ps.title.slice(0, 3),
-        color: ps.shiftCategory === 'night' ? 'indigo' : 'sky',
+        code: (ps.code || ps.title).slice(0, 4),
+        color: resolvedColor,
         startTime: formatUtcInTzHHMM(s, labelTz),
         endTime: formatUtcInTzHHMM(e, labelTz),
-        startDate,
-        endDate,
-        crossesMidnight: endDate !== startDate,
+        startDate: dispStart,
+        endDate: dispEnd,
+        crossesMidnight: dispEnd !== dispStart,
         startUtcMs: s,
         endUtcMs: e,
         paidMinutes: gross,
         unpaidBreakMinutes: 0,
         dstDeltaMinutes: 0,
+        blockKind: 'shift',
       });
     }
   }
@@ -238,10 +261,47 @@ function collectSpansForSchedule(
         paidMinutes: iv.paidMinutes,
         unpaidBreakMinutes: 0,
         dstDeltaMinutes: iv.dstDeltaMinutes,
+        blockKind: 'overtime',
       });
     } catch {
       // Ignore malformed overtime times
     }
+  }
+
+  for (const ev of events) {
+    if (ev.completed || !ev.startAt) continue;
+    const s = parsePartnerShiftUtc(ev.startAt, scheduleTz);
+    if (Number.isNaN(s)) continue;
+    let e = ev.endAt ? parsePartnerShiftUtc(ev.endAt, scheduleTz) : Number.NaN;
+    if (Number.isNaN(e) || e <= s) {
+      if (ev.kind === 'reminder') {
+        const p = getWallClockPartsInTimeZone(s, scheduleTz);
+        if (p.hour === 0 && p.minute === 0) continue;
+        e = s + 30 * MS_PER_MINUTE;
+      } else {
+        e = s + 60 * MS_PER_MINUTE;
+      }
+    }
+    const dispStart = getIsoDateInTimeZone(s, labelTz);
+    const dispEnd = getIsoDateInTimeZone(e, labelTz);
+    const gross = Math.round((e - s) / MS_PER_MINUTE);
+    spans.push({
+      id: `ev_${ev.id}`,
+      label: ev.title || 'Plan',
+      code: ev.kind === 'date_plan' ? 'PLAN' : 'EVT',
+      color: ev.kind === 'date_plan' ? 'teal' : 'amber',
+      startTime: formatUtcInTzHHMM(s, labelTz),
+      endTime: formatUtcInTzHHMM(e, labelTz),
+      startDate: dispStart,
+      endDate: dispEnd,
+      crossesMidnight: dispEnd !== dispStart,
+      startUtcMs: s,
+      endUtcMs: e,
+      paidMinutes: gross,
+      unpaidBreakMinutes: 0,
+      dstDeltaMinutes: 0,
+      blockKind: 'event',
+    });
   }
 
   return spans;
@@ -286,6 +346,7 @@ function clipSpansToDay(
       paidMinutes: sp.paidMinutes,
       unpaidBreakMinutes: sp.unpaidBreakMinutes,
       dstDeltaMinutes: sp.dstDeltaMinutes,
+      blockKind: sp.blockKind,
     });
   }
 
@@ -321,10 +382,12 @@ export function buildSevenDayTimeline(params: {
   myRotaConfig: RotaConfig | null;
   myRotaPatterns?: RotaPattern[];
   myShiftTypes: ShiftType[];
+  myRosterCodes?: RosterCode[];
   myDayOverrides: DayOverride[];
   myManualShifts: ManualShift[];
   myPartnerShifts: PartnerShift[];
   myOvertimeLogs?: OvertimeLog[];
+  myEvents?: ScheduleEventInput[];
   highlightShift: { date: string; startUtcMs: number; endUtcMs: number } | null;
   hasPartner: boolean;
   partnerTimeZone?: string;
@@ -333,6 +396,7 @@ export function buildSevenDayTimeline(params: {
   partnerShiftTypes: ShiftType[];
   partnerManualShifts: ManualShift[];
   partnerShifts: PartnerShift[];
+  partnerEvents?: ScheduleEventInput[];
   myBuffers?: AvailabilityBuffers;
   partnerBuffers?: AvailabilityBuffers;
 }): TimelineDayRow[] {
@@ -367,7 +431,9 @@ export function buildSevenDayTimeline(params: {
     myPatterns,
     tz,
     tz,
-    params.myOvertimeLogs ?? []
+    params.myOvertimeLogs ?? [],
+    params.myRosterCodes ?? [],
+    params.myEvents ?? []
   );
 
   const partnerSpans = params.hasPartner
@@ -380,13 +446,38 @@ export function buildSevenDayTimeline(params: {
         params.partnerShifts,
         partnerPatterns,
         partnerTz,
-        tz
+        tz,
+        [],
+        [],
+        params.partnerEvents ?? []
       )
     : [];
 
   const highlightKey = params.highlightShift
     ? `${params.highlightShift.date}_${params.highlightShift.startUtcMs}_${params.highlightShift.endUtcMs}`
     : null;
+
+  const myBusyMerged = params.myBuffers
+    ? mergeBusyIntervals(
+        collectPersonBusyIntervals(
+          {
+            rotaConfig: params.myRotaConfig,
+            rotaPatterns: myPatterns,
+            shiftTypes: params.myShiftTypes,
+            rosterCodes: params.myRosterCodes,
+            dayOverrides: params.myDayOverrides,
+            manualShifts: params.myManualShifts,
+            partnerShifts: params.myPartnerShifts,
+            overtimeLogs: params.myOvertimeLogs,
+            events: params.myEvents,
+            buffers: params.myBuffers,
+            homeTimeZone: tz,
+          },
+          todayIso,
+          7
+        )
+      )
+    : mergeBusyIntervals(mySpans.map((s) => ({ start: s.startUtcMs, end: s.endUtcMs })));
 
   const combinedBusy = params.hasPartner
     ? params.myBuffers || params.partnerBuffers
@@ -396,10 +487,12 @@ export function buildSevenDayTimeline(params: {
               rotaConfig: params.myRotaConfig,
               rotaPatterns: myPatterns,
               shiftTypes: params.myShiftTypes,
+              rosterCodes: params.myRosterCodes,
               dayOverrides: params.myDayOverrides,
               manualShifts: params.myManualShifts,
               partnerShifts: params.myPartnerShifts,
               overtimeLogs: params.myOvertimeLogs,
+              events: params.myEvents,
               buffers: params.myBuffers ?? DEFAULT_AVAILABILITY_BUFFERS,
               homeTimeZone: tz,
             },
@@ -413,6 +506,7 @@ export function buildSevenDayTimeline(params: {
               shiftTypes: params.partnerShiftTypes,
               manualShifts: params.partnerManualShifts,
               partnerShifts: params.partnerShifts,
+              events: params.partnerEvents,
               buffers: params.partnerBuffers ?? DEFAULT_AVAILABILITY_BUFFERS,
               homeTimeZone: partnerTz,
             },
@@ -435,6 +529,31 @@ export function buildSevenDayTimeline(params: {
     const partnerBlocks = params.hasPartner
       ? clipSpansToDay(partnerSpans, dayStartMs, dayEndMs, null)
       : [];
+
+    // Compute waking free minutes (07:00–23:00) for the user on this day
+    const wakeFreeStart = resolveWallClockToUtcMs(day.date, '07:00', tz, true);
+    const wakeFreeEnd = resolveWallClockToUtcMs(day.date, '23:00', tz, true);
+    const myWakeBusy = myBusyMerged
+      .filter((b) => b.end > wakeFreeStart && b.start < wakeFreeEnd)
+      .map((b) => ({
+        start: Math.max(b.start, wakeFreeStart),
+        end: Math.min(b.end, wakeFreeEnd),
+      }));
+    let freeCursor = wakeFreeStart;
+    let freeMinutes = 0;
+    for (const b of myWakeBusy) {
+      if (b.start > freeCursor) {
+        freeMinutes += Math.round((b.start - freeCursor) / MS_PER_MINUTE);
+      }
+      freeCursor = Math.max(freeCursor, b.end);
+    }
+    if (freeCursor < wakeFreeEnd) {
+      freeMinutes += Math.round((wakeFreeEnd - freeCursor) / MS_PER_MINUTE);
+    }
+
+    const baseDayOffKind: 'none' | 'rest' | 'leave' =
+      day.baseDayOffKind ?? (day.isLeave ? 'leave' : day.isOff ? 'rest' : 'none');
+    const isPartlyUsed = baseDayOffKind !== 'none' && myBlocks.length > 0;
 
     const mutualFreeBands: TimelineFreeBand[] = [];
     if (params.hasPartner) {
@@ -484,6 +603,9 @@ export function buildSevenDayTimeline(params: {
       date: day.date,
       isToday,
       isOff: day.isOff && myBlocks.length === 0,
+      baseDayOffKind,
+      isPartlyUsed,
+      freeMinutes,
       isLeave: day.isLeave,
       leaveLabel: day.isLeave ? day.label : null,
       hasClashes: day.hasClashes,

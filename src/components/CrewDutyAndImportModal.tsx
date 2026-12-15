@@ -10,7 +10,7 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
-import { auth } from '../firebase';
+import { auth, formatUserFriendlyError } from '../firebase';
 import type { PartnerShift, ShiftCategory, ShiftKind } from '../types';
 import {
   importIcsShiftsBatch,
@@ -169,7 +169,7 @@ export const CrewDutyAndImportModal: React.FC<Props> = ({
       onSaved?.(editingShift ? 'Duty updated.' : 'Duty saved in UTC.');
       onClose();
     } catch (err) {
-      setManualError(err instanceof Error ? err.message : 'Could not save entry.');
+      setManualError(formatUserFriendlyError(err, 'Could not save entry.'));
     } finally {
       setSavingManual(false);
     }
@@ -321,7 +321,7 @@ export const CrewDutyAndImportModal: React.FC<Props> = ({
       onSaved?.(summaryText);
       onClose();
     } catch (err) {
-      setIcsError(err instanceof Error ? err.message : 'Could not save imported entries.');
+      setIcsError(formatUserFriendlyError(err, 'Could not save imported entries.'));
     } finally {
       setSavingIcs(false);
     }
@@ -439,8 +439,8 @@ export const CrewDutyAndImportModal: React.FC<Props> = ({
               </div>
 
               {/* Departure */}
-              <div className="grid grid-cols-2 gap-3">
-                <div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="min-w-0">
                   <label
                     htmlFor="crew-depart-date"
                     className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5"
@@ -455,10 +455,10 @@ export const CrewDutyAndImportModal: React.FC<Props> = ({
                       setDepartDate(e.target.value);
                       if (returnDate < e.target.value) setReturnDate(e.target.value);
                     }}
-                    className="w-full min-h-[44px] px-3 rounded-xl bg-white dark:bg-[#131F36] border border-slate-900/10 dark:border-white/10 text-sm tabular-nums text-[#0F172A] dark:text-[#F1F4F8]"
+                    className="w-full min-w-0 max-w-full min-h-[44px] px-3 rounded-xl bg-white dark:bg-[#131F36] border border-slate-900/10 dark:border-white/10 text-sm tabular-nums text-[#0F172A] dark:text-[#F1F4F8]"
                   />
                 </div>
-                <div>
+                <div className="min-w-0">
                   <label
                     htmlFor="crew-depart-time"
                     className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5"
@@ -470,14 +470,14 @@ export const CrewDutyAndImportModal: React.FC<Props> = ({
                     type="time"
                     value={departTime}
                     onChange={(e) => setDepartTime(e.target.value)}
-                    className="w-full min-h-[44px] px-3 rounded-xl bg-white dark:bg-[#131F36] border border-slate-900/10 dark:border-white/10 text-sm tabular-nums text-[#0F172A] dark:text-[#F1F4F8]"
+                    className="w-full min-w-0 max-w-full min-h-[44px] px-3 rounded-xl bg-white dark:bg-[#131F36] border border-slate-900/10 dark:border-white/10 text-sm tabular-nums text-[#0F172A] dark:text-[#F1F4F8]"
                   />
                 </div>
               </div>
 
               {/* Return */}
-              <div className="grid grid-cols-2 gap-3">
-                <div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="min-w-0">
                   <label
                     htmlFor="crew-return-date"
                     className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5"
@@ -490,10 +490,10 @@ export const CrewDutyAndImportModal: React.FC<Props> = ({
                     value={returnDate}
                     min={departDate}
                     onChange={(e) => setReturnDate(e.target.value)}
-                    className="w-full min-h-[44px] px-3 rounded-xl bg-white dark:bg-[#131F36] border border-slate-900/10 dark:border-white/10 text-sm tabular-nums text-[#0F172A] dark:text-[#F1F4F8]"
+                    className="w-full min-w-0 max-w-full min-h-[44px] px-3 rounded-xl bg-white dark:bg-[#131F36] border border-slate-900/10 dark:border-white/10 text-sm tabular-nums text-[#0F172A] dark:text-[#F1F4F8]"
                   />
                 </div>
-                <div>
+                <div className="min-w-0">
                   <label
                     htmlFor="crew-return-time"
                     className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5"
@@ -505,7 +505,7 @@ export const CrewDutyAndImportModal: React.FC<Props> = ({
                     type="time"
                     value={returnTime}
                     onChange={(e) => setReturnTime(e.target.value)}
-                    className="w-full min-h-[44px] px-3 rounded-xl bg-white dark:bg-[#131F36] border border-slate-900/10 dark:border-white/10 text-sm tabular-nums text-[#0F172A] dark:text-[#F1F4F8]"
+                    className="w-full min-w-0 max-w-full min-h-[44px] px-3 rounded-xl bg-white dark:bg-[#131F36] border border-slate-900/10 dark:border-white/10 text-sm tabular-nums text-[#0F172A] dark:text-[#F1F4F8]"
                   />
                 </div>
               </div>

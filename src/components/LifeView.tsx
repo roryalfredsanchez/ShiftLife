@@ -1,6 +1,5 @@
 import React, { useMemo, useState } from 'react';
 import {
-  Bell,
   CheckCircle2,
   Circle,
   Flame,
@@ -21,7 +20,6 @@ import type {
   LifeProject,
   LifeTask,
   Partnership,
-  PrivateEvent,
   PrivateShoppingItem,
   ProjectStatus,
   ShoppingItem,
@@ -30,13 +28,11 @@ import type {
 } from '../types';
 import {
   clearCheckedPrivateShoppingItems,
-  createEventOrReminder,
   createGoal,
   createHabit,
   createLifeProject,
   createLifeTask,
   createPrivateShoppingItem,
-  deleteEventOrReminder,
   deleteGoal,
   deleteHabit,
   deleteLifeProject,
@@ -44,7 +40,6 @@ import {
   deletePrivateShoppingItem,
   deleteShoppingItem,
   shareShoppingItemWithPartner,
-  toggleEventCompleted,
   toggleHabitForDate,
   toggleLifeTask,
   togglePrivateShoppingItem,
@@ -59,9 +54,7 @@ import {
   addDays,
   getIsoDateInTimeZone,
   parseIsoDate,
-  resolveWallClockToUtcMs,
 } from '../utils/rotaEngine';
-import { formatUtcInHomeDateTime, parseUtcOrLocalTimestamp } from '../utils/togetherEngine';
 import { decodeChecklistItem, encodeChecklistItem } from '../utils/moneyEngine';
 
 interface LifeViewProps {
@@ -73,14 +66,13 @@ interface LifeViewProps {
   goals: Goal[];
   privateShoppingItems: PrivateShoppingItem[];
   sharedShoppingItems: ShoppingItem[];
-  privateEvents: PrivateEvent[];
   projects: LifeProject[];
   partnership: Partnership | null;
   partnerDisplayName: string;
   onToast: (message: string) => void;
 }
 
-type LifeSubTab = 'tasks' | 'habits' | 'goals' | 'shopping' | 'reminders' | 'projects';
+type LifeSubTab = 'tasks' | 'habits' | 'goals' | 'shopping' | 'projects';
 
 const PRIORITY_LABELS: Record<TaskPriority, string> = {
   high: 'High priority',
@@ -114,7 +106,6 @@ export const LifeView: React.FC<LifeViewProps> = ({
   goals,
   privateShoppingItems,
   sharedShoppingItems,
-  privateEvents,
   projects,
   partnership,
   partnerDisplayName,
@@ -155,14 +146,6 @@ export const LifeView: React.FC<LifeViewProps> = ({
   const [shopCategory, setShopCategory] = useState<GroceryCategory>('produce');
   const [savingShop, setSavingShop] = useState(false);
 
-  // Reminders state (backed by strictly private users/{uid}/privateEvents)
-  const [remTitle, setRemTitle] = useState('');
-  const [remDate, setRemDate] = useState(todayIso);
-  const [remTime, setRemTime] = useState('09:00');
-  const [remLocation, setRemLocation] = useState('');
-  const [remNotes, setRemNotes] = useState('');
-  const [savingRem, setSavingRem] = useState(false);
-
   // Projects state
   const [projTitle, setProjTitle] = useState('');
   const [projStatus, setProjStatus] = useState<ProjectStatus>('active');
@@ -194,11 +177,6 @@ export const LifeView: React.FC<LifeViewProps> = ({
     () => projects.filter((p) => p.status === 'active').length,
     [projects]
   );
-  const openRemindersCount = useMemo(
-    () => privateEvents.filter((e) => !e.completed).length,
-    [privateEvents]
-  );
-
   // Shopping list names discovered from private items + defaults
   const availableListNames = useMemo(() => {
     const set = new Set<string>(['Groceries', 'Pharmacy', 'Household']);
@@ -232,18 +210,6 @@ export const LifeView: React.FC<LifeViewProps> = ({
         return (a.dueDate || '9999-99-99').localeCompare(b.dueDate || '9999-99-99');
       });
   }, [tasks, taskFilter]);
-
-  const sortedReminders = useMemo(
-    () =>
-      [...privateEvents].sort((a, b) => {
-        if (a.completed !== b.completed) return Number(a.completed) - Number(b.completed);
-        const ta = parseUtcOrLocalTimestamp(a.startAt, homeTimeZone);
-        const tb = parseUtcOrLocalTimestamp(b.startAt, homeTimeZone);
-        if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
-        return a.startAt.localeCompare(b.startAt);
-      }),
-    [privateEvents, homeTimeZone]
-  );
 
   const runSafely = async (action: () => Promise<void>, fallbackMessage: string) => {
     try {
@@ -371,38 +337,6 @@ export const LifeView: React.FC<LifeViewProps> = ({
     }
   };
 
-  const handleAddReminder = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!remTitle.trim()) return;
-    setSavingRem(true);
-    try {
-      const utcMs = resolveWallClockToUtcMs(
-        remDate || todayIso,
-        remTime || '09:00',
-        homeTimeZone,
-        true
-      );
-      const startIso = new Date(utcMs).toISOString();
-      await createEventOrReminder(uid, {
-        title: remTitle.trim(),
-        kind: 'reminder',
-        startAt: startIso,
-        endAt: '',
-        location: remLocation.trim(),
-        note: remNotes.trim(),
-        isShared: false, // Private by default
-      });
-      setRemTitle('');
-      setRemLocation('');
-      setRemNotes('');
-      onToast('Private reminder saved.');
-    } catch {
-      onToast('Could not save reminder. Please try again.');
-    } finally {
-      setSavingRem(false);
-    }
-  };
-
   const handleAddProject = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!projTitle.trim()) return;
@@ -504,10 +438,10 @@ export const LifeView: React.FC<LifeViewProps> = ({
         </div>
       </section>
 
-      {/* 6 Sub-Tabs (scrollable on narrow iPhones, grid on desktop) */}
+      {/* 5 Sub-Tabs (scrollable on narrow iPhones, grid on desktop) */}
       <nav
         aria-label="My Life sections"
-        className="flex sm:grid sm:grid-cols-6 gap-1.5 overflow-x-auto p-1.5 rounded-2xl bg-white/80 dark:bg-[#0f1729]/80 border border-slate-200/80 dark:border-slate-800/80"
+        className="flex sm:grid sm:grid-cols-5 gap-1.5 overflow-x-auto p-1.5 rounded-2xl bg-white/80 dark:bg-[#0f1729]/80 border border-slate-200/80 dark:border-slate-800/80"
       >
         {(
           [
@@ -515,7 +449,6 @@ export const LifeView: React.FC<LifeViewProps> = ({
             { id: 'habits', label: 'Habits', icon: Flame },
             { id: 'goals', label: 'Goals', icon: Target },
             { id: 'shopping', label: 'Shopping', icon: ShoppingBasket },
-            { id: 'reminders', label: `Reminders (${openRemindersCount})`, icon: Bell },
             { id: 'projects', label: 'Projects', icon: FolderKanban },
           ] as const
         ).map((tab) => {
@@ -1228,151 +1161,7 @@ export const LifeView: React.FC<LifeViewProps> = ({
         </div>
       )}
 
-      {/* TAB 5: REMINDERS (PRIVATE BY DEFAULT) */}
-      {activeTab === 'reminders' && (
-        <div className="space-y-5">
-          <form onSubmit={handleAddReminder} className={`${cardClass} p-5 space-y-3.5`}>
-            <div className="flex items-center justify-between">
-              <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-                Add private reminder
-              </h2>
-              <span className="inline-flex items-center gap-1 text-xs text-slate-500 dark:text-slate-400">
-                <Lock className="w-3.5 h-3.5" /> Private
-              </span>
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <input
-                type="text"
-                value={remTitle}
-                onChange={(e) => setRemTitle(e.target.value)}
-                placeholder="Reminder (e.g. Renew car MOT, GP call)"
-                maxLength={120}
-                className={inputClass}
-                required
-              />
-              <input
-                type="date"
-                value={remDate}
-                onChange={(e) => setRemDate(e.target.value)}
-                className={`${inputClass} tabular-nums`}
-                required
-              />
-              <input
-                type="time"
-                value={remTime}
-                onChange={(e) => setRemTime(e.target.value)}
-                className={`${inputClass} tabular-nums`}
-                required
-              />
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <input
-                type="text"
-                value={remLocation}
-                onChange={(e) => setRemLocation(e.target.value)}
-                placeholder="Location (optional)"
-                maxLength={100}
-                className={inputClass}
-              />
-              <input
-                type="text"
-                value={remNotes}
-                onChange={(e) => setRemNotes(e.target.value)}
-                placeholder="Notes (optional)"
-                maxLength={600}
-                className={inputClass}
-              />
-              <button
-                type="submit"
-                disabled={savingRem}
-                className="tap-press min-h-[44px] px-4 rounded-xl bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-slate-950 font-semibold text-sm inline-flex items-center justify-center gap-2"
-              >
-                <Plus className="w-4 h-4" />
-                <span>{savingRem ? 'Saving...' : 'Save reminder'}</span>
-              </button>
-            </div>
-          </form>
-
-          <div className={`${cardClass} p-5`}>
-            <h3 className="text-base font-semibold text-slate-900 dark:text-white mb-3">
-              Your private reminders
-            </h3>
-            {sortedReminders.length === 0 ? (
-              <p className="text-sm text-slate-500 dark:text-slate-400 py-3">
-                No private reminders yet. Shared partner reminders stay in Together.
-              </p>
-            ) : (
-              <div className="divide-y divide-slate-200/70 dark:divide-slate-800/70">
-                {sortedReminders.map((rem) => {
-                  const parsedMs = parseUtcOrLocalTimestamp(rem.startAt, homeTimeZone);
-                  const formattedWhen = Number.isFinite(parsedMs)
-                    ? formatUtcInHomeDateTime(parsedMs, homeTimeZone)
-                    : rem.startAt;
-                  return (
-                    <div key={rem.id} className="py-3 flex items-start justify-between gap-3">
-                      <div className="flex items-start gap-2.5 min-w-0">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            runSafely(
-                              () => toggleEventCompleted(uid, rem.id, false, !rem.completed),
-                              'Could not update reminder.'
-                            )
-                          }
-                          className="tap-press min-w-[40px] min-h-[40px] -ml-1.5 flex items-center justify-center rounded-xl text-slate-400 hover:text-teal-500"
-                          aria-label={rem.completed ? `Reopen ${rem.title}` : `Complete ${rem.title}`}
-                        >
-                          {rem.completed ? (
-                            <CheckCircle2 className="w-5 h-5 text-teal-500" />
-                          ) : (
-                            <Circle className="w-5 h-5" />
-                          )}
-                        </button>
-                        <div className="min-w-0 pt-1.5">
-                          <div
-                            className={`text-sm font-medium ${
-                              rem.completed
-                                ? 'line-through text-slate-400 dark:text-slate-500'
-                                : 'text-slate-900 dark:text-slate-100'
-                            }`}
-                          >
-                            {rem.title}
-                          </div>
-                          <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums mt-0.5">
-                            {formattedWhen}
-                            {rem.location ? ` · ${rem.location}` : ''}
-                            {' · Private'}
-                          </div>
-                          {rem.notes && (
-                            <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                              {rem.notes}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          runSafely(
-                            () => deleteEventOrReminder(uid, rem.id, false),
-                            'Could not delete reminder.'
-                          )
-                        }
-                        className="tap-press min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-slate-400 hover:text-rose-500 shrink-0"
-                        aria-label={`Delete reminder ${rem.title}`}
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* TAB 6: PROJECTS */}
+      {/* TAB 5: PROJECTS */}
       {activeTab === 'projects' && (
         <div className="space-y-5">
           <form onSubmit={handleAddProject} className={`${cardClass} p-5 space-y-3.5`}>

@@ -252,7 +252,7 @@ export const QuickAddIrregularModal: React.FC<Props> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-sm p-0 sm:p-4">
-      <div className="w-full max-w-2xl max-h-[94vh] overflow-y-auto rounded-t-3xl sm:rounded-3xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#111726] p-5 sm:p-6 space-y-5">
+      <div className="w-full max-w-2xl max-h-[92dvh] overflow-y-auto overflow-x-hidden rounded-t-3xl sm:rounded-3xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#111726] p-4 sm:p-6 pb-[max(1.25rem,env(safe-area-inset-bottom))] space-y-5">
         {/* Header */}
         <div className="flex items-start justify-between gap-3 pb-4 border-b border-slate-200/70 dark:border-white/[0.07]">
           <div>
@@ -274,11 +274,11 @@ export const QuickAddIrregularModal: React.FC<Props> = ({
         </div>
 
         {/* Mode Switcher */}
-        <div className="grid grid-cols-2 gap-2">
+        <div className="grid grid-cols-1 min-[360px]:grid-cols-2 gap-2">
           <button
             type="button"
             onClick={() => setMode('multi_date')}
-            className={`min-h-[44px] px-3 rounded-2xl text-xs sm:text-sm font-semibold border inline-flex items-center justify-center gap-2 cursor-pointer transition-colors ${
+            className={`min-h-[44px] px-3 py-2 rounded-2xl text-xs sm:text-sm font-semibold border inline-flex items-center justify-center gap-2 text-center leading-snug cursor-pointer transition-colors ${
               mode === 'multi_date'
                 ? 'bg-amber-500 text-slate-950 border-transparent'
                 : 'border-slate-200 dark:border-white/[0.1] text-slate-600 dark:text-slate-300'
@@ -290,7 +290,7 @@ export const QuickAddIrregularModal: React.FC<Props> = ({
           <button
             type="button"
             onClick={() => setMode('irregular_list')}
-            className={`min-h-[44px] px-3 rounded-2xl text-xs sm:text-sm font-semibold border inline-flex items-center justify-center gap-2 cursor-pointer transition-colors ${
+            className={`min-h-[44px] px-3 py-2 rounded-2xl text-xs sm:text-sm font-semibold border inline-flex items-center justify-center gap-2 text-center leading-snug cursor-pointer transition-colors ${
               mode === 'irregular_list'
                 ? 'bg-amber-500 text-slate-950 border-transparent'
                 : 'border-slate-200 dark:border-white/[0.1] text-slate-600 dark:text-slate-300'
@@ -330,64 +330,84 @@ export const QuickAddIrregularModal: React.FC<Props> = ({
                 </div>
               )}
 
-              <div className="grid grid-cols-3 gap-3">
-                <div className="col-span-2">
-                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="min-w-0 sm:col-span-2">
+                  <label
+                    htmlFor="qa-shift-label"
+                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5"
+                  >
                     Shift label
                   </label>
                   <input
+                    id="qa-shift-label"
                     required
                     maxLength={60}
                     value={title}
                     onChange={(e) => setTitle(e.target.value)}
                     placeholder="e.g. Day shift, Evening cover"
-                    className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm text-slate-900 dark:text-slate-100"
+                    className="w-full min-w-0 max-w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm text-slate-900 dark:text-slate-100"
                   />
                 </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                <div className="min-w-0">
+                  <label
+                    htmlFor="qa-shift-code"
+                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5"
+                  >
                     Short code
                   </label>
                   <input
+                    id="qa-shift-code"
                     maxLength={6}
                     value={code}
                     onChange={(e) => setCode(e.target.value.toUpperCase())}
                     placeholder="SHF"
-                    className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm font-mono-tabular uppercase text-slate-900 dark:text-slate-100"
+                    className="w-full min-w-0 max-w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm font-mono-tabular uppercase text-slate-900 dark:text-slate-100"
                   />
                 </div>
               </div>
 
-              <div className="grid grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                    Start
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="min-w-0">
+                  <label
+                    htmlFor="qa-shift-start"
+                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5"
+                  >
+                    Start time
                   </label>
                   <input
+                    id="qa-shift-start"
                     type="time"
                     required
                     value={startTime}
                     onChange={(e) => setStartTime(e.target.value)}
-                    className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-2.5 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
+                    className="w-full min-w-0 max-w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
                   />
                 </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                    End
+                <div className="min-w-0">
+                  <label
+                    htmlFor="qa-shift-end"
+                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5"
+                  >
+                    End time
                   </label>
                   <input
+                    id="qa-shift-end"
                     type="time"
                     required
                     value={endTime}
                     onChange={(e) => setEndTime(e.target.value)}
-                    className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-2.5 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
+                    className="w-full min-w-0 max-w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
                   />
                 </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                    Unpaid break (m)
+                <div className="min-w-0">
+                  <label
+                    htmlFor="qa-shift-break"
+                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5"
+                  >
+                    Unpaid break (mins)
                   </label>
                   <input
+                    id="qa-shift-break"
                     type="number"
                     min={0}
                     max={240}
@@ -395,37 +415,42 @@ export const QuickAddIrregularModal: React.FC<Props> = ({
                     onChange={(e) =>
                       setBreakMins(Math.max(0, Math.min(240, Number(e.target.value) || 0)))
                     }
-                    className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-2.5 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
+                    className="w-full min-w-0 max-w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
                   />
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300 font-mono-tabular">
-                <span className="inline-flex items-center gap-1.5">
-                  <Clock className="w-3.5 h-3.5 text-amber-500" />
-                  {formatMinutesAsHours(multiMetrics.paidMinutes)} paid
-                  {multiMetrics.crossesMidnight && (
-                    <span className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 font-sans font-semibold ml-1">
-                      <Moon className="w-3 h-3" />
-                      Overnight (+1 day)
-                    </span>
-                  )}
-                </span>
+              <div className="space-y-2.5 text-xs text-slate-600 dark:text-slate-300">
+                <div className="flex flex-wrap items-center justify-between gap-2 font-mono-tabular">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Clock className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                    {formatMinutesAsHours(multiMetrics.paidMinutes)} paid
+                    {multiMetrics.crossesMidnight && (
+                      <span className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 font-sans font-semibold ml-1">
+                        <Moon className="w-3 h-3" />
+                        Overnight (+1 day)
+                      </span>
+                    )}
+                  </span>
+                  <span className="font-sans text-slate-500 dark:text-slate-400">
+                    Colour: <strong className="text-slate-800 dark:text-slate-100">{getShiftColorStyle(color).label}</strong>
+                  </span>
+                </div>
 
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-2">
                   {SHIFT_COLORS.map((c) => (
                     <button
                       key={c.id}
                       type="button"
                       onClick={() => setColor(c.id)}
                       aria-label={c.label}
-                      className={`w-6 h-6 rounded-lg flex items-center justify-center cursor-pointer ${c.swatch} ${
+                      className={`min-w-[36px] min-h-[36px] rounded-xl flex items-center justify-center cursor-pointer ${c.swatch} ${
                         color === c.id
-                          ? 'ring-2 ring-offset-1 ring-slate-900 dark:ring-white ring-offset-white dark:ring-offset-[#111726]'
+                          ? 'ring-2 ring-offset-2 ring-slate-900 dark:ring-white ring-offset-white dark:ring-offset-[#111726]'
                           : 'opacity-75 hover:opacity-100'
                       }`}
                     >
-                      {color === c.id && <Check className="w-3.5 h-3.5 text-white" />}
+                      {color === c.id && <Check className="w-4 h-4 text-white" />}
                     </button>
                   ))}
                 </div>
@@ -566,58 +591,85 @@ export const QuickAddIrregularModal: React.FC<Props> = ({
                         </div>
                       </div>
 
-                      <div className="grid grid-cols-2 sm:grid-cols-12 gap-2">
-                        <input
-                          type="date"
-                          required
-                          value={row.date}
-                          onChange={(e) => handleUpdateRow(row.key, { date: e.target.value })}
-                          className="sm:col-span-4 min-h-[42px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#111726] px-2.5 text-xs font-mono-tabular text-slate-900 dark:text-slate-100"
-                        />
-                        <input
-                          required
-                          maxLength={60}
-                          value={row.title}
-                          onChange={(e) =>
-                            handleUpdateRow(row.key, {
-                              title: e.target.value,
-                              code: e.target.value.slice(0, 3).toUpperCase(),
-                            })
-                          }
-                          placeholder="Shift label"
-                          className="sm:col-span-3 min-h-[42px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#111726] px-2.5 text-xs text-slate-900 dark:text-slate-100"
-                        />
-                        <input
-                          type="time"
-                          required
-                          value={row.startTime}
-                          onChange={(e) => handleUpdateRow(row.key, { startTime: e.target.value })}
-                          className="sm:col-span-2 min-h-[42px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#111726] px-2 text-xs font-mono-tabular text-slate-900 dark:text-slate-100"
-                        />
-                        <input
-                          type="time"
-                          required
-                          value={row.endTime}
-                          onChange={(e) => handleUpdateRow(row.key, { endTime: e.target.value })}
-                          className="sm:col-span-2 min-h-[42px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#111726] px-2 text-xs font-mono-tabular text-slate-900 dark:text-slate-100"
-                        />
-                        <input
-                          type="number"
-                          min={0}
-                          max={240}
-                          value={row.unpaidBreakMinutes}
-                          onChange={(e) =>
-                            handleUpdateRow(row.key, {
-                              unpaidBreakMinutes: Math.max(
-                                0,
-                                Math.min(240, Number(e.target.value) || 0)
-                              ),
-                            })
-                          }
-                          title="Unpaid break (minutes)"
-                          aria-label="Break minutes"
-                          className="col-span-2 sm:col-span-1 min-h-[42px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#111726] px-2 text-xs font-mono-tabular text-slate-900 dark:text-slate-100"
-                        />
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div className="min-w-0">
+                          <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                            Date
+                          </label>
+                          <input
+                            type="date"
+                            required
+                            value={row.date}
+                            onChange={(e) => handleUpdateRow(row.key, { date: e.target.value })}
+                            className="w-full min-w-0 max-w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#111726] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
+                          />
+                        </div>
+                        <div className="min-w-0">
+                          <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                            Shift label
+                          </label>
+                          <input
+                            required
+                            maxLength={60}
+                            value={row.title}
+                            onChange={(e) =>
+                              handleUpdateRow(row.key, {
+                                title: e.target.value,
+                                code: e.target.value.slice(0, 3).toUpperCase(),
+                              })
+                            }
+                            placeholder="Shift label"
+                            className="w-full min-w-0 max-w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#111726] px-3 text-sm text-slate-900 dark:text-slate-100"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div className="min-w-0">
+                          <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                            Start time
+                          </label>
+                          <input
+                            type="time"
+                            required
+                            value={row.startTime}
+                            onChange={(e) => handleUpdateRow(row.key, { startTime: e.target.value })}
+                            className="w-full min-w-0 max-w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#111726] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
+                          />
+                        </div>
+                        <div className="min-w-0">
+                          <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                            End time
+                          </label>
+                          <input
+                            type="time"
+                            required
+                            value={row.endTime}
+                            onChange={(e) => handleUpdateRow(row.key, { endTime: e.target.value })}
+                            className="w-full min-w-0 max-w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#111726] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
+                          />
+                        </div>
+                        <div className="min-w-0">
+                          <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                            Unpaid break (mins)
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={240}
+                            value={row.unpaidBreakMinutes}
+                            onChange={(e) =>
+                              handleUpdateRow(row.key, {
+                                unpaidBreakMinutes: Math.max(
+                                  0,
+                                  Math.min(240, Number(e.target.value) || 0)
+                                ),
+                              })
+                            }
+                            aria-label="Break minutes"
+                            className="w-full min-w-0 max-w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#111726] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
+                          />
+                        </div>
                       </div>
                     </div>
                   );
@@ -678,7 +730,7 @@ export const QuickAddIrregularModal: React.FC<Props> = ({
             </p>
           )}
 
-          <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-200/70 dark:border-white/[0.07]">
+          <div className="flex flex-wrap items-center justify-end gap-2.5 pt-3 border-t border-slate-200/70 dark:border-white/[0.07]">
             <button
               type="button"
               onClick={onClose}

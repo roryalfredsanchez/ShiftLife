@@ -1,8 +1,12 @@
 import type {
+  DayOverride,
+  LeaveAllowanceConfig,
+  LeaveRequest,
   PartnerShift,
   RosterCode,
   RosterUncertaintyFlag,
   ShiftCategory,
+  ShiftColor,
   ShiftKind,
 } from '../types';
 import {
@@ -13,10 +17,13 @@ import {
 import {
   addDays,
   DEFAULT_TIME_ZONE,
+  diffDays,
   getIsoDateInTimeZone,
   resolveWallClockToUtcMs,
 } from './rotaEngine';
 import { formatUtcInHomeTimeHHMM, parseUtcOrLocalTimestamp } from './togetherEngine';
+
+export const DEFAULT_LEAVE_CODES = ['AL'];
 
 export interface RawGeminiRosterEntry {
   rawCode: string;
@@ -30,9 +37,12 @@ export interface RawGeminiRosterEntry {
   shiftCategory: ShiftCategory;
   isOff: boolean;
   isAwayFromHome: boolean;
+  detectedColor?: ShiftColor | '';
   uncertainties: RosterUncertaintyFlag[];
   uncertaintyNote: string;
 }
+
+export type DraftColorSource = 'learned' | 'image' | 'user' | 'default';
 
 export interface RosterDraftItem {
   draftId: string;
@@ -47,7 +57,11 @@ export interface RosterDraftItem {
   kind: ShiftKind;
   shiftCategory: ShiftCategory;
   isOff: boolean;
+  isAnnualLeave?: boolean;
   isAwayFromHome: boolean;
+  color?: ShiftColor;
+  suggestedImageColor?: ShiftColor;
+  colorSource?: DraftColorSource;
   uncertainties: RosterUncertaintyFlag[];
   uncertaintyNote: string;
   matchStatus: 'new' | 'updated' | 'unchanged';
@@ -56,6 +70,31 @@ export interface RosterDraftItem {
   externalUid: string;
   docId: string;
   selected: boolean;
+}
+
+export interface RosterColorGroup {
+  groupKey: string;
+  rawCode: string;
+  label: string;
+  startTime: string;
+  endTime: string;
+  shiftCategory: ShiftCategory;
+  isAwayFromHome: boolean;
+  isAnnualLeave: boolean;
+  color: ShiftColor;
+  colorSource?: DraftColorSource;
+  suggestedImageColor?: ShiftColor;
+  draftIds: string[];
+  count: number;
+  persistCode: string;
+}
+
+export interface ContiguousLeaveSpan {
+  startDate: string;
+  endDate: string;
+  dates: string[];
+  sourceKey: string;
+  docId: string;
 }
 
 export function normalizeRosterCode(raw: string): string {
@@ -73,6 +112,271 @@ export function makeRosterCodeDocId(code: string): string {
   return `rc_${slug.slice(0, 24) || 'code'}_${hash}`;
 }
 
+export function getEffectiveLeaveCodes(
+  allowanceConfig?: LeaveAllowanceConfig | null,
+  rosterCodes?: RosterCode[]
+): string[] {
+  const set = new Set<string>(DEFAULT_LEAVE_CODES);
+  for (const raw of allowanceConfig?.leaveCodes ?? []) {
+    const clean = normalizeRosterCode(raw);
+    if (clean) set.add(clean);
+  }
+  for (const rc of rosterCodes ?? []) {
+    if (rc.isAnnualLeave) {
+      const clean = normalizeRosterCode(rc.code);
+      if (clean) set.add(clean);
+    }
+  }
+  return Array.from(set);
+}
+
+export function isAnnualLeaveMatch(params: {
+  rawCode: string;
+  label: string;
+  leaveCodes: string[];
+  learnedCode?: RosterCode;
+}): boolean {
+  if (params.learnedCode?.isAnnualLeave) return true;
+  const codeSet = new Set(params.leaveCodes.map(normalizeRosterCode).filter(Boolean));
+  const normCode = normalizeRosterCode(params.rawCode);
+  const normLabel = normalizeRosterCode(params.label);
+  if (normCode && codeSet.has(normCode)) return true;
+  if (normLabel && codeSet.has(normLabel)) return true;
+  // Also match common phrases like "Annual Leave" or "AL - Holiday"
+  if (/\b(annual\s*leave|paid\s*leave)\b/i.test(params.label)) return true;
+  const firstToken = normLabel.split(/\s+/)[0];
+  if (firstToken && codeSet.has(firstToken) && params.label.trim().length <= 24) return true;
+  return false;
+}
+
+export function defaultColorForShift(draft: {
+  shiftCategory: ShiftCategory;
+  isAwayFromHome?: boolean;
+  isAnnualLeave?: boolean;
+  label?: string;
+}): ShiftColor {
+  if (draft.isAnnualLeave) return 'emerald';
+  if (draft.isAwayFromHome || draft.shiftCategory === 'travel') return 'violet';
+  if (draft.shiftCategory === 'night' || /\bnight\b/i.test(draft.label || '')) return 'indigo';
+  if (draft.shiftCategory === 'swing' || /\b(late|evening|pm|swing)\b/i.test(draft.label || '')) {
+    return 'amber';
+  }
+  if (draft.shiftCategory === 'on_call') return 'rose';
+  if (draft.shiftCategory === 'off') return 'slate';
+  return 'sky';
+}
+
+export function getDraftColorGroupKey(
+  draft: Pick<
+    RosterDraftItem,
+    'rawCode' | 'label' | 'startTime' | 'endTime' | 'isAnnualLeave' | 'isOff'
+  >
+): string {
+  if (draft.isAnnualLeave) {
+    const code = normalizeRosterCode(draft.rawCode) || 'AL';
+    return `AL|${code}`;
+  }
+  const code = normalizeRosterCode(draft.rawCode);
+  const labelKey = normalizeRosterCode(draft.label) || 'DUTY';
+  const base = code || labelKey;
+  return `${base}|${draft.startTime || ''}|${draft.endTime || ''}`;
+}
+
+export function makeColorGroupPersistCode(
+  group: Pick<RosterColorGroup, 'rawCode' | 'label' | 'startTime' | 'endTime' | 'isAnnualLeave'>,
+  hasTimeCollisionForCode: boolean
+): string {
+  if (group.isAnnualLeave) {
+    return normalizeRosterCode(group.rawCode) || 'AL';
+  }
+  const code = normalizeRosterCode(group.rawCode);
+  if (code) {
+    if (hasTimeCollisionForCode && group.startTime) {
+      return normalizeRosterCode(`${code}_${group.startTime.replace(':', '')}`);
+    }
+    return code;
+  }
+  const labelNorm = normalizeRosterCode(group.label) || 'SHIFT';
+  if (group.startTime) {
+    const suffix = group.startTime.replace(':', '');
+    return normalizeRosterCode(`${labelNorm.slice(0, 18)} ${suffix}`);
+  }
+  return labelNorm.slice(0, 24);
+}
+
+export function findRememberedShiftColor(
+  draft: Pick<
+    RosterDraftItem,
+    'rawCode' | 'label' | 'startTime' | 'endTime' | 'shiftCategory' | 'isAwayFromHome' | 'isAnnualLeave'
+  >,
+  rosterCodes: RosterCode[]
+): ShiftColor | null {
+  const normCode = normalizeRosterCode(draft.rawCode);
+  const normLabel = normalizeRosterCode(draft.label);
+  const startSuffix = draft.startTime ? draft.startTime.replace(':', '') : '';
+
+  // 1. Exact code + startTime + endTime match
+  if (normCode) {
+    const exactCodeTime = rosterCodes.find(
+      (rc) =>
+        rc.color &&
+        (normalizeRosterCode(rc.code) === normCode ||
+          (startSuffix &&
+            normalizeRosterCode(rc.code) === normalizeRosterCode(`${normCode}_${startSuffix}`))) &&
+        (!draft.startTime || rc.startTime === draft.startTime) &&
+        (!draft.endTime || rc.endTime === draft.endTime)
+    );
+    if (exactCodeTime?.color) return exactCodeTime.color;
+
+    const codeOnly = rosterCodes.find((rc) => rc.color && normalizeRosterCode(rc.code) === normCode);
+    if (codeOnly?.color) return codeOnly.color;
+  }
+
+  // 2. Normalized label + startTime/endTime match (for shifts without short codes)
+  if (normLabel) {
+    const labelWithTimeCode = startSuffix
+      ? normalizeRosterCode(`${normLabel.slice(0, 18)} ${startSuffix}`)
+      : '';
+    const exactLabelTime = rosterCodes.find(
+      (rc) =>
+        rc.color &&
+        ((labelWithTimeCode && normalizeRosterCode(rc.code) === labelWithTimeCode) ||
+          (normalizeRosterCode(rc.label) === normLabel &&
+            rc.startTime === draft.startTime &&
+            rc.endTime === draft.endTime))
+    );
+    if (exactLabelTime?.color) return exactLabelTime.color;
+
+    const labelOnly = rosterCodes.find(
+      (rc) =>
+        rc.color &&
+        (normalizeRosterCode(rc.label) === normLabel || normalizeRosterCode(rc.code) === normLabel)
+    );
+    if (labelOnly?.color) return labelOnly.color;
+  }
+
+  return null;
+}
+
+export function resolveRememberedShiftColor(
+  draft: Pick<
+    RosterDraftItem,
+    'rawCode' | 'label' | 'startTime' | 'endTime' | 'shiftCategory' | 'isAwayFromHome' | 'isAnnualLeave'
+  >,
+  rosterCodes: RosterCode[]
+): ShiftColor {
+  return findRememberedShiftColor(draft, rosterCodes) ?? defaultColorForShift(draft);
+}
+
+export function resolveColorForPartnerShift(
+  shift: PartnerShift,
+  rosterCodes: RosterCode[]
+): ShiftColor {
+  if (shift.color) return shift.color;
+  return resolveRememberedShiftColor(
+    {
+      rawCode: shift.code || '',
+      label: shift.title,
+      startTime: '',
+      endTime: '',
+      shiftCategory: shift.shiftCategory,
+      isAwayFromHome: Boolean(shift.isAwayFromHome || shift.kind === 'trip'),
+      isAnnualLeave: false,
+    },
+    rosterCodes
+  );
+}
+
+export function buildRosterColorGroups(drafts: RosterDraftItem[]): RosterColorGroup[] {
+  const map = new Map<string, RosterColorGroup>();
+  const codeTimeVariants = new Map<string, Set<string>>();
+
+  for (const d of drafts) {
+    if (d.isOff && !d.isAnnualLeave) continue;
+    const key = getDraftColorGroupKey(d);
+    const normCode = normalizeRosterCode(d.rawCode);
+    if (normCode) {
+      const variants = codeTimeVariants.get(normCode) ?? new Set<string>();
+      variants.add(`${d.startTime}|${d.endTime}`);
+      codeTimeVariants.set(normCode, variants);
+    }
+
+    const existing = map.get(key);
+    if (existing) {
+      existing.draftIds.push(d.draftId);
+      existing.count += 1;
+      if (!existing.suggestedImageColor && d.suggestedImageColor) {
+        existing.suggestedImageColor = d.suggestedImageColor;
+      }
+    } else {
+      map.set(key, {
+        groupKey: key,
+        rawCode: normCode,
+        label: d.label || normCode || (d.isAnnualLeave ? 'Annual Leave' : 'Shift'),
+        startTime: d.isAnnualLeave ? '' : d.startTime,
+        endTime: d.isAnnualLeave ? '' : d.endTime,
+        shiftCategory: d.shiftCategory,
+        isAwayFromHome: d.isAwayFromHome,
+        isAnnualLeave: Boolean(d.isAnnualLeave),
+        color: d.color || defaultColorForShift(d),
+        colorSource: d.colorSource,
+        suggestedImageColor: d.suggestedImageColor,
+        draftIds: [d.draftId],
+        count: 1,
+        persistCode: '',
+      });
+    }
+  }
+
+  return Array.from(map.values())
+    .map((group) => {
+      const hasCollision =
+        Boolean(group.rawCode) && (codeTimeVariants.get(group.rawCode)?.size ?? 0) > 1;
+      return {
+        ...group,
+        persistCode: makeColorGroupPersistCode(group, hasCollision),
+      };
+    })
+    .sort((a, b) => {
+      if (a.isAnnualLeave !== b.isAnnualLeave) return a.isAnnualLeave ? 1 : -1;
+      return b.count - a.count || a.label.localeCompare(b.label);
+    });
+}
+
+export function groupContiguousLeaveDates(dates: string[]): ContiguousLeaveSpan[] {
+  const unique = Array.from(
+    new Set(dates.filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)))
+  ).sort();
+  if (unique.length === 0) return [];
+
+  const spans: string[][] = [];
+  let current: string[] = [unique[0]];
+  for (let i = 1; i < unique.length; i++) {
+    const prev = current[current.length - 1];
+    if (diffDays(prev, unique[i]) === 1) {
+      current.push(unique[i]);
+    } else {
+      spans.push(current);
+      current = [unique[i]];
+    }
+  }
+  spans.push(current);
+
+  return spans.map((block) => {
+    const startDate = block[0];
+    const endDate = block[block.length - 1];
+    const sourceKey = `import_al:${startDate}_${endDate}`;
+    const hash = makeDeterministicIcsDocId(sourceKey).slice(4);
+    return {
+      startDate,
+      endDate,
+      dates: block,
+      sourceKey,
+      docId: `lvr_imp_${hash}`,
+    };
+  });
+}
+
 function isValidTimeZoneName(tz: string): boolean {
   if (!tz) return false;
   if (tz.toUpperCase() === 'UTC' || tz.toUpperCase() === 'GMT') return true;
@@ -86,12 +390,19 @@ function isValidTimeZoneName(tz: string): boolean {
 
 export function resolveDraftUtcRange(draft: Pick<
   RosterDraftItem,
-  'startDate' | 'startTime' | 'endDate' | 'endTime' | 'timeZone' | 'isOff'
+  'startDate' | 'startTime' | 'endDate' | 'endTime' | 'timeZone' | 'isOff' | 'isAnnualLeave'
 >): { startUtcMs: number; endUtcMs: number; valid: boolean } {
+  const dateRe = /^\d{4}-\d{2}-\d{2}$/;
+  if (draft.isAnnualLeave) {
+    return {
+      startUtcMs: Number.NaN,
+      endUtcMs: Number.NaN,
+      valid: dateRe.test(draft.startDate),
+    };
+  }
   if (draft.isOff) {
     return { startUtcMs: Number.NaN, endUtcMs: Number.NaN, valid: true };
   }
-  const dateRe = /^\d{4}-\d{2}-\d{2}$/;
   const timeRe = /^([01]\d|2[0-3]):[0-5]\d$/;
   if (
     !dateRe.test(draft.startDate) ||
@@ -142,12 +453,33 @@ function normalizeClientHHMM(
 
 /**
  * Applies a single user-taught RosterCode definition onto a draft entry,
- * updating label, times, category, away/off flags, and clearing unknown_code uncertainty.
+ * updating label, times, category, colour, annual leave, away/off flags,
+ * and clearing unknown_code uncertainty.
  */
 export function applyRosterCodeToDraft(
   draft: RosterDraftItem,
   rosterCode: RosterCode
 ): RosterDraftItem {
+  if (rosterCode.isAnnualLeave) {
+    const nextUncertainties = draft.uncertainties.filter((u) => u === 'date');
+    return {
+      ...draft,
+      label: sanitizeSimpleLabel(rosterCode.label || 'Annual Leave') || 'Annual Leave',
+      isOff: false,
+      isAnnualLeave: true,
+      isAwayFromHome: false,
+      kind: 'shift',
+      shiftCategory: 'off',
+      startTime: '',
+      endTime: '',
+      endDate: draft.startDate || draft.endDate,
+      color: rosterCode.color || 'emerald',
+      uncertainties: nextUncertainties,
+      uncertaintyNote: nextUncertainties.length === 0 ? '' : draft.uncertaintyNote,
+      selected: /^\d{4}-\d{2}-\d{2}$/.test(draft.startDate),
+    };
+  }
+
   const nextIsOff = Boolean(rosterCode.isOff);
   const nextStartTime = nextIsOff ? '' : rosterCode.startTime || draft.startTime;
   const nextEndTime = nextIsOff ? '' : rosterCode.endTime || draft.endTime;
@@ -168,12 +500,18 @@ export function applyRosterCodeToDraft(
     ...draft,
     label: sanitizeSimpleLabel(rosterCode.label),
     isOff: nextIsOff,
+    isAnnualLeave: false,
     isAwayFromHome: Boolean(rosterCode.isAwayFromHome),
     kind: rosterCode.isAwayFromHome ? 'trip' : 'shift',
     shiftCategory: nextIsOff ? 'off' : rosterCode.shiftCategory,
     startTime: nextStartTime,
     endTime: nextEndTime,
     endDate: nextEndDate,
+    color: rosterCode.color || draft.color || defaultColorForShift({
+      shiftCategory: nextIsOff ? 'off' : rosterCode.shiftCategory,
+      isAwayFromHome: Boolean(rosterCode.isAwayFromHome),
+      label: rosterCode.label,
+    }),
     uncertainties: nextUncertainties,
     uncertaintyNote: nextUncertainties.length === 0 ? '' : draft.uncertaintyNote,
     selected: nextIsOff ? false : draft.selected,
@@ -188,7 +526,8 @@ export function applyRosterCodeToDraft(
 
 /**
  * Converts raw Gemini screenshot extractions into editable drafts,
- * applies any already-learned roster codes, and runs deterministic uncertainty checks.
+ * recognises annual leave codes (AL + custom), applies learned roster codes & colours,
+ * and runs deterministic uncertainty checks.
  */
 export function buildDraftsFromScreenshot(params: {
   rawEntries: RawGeminiRosterEntry[];
@@ -196,9 +535,16 @@ export function buildDraftsFromScreenshot(params: {
   detectedTimeZoneHint?: string;
   rosterCodes: RosterCode[];
   existingPartnerShifts: PartnerShift[];
+  leaveCodes?: string[];
+  existingDayOverrides?: DayOverride[];
+  existingLeaveRequests?: LeaveRequest[];
 }): RosterDraftItem[] {
   const homeTz = params.homeTimeZone || DEFAULT_TIME_ZONE;
   const codeLookup = buildCodeLookup(params.rosterCodes);
+  const effectiveLeaveCodes = params.leaveCodes?.length
+    ? Array.from(new Set([...DEFAULT_LEAVE_CODES, ...params.leaveCodes.map(normalizeRosterCode).filter(Boolean)]))
+    : getEffectiveLeaveCodes(null, params.rosterCodes);
+
   const hintTz =
     params.detectedTimeZoneHint && isValidTimeZoneName(params.detectedTimeZoneHint)
       ? params.detectedTimeZoneHint.toUpperCase() === 'GMT'
@@ -207,10 +553,89 @@ export function buildDraftsFromScreenshot(params: {
       : '';
 
   const slotCountByDate = new Map<string, number>();
+  const initialDrafts: RosterDraftItem[] = [];
 
-  const initialDrafts: RosterDraftItem[] = params.rawEntries.map((raw, idx) => {
+  params.rawEntries.forEach((raw, idx) => {
     const rawCode = normalizeRosterCode(raw.rawCode || '');
     const dateKey = /^\d{4}-\d{2}-\d{2}$/.test(raw.startDate) ? raw.startDate : '';
+    const candidateCode =
+      rawCode || (raw.label && raw.label.trim().length <= 8 ? normalizeRosterCode(raw.label) : '');
+    const learned = candidateCode ? codeLookup.get(candidateCode) : undefined;
+
+    const isLeave = isAnnualLeaveMatch({
+      rawCode,
+      label: raw.label || rawCode,
+      leaveCodes: effectiveLeaveCodes,
+      learnedCode: learned,
+    });
+
+    if (isLeave) {
+      const endKey = /^\d{4}-\d{2}-\d{2}$/.test(raw.endDate) && raw.endDate >= dateKey
+        ? raw.endDate
+        : dateKey;
+      const spanDays =
+        dateKey && endKey ? Math.min(31, Math.max(1, diffDays(dateKey, endKey) + 1)) : 1;
+
+      for (let dOffset = 0; dOffset < spanDays; dOffset++) {
+        const leaveDate = dateKey ? addDays(dateKey, dOffset) : '';
+        const uncertainties: RosterUncertaintyFlag[] = leaveDate ? [] : ['date'];
+        const externalUid = leaveDate ? `al:${leaveDate}` : `al:unknown:${idx}`;
+        const docId = `al_${makeDeterministicIcsDocId(externalUid).slice(4)}`;
+        const rememberedLeaveColor = findRememberedShiftColor(
+          {
+            rawCode: rawCode || 'AL',
+            label: learned?.label || 'Annual Leave',
+            startTime: '',
+            endTime: '',
+            shiftCategory: 'off',
+            isAwayFromHome: false,
+            isAnnualLeave: true,
+          },
+          params.rosterCodes
+        );
+        const validImageColor =
+          raw.detectedColor &&
+          (['sky', 'indigo', 'emerald', 'amber', 'rose', 'violet', 'teal', 'slate'] as const).includes(
+            raw.detectedColor
+          )
+            ? raw.detectedColor
+            : undefined;
+        const leaveColor = rememberedLeaveColor || validImageColor || 'emerald';
+        const leaveColorSource: DraftColorSource = rememberedLeaveColor
+          ? 'learned'
+          : validImageColor
+            ? 'image'
+            : 'default';
+
+        initialDrafts.push({
+          draftId: `draft_al_${idx}_${dOffset}_${externalUid}`,
+          source: 'screenshot',
+          rawCode: rawCode || 'AL',
+          label: sanitizeSimpleLabel(learned?.label || 'Annual Leave') || 'Annual Leave',
+          startDate: leaveDate,
+          startTime: '',
+          endDate: leaveDate,
+          endTime: '',
+          timeZone: homeTz,
+          kind: 'shift',
+          shiftCategory: 'off',
+          isOff: false,
+          isAnnualLeave: true,
+          isAwayFromHome: false,
+          color: leaveColor,
+          suggestedImageColor: validImageColor,
+          colorSource: leaveColorSource,
+          uncertainties,
+          uncertaintyNote: leaveDate ? '' : raw.uncertaintyNote || 'Check leave date.',
+          matchStatus: 'new',
+          externalUid,
+          docId,
+          selected: Boolean(leaveDate),
+        });
+      }
+      return;
+    }
+
     const slot = dateKey ? slotCountByDate.get(dateKey) ?? 0 : idx;
     if (dateKey) slotCountByDate.set(dateKey, slot + 1);
 
@@ -265,6 +690,7 @@ export function buildDraftsFromScreenshot(params: {
       kind: raw.kind === 'trip' || raw.isAwayFromHome ? 'trip' : 'shift',
       shiftCategory: isOff ? 'off' : raw.shiftCategory,
       isOff,
+      isAnnualLeave: false,
       isAwayFromHome: Boolean(raw.isAwayFromHome) || raw.kind === 'trip',
       uncertainties: Array.from(uncertainties),
       uncertaintyNote: raw.uncertaintyNote || '',
@@ -274,48 +700,143 @@ export function buildDraftsFromScreenshot(params: {
       selected: !isOff,
     };
 
-    // Apply user-taught roster code automatically if matched
-    const candidateCode = rawCode || (draft.label.length <= 8 ? normalizeRosterCode(draft.label) : '');
-    const learned = candidateCode ? codeLookup.get(candidateCode) : undefined;
+    const validImageColor =
+      raw.detectedColor &&
+      (['sky', 'indigo', 'emerald', 'amber', 'rose', 'violet', 'teal', 'slate'] as const).includes(
+        raw.detectedColor
+      )
+        ? raw.detectedColor
+        : undefined;
+
     if (learned) {
       draft = applyRosterCodeToDraft(draft, learned);
+      if (learned.color) {
+        draft.colorSource = 'learned';
+      }
     } else if (rawCode && !draft.isOff && (!draft.startTime || !draft.endTime)) {
       if (!draft.uncertainties.includes('unknown_code')) {
         draft.uncertainties.push('unknown_code');
       }
     }
 
+    if (validImageColor) {
+      draft.suggestedImageColor = validImageColor;
+    }
+
+    if (!draft.color || !draft.colorSource) {
+      const remembered = findRememberedShiftColor(draft, params.rosterCodes);
+      if (remembered) {
+        draft.color = remembered;
+        draft.colorSource = 'learned';
+      } else if (validImageColor) {
+        draft.color = validImageColor;
+        draft.colorSource = 'image';
+      } else {
+        draft.color = draft.color || defaultColorForShift(draft);
+        draft.colorSource = 'default';
+      }
+    }
+
     // Do not auto-select incomplete rows (missing date/time) so valid shifts can still be saved immediately.
-    // Once the user enters times or teaches the code, the row is automatically selected.
     if (!draft.isOff && !resolveDraftUtcRange(draft).valid) {
       draft = { ...draft, selected: false };
     }
 
-    return draft;
+    initialDrafts.push(draft);
   });
 
-  return recomputeDraftMatches(initialDrafts, params.existingPartnerShifts, homeTz, true);
+  return recomputeDraftMatches(
+    initialDrafts,
+    params.existingPartnerShifts,
+    homeTz,
+    true,
+    params.existingDayOverrides,
+    params.existingLeaveRequests
+  );
 }
 
 /**
- * Converts parsed `.ics` entries into unified editable drafts with timezone & unknown-code flagging.
+ * Converts parsed `.ics` entries into unified editable drafts with annual leave detection,
+ * remembered colours, timezone & unknown-code flagging.
  */
 export function buildDraftsFromIcs(params: {
   entries: ParsedIcsEntry[];
   homeTimeZone: string;
   rosterCodes: RosterCode[];
   existingPartnerShifts: PartnerShift[];
+  leaveCodes?: string[];
+  existingDayOverrides?: DayOverride[];
+  existingLeaveRequests?: LeaveRequest[];
 }): RosterDraftItem[] {
   const homeTz = params.homeTimeZone || DEFAULT_TIME_ZONE;
   const codeLookup = buildCodeLookup(params.rosterCodes);
+  const effectiveLeaveCodes = params.leaveCodes?.length
+    ? Array.from(new Set([...DEFAULT_LEAVE_CODES, ...params.leaveCodes.map(normalizeRosterCode).filter(Boolean)]))
+    : getEffectiveLeaveCodes(null, params.rosterCodes);
 
-  const initialDrafts: RosterDraftItem[] = params.entries.map((entry, idx) => {
+  const initialDrafts: RosterDraftItem[] = [];
+
+  params.entries.forEach((entry, idx) => {
     const startDate = getIsoDateInTimeZone(entry.startUtcMs, homeTz);
-    const endDate = getIsoDateInTimeZone(entry.endUtcMs, homeTz);
+    const endDate = getIsoDateInTimeZone(Math.max(entry.startUtcMs, entry.endUtcMs - 60_000), homeTz);
     const startTime = formatUtcInHomeTimeHHMM(entry.startUtcMs, homeTz);
     const endTime = formatUtcInHomeTimeHHMM(entry.endUtcMs, homeTz);
-    const isOff = entry.shiftCategory === 'off';
+    const normalizedTitle = normalizeRosterCode(entry.title);
+    const learned = normalizedTitle ? codeLookup.get(normalizedTitle) : undefined;
 
+    const isLeave = isAnnualLeaveMatch({
+      rawCode: normalizedTitle.length <= 8 ? normalizedTitle : '',
+      label: entry.title,
+      leaveCodes: effectiveLeaveCodes,
+      learnedCode: learned,
+    });
+
+    if (isLeave) {
+      const spanDays = Math.min(31, Math.max(1, diffDays(startDate, endDate) + 1));
+      const leaveColor = resolveRememberedShiftColor(
+        {
+          rawCode: normalizedTitle.length <= 8 ? normalizedTitle : 'AL',
+          label: learned?.label || 'Annual Leave',
+          startTime: '',
+          endTime: '',
+          shiftCategory: 'off',
+          isAwayFromHome: false,
+          isAnnualLeave: true,
+        },
+        params.rosterCodes
+      );
+      for (let dOffset = 0; dOffset < spanDays; dOffset++) {
+        const leaveDate = addDays(startDate, dOffset);
+        const externalUid = `al:${leaveDate}`;
+        const docId = `al_${makeDeterministicIcsDocId(externalUid).slice(4)}`;
+        initialDrafts.push({
+          draftId: `draft_ics_al_${idx}_${dOffset}_${leaveDate}`,
+          source: 'ics',
+          rawCode: normalizedTitle.length <= 8 ? normalizedTitle : 'AL',
+          label: sanitizeSimpleLabel(learned?.label || 'Annual Leave') || 'Annual Leave',
+          startDate: leaveDate,
+          startTime: '',
+          endDate: leaveDate,
+          endTime: '',
+          timeZone: homeTz,
+          kind: 'shift',
+          shiftCategory: 'off',
+          isOff: false,
+          isAnnualLeave: true,
+          isAwayFromHome: false,
+          color: leaveColor,
+          uncertainties: [],
+          uncertaintyNote: '',
+          matchStatus: 'new',
+          externalUid,
+          docId,
+          selected: true,
+        });
+      }
+      return;
+    }
+
+    const isOff = entry.shiftCategory === 'off';
     const uncertainties: RosterUncertaintyFlag[] = [];
     const notes: string[] = [];
 
@@ -324,8 +845,6 @@ export function buildDraftsFromIcs(params: {
       notes.push('No time zone in file; assumed home time.');
     }
 
-    // Detect short opaque code labels like "E1" or "SBY"
-    const normalizedTitle = normalizeRosterCode(entry.title);
     const looksLikeShortCode =
       /^[A-Z0-9]{1,6}$/.test(entry.title.trim()) &&
       !/^(OFF|DAY|REST|WORK|DUTY|TRIP|LATE|EARLY|NIGHT)$/i.test(entry.title.trim());
@@ -337,12 +856,13 @@ export function buildDraftsFromIcs(params: {
       label: sanitizeSimpleLabel(entry.title),
       startDate,
       startTime: isOff ? '' : startTime,
-      endDate,
+      endDate: getIsoDateInTimeZone(entry.endUtcMs, homeTz),
       endTime: isOff ? '' : endTime,
       timeZone: homeTz,
       kind: entry.kind,
       shiftCategory: entry.shiftCategory,
       isOff,
+      isAnnualLeave: false,
       isAwayFromHome: entry.isAwayFromHome,
       uncertainties,
       uncertaintyNote: notes.join(' '),
@@ -352,7 +872,6 @@ export function buildDraftsFromIcs(params: {
       selected: !isOff,
     };
 
-    const learned = normalizedTitle ? codeLookup.get(normalizedTitle) : undefined;
     if (learned) {
       draft = {
         ...draft,
@@ -361,6 +880,8 @@ export function buildDraftsFromIcs(params: {
         isAwayFromHome: learned.isAwayFromHome || draft.isAwayFromHome,
         kind: learned.isAwayFromHome || draft.isAwayFromHome ? 'trip' : 'shift',
         shiftCategory: learned.isOff ? 'off' : learned.shiftCategory,
+        color: learned.color,
+        colorSource: learned.color ? 'learned' : undefined,
       };
     } else if (looksLikeShortCode && !isOff) {
       draft.uncertainties.push('unknown_code');
@@ -369,24 +890,75 @@ export function buildDraftsFromIcs(params: {
         `Code "${normalizedTitle}" isn't taught yet.`;
     }
 
-    return draft;
+    if (!draft.color) {
+      const remembered = findRememberedShiftColor(draft, params.rosterCodes);
+      if (remembered) {
+        draft.color = remembered;
+        draft.colorSource = 'learned';
+      } else {
+        draft.color = defaultColorForShift(draft);
+        draft.colorSource = 'default';
+      }
+    }
+    initialDrafts.push(draft);
   });
 
-  return recomputeDraftMatches(initialDrafts, params.existingPartnerShifts, homeTz, true);
+  return recomputeDraftMatches(
+    initialDrafts,
+    params.existingPartnerShifts,
+    homeTz,
+    true,
+    params.existingDayOverrides,
+    params.existingLeaveRequests
+  );
+}
+
+function buildExistingLeaveDateSet(
+  existingDayOverrides?: DayOverride[],
+  existingLeaveRequests?: LeaveRequest[]
+): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const ov of existingDayOverrides ?? []) {
+    if (ov.overrideType === 'annual_leave') {
+      const statusLabel = ov.leaveStatus === 'requested' ? 'Requested leave' : 'Annual leave';
+      map.set(ov.date, statusLabel);
+    }
+  }
+  for (const req of existingLeaveRequests ?? []) {
+    if (req.status === 'declined') continue;
+    const statusLabel = req.status === 'approved' ? 'Approved leave' : 'Requested leave';
+    if (req.dates && req.dates.length > 0) {
+      for (const d of req.dates) {
+        if (!map.has(d)) map.set(d, statusLabel);
+      }
+    } else if (req.startDate && req.endDate) {
+      const span = Math.min(60, Math.max(1, diffDays(req.startDate, req.endDate) + 1));
+      for (let i = 0; i < span; i++) {
+        const d = addDays(req.startDate, i);
+        if (!map.has(d)) map.set(d, statusLabel);
+      }
+    }
+  }
+  return map;
 }
 
 /**
- * Matches draft entries against existing `partnerShifts` so re-importing updates
- * existing entries in place instead of creating duplicates.
+ * Matches draft entries against existing `partnerShifts` (and existing annual leave
+ * `dayOverrides` / `leaveRequests`) so re-importing updates existing entries in place
+ * and NEVER duplicates or double-counts shifts or annual leave.
  */
 export function recomputeDraftMatches(
   drafts: RosterDraftItem[],
   existingPartnerShifts: PartnerShift[],
   homeTimeZone: string,
-  resetSelectionForUnchanged = false
+  resetSelectionForUnchanged = false,
+  existingDayOverrides?: DayOverride[],
+  existingLeaveRequests?: LeaveRequest[]
 ): RosterDraftItem[] {
   const homeTz = homeTimeZone || DEFAULT_TIME_ZONE;
   const claimedExistingIds = new Set<string>();
+  const claimedLeaveDates = new Set<string>();
+  const existingLeaveMap = buildExistingLeaveDateSet(existingDayOverrides, existingLeaveRequests);
 
   const existingParsed = existingPartnerShifts.map((s) => {
     const startMs = parseUtcOrLocalTimestamp(s.startAt, homeTz);
@@ -396,6 +968,44 @@ export function recomputeDraftMatches(
   });
 
   return drafts.map((draft) => {
+    // Annual leave matching: deduplicate by date against existing dayOverrides & leaveRequests AND within the batch
+    if (draft.isAnnualLeave) {
+      if (!draft.startDate) {
+        return {
+          ...draft,
+          matchStatus: 'new',
+          matchedShiftId: undefined,
+          matchedExistingSummary: undefined,
+        };
+      }
+      if (claimedLeaveDates.has(draft.startDate)) {
+        return {
+          ...draft,
+          matchStatus: 'unchanged',
+          matchedShiftId: draft.startDate,
+          matchedExistingSummary: 'Duplicate in upload',
+          selected: false,
+        };
+      }
+      claimedLeaveDates.add(draft.startDate);
+      const existingLeaveLabel = existingLeaveMap.get(draft.startDate);
+      if (existingLeaveLabel) {
+        return {
+          ...draft,
+          matchStatus: 'unchanged',
+          matchedShiftId: draft.startDate,
+          matchedExistingSummary: existingLeaveLabel,
+          selected: resetSelectionForUnchanged ? false : draft.selected,
+        };
+      }
+      return {
+        ...draft,
+        matchStatus: 'new',
+        matchedShiftId: undefined,
+        matchedExistingSummary: undefined,
+      };
+    }
+
     const range = resolveDraftUtcRange(draft);
 
     // 1. Exact docId or externalUid match
@@ -406,7 +1016,7 @@ export function recomputeDraftMatches(
           (draft.externalUid && ex.shift.externalUid === draft.externalUid))
     );
 
-    // 2. Fallback match for screenshot / roster re-imports on the same home date (updates changed times/codes without duplicating)
+    // 2. Fallback match for screenshot / roster re-imports on the same home date
     if (!matched && draft.startDate && !draft.isOff) {
       matched = existingParsed.find((ex) => {
         if (claimedExistingIds.has(ex.shift.id)) return false;
@@ -433,6 +1043,7 @@ export function recomputeDraftMatches(
     const ex = matched.shift;
     const cleanTitle = sanitizeSimpleLabel(draft.label);
 
+    const colorChanged = Boolean(ex.color && draft.color && ex.color !== draft.color);
     const isIdentical =
       !draft.isOff &&
       range.valid &&
@@ -441,7 +1052,8 @@ export function recomputeDraftMatches(
       matched.endMs === range.endUtcMs &&
       ex.kind === draft.kind &&
       ex.shiftCategory === draft.shiftCategory &&
-      Boolean(ex.isAwayFromHome) === draft.isAwayFromHome;
+      Boolean(ex.isAwayFromHome) === draft.isAwayFromHome &&
+      !colorChanged;
 
     const existingSummary =
       !Number.isNaN(matched.startMs) && !Number.isNaN(matched.endMs)

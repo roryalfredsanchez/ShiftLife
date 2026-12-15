@@ -422,9 +422,25 @@ interface KnownCodePayload {
   label: string;
   isOff: boolean;
   isAwayFromHome: boolean;
+  isAnnualLeave?: boolean;
   startTime: string;
   endTime: string;
   shiftCategory: string;
+}
+
+function sanitizeLeaveCodes(raw: unknown): string[] {
+  const set = new Set<string>(['AL']);
+  if (Array.isArray(raw)) {
+    for (const item of raw.slice(0, 20)) {
+      const code = String(item || '')
+        .trim()
+        .toUpperCase()
+        .replace(/[^A-Z0-9_/+\-. ]/g, '')
+        .slice(0, 24);
+      if (code) set.add(code);
+    }
+  }
+  return Array.from(set).slice(0, 20);
 }
 
 function sanitizeKnownCodes(raw: unknown): KnownCodePayload[] {
@@ -458,6 +474,7 @@ function sanitizeKnownCodes(raw: unknown): KnownCodePayload[] {
       label,
       isOff: Boolean(obj.isOff),
       isAwayFromHome: Boolean(obj.isAwayFromHome),
+      isAnnualLeave: Boolean(obj.isAnnualLeave),
       startTime,
       endTime,
       shiftCategory,
@@ -484,12 +501,194 @@ function createGeminiClient(): GoogleGenAI {
   });
 }
 
+type GeminiErrorKind =
+  | 'billing_credits'
+  | 'daily_limit'
+  | 'temporary'
+  | 'config'
+  | 'invalid_response'
+  | 'unknown';
+
+interface ClassifiedGeminiError {
+  kind: GeminiErrorKind;
+  httpStatus: number;
+  retryable: boolean;
+  userMessage: string;
+  rawSummary: string;
+}
+
+function classifyGeminiError(err: unknown, context: 'scanner' | 'assistant'): ClassifiedGeminiError {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  const rawSummary = raw.slice(0, 260);
+
+  // 1. Auth / key / misconfiguration
+  if (/API_KEY_INVALID|GEMINI_API_KEY|PERMISSION_DENIED|401|403/i.test(raw)) {
+    return {
+      kind: 'config',
+      httpStatus: 502,
+      retryable: false,
+      userMessage:
+        'AI service key is missing or invalid. Please check your API key in Settings > Secrets.',
+      rawSummary,
+    };
+  }
+
+  // 2a. Prepayment credits depleted / billing required (HTTP 402 — does NOT reset daily)
+  if (/402|prepayment credits|billing#prepay|billing/i.test(raw)) {
+    return {
+      kind: 'billing_credits',
+      httpStatus: 402,
+      retryable: false,
+      userMessage:
+        context === 'scanner'
+          ? 'Your Google AI Studio prepayment credits are depleted (this does not reset daily). Link a funded API key in Settings > Secrets or top up credits in AI Studio Billing. Your photo is kept below, and .ics calendar imports still work without AI.'
+          : 'Your Google AI Studio prepayment credits are depleted (this does not reset daily). Link a funded API key in Settings > Secrets or top up credits in AI Studio Billing.',
+      rawSummary,
+    };
+  }
+
+  // 2b. Daily free-tier quota cap (resets at midnight Pacific Time)
+  if (/PerDay|daily|RPD|free_tier_requests|GenerateRequestsPerDay/i.test(raw)) {
+    return {
+      kind: 'daily_limit',
+      httpStatus: 429,
+      retryable: false,
+      userMessage:
+        context === 'scanner'
+          ? 'Daily AI scanning limit reached (resets at midnight Pacific Time). Your photo is kept below — you can import a calendar (.ics) file right away without AI.'
+          : 'Daily AI limit reached (resets at midnight Pacific Time). Please try again tomorrow.',
+      rawSummary,
+    };
+  }
+
+  // 3. Temporary rate limit, overload, service unavailable, or timeout (safe to retry & fall back)
+  if (
+    /RESOURCE_EXHAUSTED|429|503|500|504|UNAVAILABLE|overloaded|DEADLINE_EXCEEDED|AI_TIMEOUT|timed out|ECONNRESET|ETIMEDOUT|fetch failed/i.test(
+      raw
+    )
+  ) {
+    return {
+      kind: 'temporary',
+      httpStatus: 503,
+      retryable: true,
+      userMessage:
+        context === 'scanner'
+          ? 'Temporary AI scanner delay — we retried automatically and tried a backup model, but the service is still busy. Your photo is still selected, so tap Try again in a moment.'
+          : 'The AI planner is temporarily busy. Please wait a few seconds and try again.',
+      rawSummary,
+    };
+  }
+
+  // 4. Model not found / deprecated
+  if (/NOT_FOUND|404|model.*not found/i.test(raw)) {
+    return {
+      kind: 'temporary',
+      httpStatus: 502,
+      retryable: true,
+      userMessage: 'That AI model was unavailable. Please try again in a moment.',
+      rawSummary,
+    };
+  }
+
+  if (raw === 'AI_EMPTY_RESPONSE' || raw === 'AI_INVALID_JSON') {
+    return {
+      kind: 'invalid_response',
+      httpStatus: 502,
+      retryable: true,
+      userMessage:
+        context === 'scanner'
+          ? 'Could not read shifts clearly from that photo. Your photo is kept — try again or crop closer to the roster table.'
+          : 'AI returned an unreadable response. Please tap Suggest again.',
+      rawSummary,
+    };
+  }
+
+  return {
+    kind: 'unknown',
+    httpStatus: 500,
+    retryable: false,
+    userMessage:
+      context === 'scanner'
+        ? 'Could not read that roster photo right now. Your photo is still selected so you can try again.'
+        : 'Could not generate a plan right now. Please try again.',
+    rawSummary,
+  };
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+const ROSTER_SCAN_MODELS: Array<{
+  model: string;
+  thinkingLevel: ThinkingLevel;
+  timeoutMs: number;
+}> = [
+  { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, timeoutMs: 28_000 },
+  { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 22_000 },
+];
+
+async function generateWithTimeoutAndRetries<T>(params: {
+  models: Array<{ model: string; thinkingLevel: ThinkingLevel; timeoutMs: number }>;
+  context: 'scanner' | 'assistant';
+  runModel: (cfg: { model: string; thinkingLevel: ThinkingLevel; timeoutMs: number }) => Promise<T>;
+}): Promise<{ result: T; modelUsed: string; attempts: number }> {
+  const backoffDelaysMs = [1200, 2500];
+  let lastError: unknown = null;
+  let totalAttempts = 0;
+
+  for (let mIdx = 0; mIdx < params.models.length; mIdx++) {
+    const modelCfg = params.models[mIdx];
+    const maxAttemptsForModel = mIdx === 0 ? 3 : 2;
+
+    for (let attempt = 1; attempt <= maxAttemptsForModel; attempt++) {
+      totalAttempts++;
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const result = await Promise.race([
+          params.runModel(modelCfg),
+          new Promise<never>((_, reject) => {
+            timeoutId = setTimeout(() => reject(new Error('AI_TIMEOUT')), modelCfg.timeoutMs);
+          }),
+        ]);
+        return { result, modelUsed: modelCfg.model, attempts: totalAttempts };
+      } catch (err) {
+        lastError = err;
+        const classified = classifyGeminiError(err, params.context);
+        console.warn(`[gemini:${params.context}] attempt failed`, {
+          model: modelCfg.model,
+          attempt,
+          maxAttemptsForModel,
+          kind: classified.kind,
+          retryable: classified.retryable,
+          error: classified.rawSummary,
+        });
+
+        // Stop immediately on daily/credit limits or invalid API key — retrying wastes time
+        if (!classified.retryable) {
+          throw err;
+        }
+
+        if (attempt < maxAttemptsForModel) {
+          const delay = backoffDelaysMs[Math.min(attempt - 1, backoffDelaysMs.length - 1)];
+          await sleepMs(delay);
+        }
+      } finally {
+        if (timeoutId !== undefined) clearTimeout(timeoutId);
+      }
+    }
+  }
+
+  throw lastError ?? new Error('AI service failed after retries.');
+}
+
 async function parseRosterScreenshotWithGemini(params: {
   base64Data: string;
   mimeType: string;
   homeTimeZone: string;
   referenceYearMonth: string;
   knownCodes: KnownCodePayload[];
+  leaveCodes: string[];
 }) {
   const ai = createGeminiClient();
 
@@ -498,168 +697,163 @@ async function parseRosterScreenshotWithGemini(params: {
       ? params.knownCodes
           .map(
             (c) =>
-              `- ${c.code}: label="${c.label}", category=${c.shiftCategory}, isOff=${c.isOff}, away=${c.isAwayFromHome}, times=${c.startTime || 'none'}-${c.endTime || 'none'}`
+              `- ${c.code}: label="${c.label}", category=${c.shiftCategory}, isOff=${c.isOff}, isAnnualLeave=${Boolean(c.isAnnualLeave)}, away=${c.isAwayFromHome}, times=${c.startTime || 'none'}-${c.endTime || 'none'}`
           )
           .join('\n')
       : 'None taught yet.';
 
+  const leaveCodesLine = params.leaveCodes.join(', ');
+
   const systemInstruction = [
-    'You extract work shifts, duties, and multi-day trips from screenshots of shift schedules or cabin/flight crew rosters.',
-    'Privacy rule: Extract ONLY dates, times, time zone hints, roster codes, and a simple short label (for example "Early", "Night", "Standby", "LHR-JFK trip"). NEVER extract employee names, staff numbers, pay rates, emails, URLs, or personal notes.',
+    'You extract work shifts, duties, annual leave, and multi-day trips from screenshots of shift schedules or cabin/flight crew rosters.',
+    'Privacy rule: Extract ONLY dates, times, time zone hints, roster codes, and a simple short label (for example "Early", "Night", "Standby", "Annual Leave", "LHR-JFK trip"). NEVER extract employee names, staff numbers, pay rates, emails, URLs, or personal notes.',
+    `Annual leave rule: ALWAYS extract days marked with any annual leave code (${leaveCodesLine}) or explicit "Annual Leave" / "Holiday" text! Set rawCode to the printed code (e.g. "AL"), label="Annual Leave", isOff=true, shiftCategory="off", startTime="", endTime="", and do NOT flag "unknown_code" or "time" for recognised leave codes.`,
     'Accuracy rule: Never silently guess without flagging. Whenever anything is missing, ambiguous, or unreadable, include the matching flag in `uncertainties`:',
     '- "date": year or month was not clearly visible on the screenshot, or day number was clipped/ambiguous.',
     '- "time": start or end time was missing, blurry, partially cut off, or inferred rather than printed.',
     '- "timezone": screenshot did not explicitly state UTC/Z vs local time, or showed mixed airport/local time zones.',
-    '- "unknown_code": a short roster code (such as E1, L2, N, SBY, RDO, TRG, etc.) appeared without explicit times and is NOT listed in the user\'s learned roster codes.',
+    '- "unknown_code": a short roster code (such as E1, L2, N, SBY, RDO, TRG, etc.) appeared without explicit times and is NOT listed in the user\'s learned roster codes or annual leave codes.',
+    'Colour-coding rule: If the roster image visibly colour-codes cells, badges, bars, or text by shift type, set `detectedColor` to the closest palette match: "sky" (light blue/cyan), "indigo" (dark blue/navy), "emerald" (green), "amber" (yellow/orange/gold), "rose" (red/pink), "violet" (purple/magenta), "teal" (turquoise/sea-green), or "slate" (grey). If the image is plain/uncoloured, set `detectedColor` to "".',
     'For multi-day crew trips / layovers / nightstops, set kind="trip", isAwayFromHome=true, shiftCategory="travel", startDate=departure date, endDate=return date.',
     'For overnight shifts crossing midnight, set endDate to the next calendar day.',
-    'Skip purely blank calendar cells, but include explicit OFF / Rest days ONLY if they have a roster code or explicit OFF marker (with isOff=true and shiftCategory="off") so the user can review or teach codes.',
+    'Skip purely blank calendar cells, but include explicit annual leave days and OFF / Rest days with a roster code or explicit OFF marker so the user can review them.',
   ].join('\n');
 
   const promptText = [
     `User home time zone: ${params.homeTimeZone}`,
     `Reference month/year if the screenshot omits year or month: ${params.referenceYearMonth}`,
+    `Recognised annual leave codes (extract every matching day with its rawCode and label="Annual Leave"): ${leaveCodesLine}`,
     '',
     'User-taught roster codes (apply these automatically when matched):',
     knownCodesBlock,
     '',
-    'Extract every visible shift, duty, trip, or coded day from this roster screenshot into the JSON schema.',
+    'Extract every visible shift, duty, annual leave day, trip, or coded day from this roster screenshot into the JSON schema.',
   ].join('\n');
 
-  const GEMINI_SCAN_TIMEOUT_MS = 45_000;
-  const geminiPromise = ai.models.generateContent({
-    model: 'gemini-3.5-flash',
-    contents: {
-      parts: [
-        {
-          inlineData: {
-            mimeType: params.mimeType,
-            data: params.base64Data,
-          },
+  const { result: response, modelUsed, attempts } = await generateWithTimeoutAndRetries({
+    models: ROSTER_SCAN_MODELS,
+    context: 'scanner',
+    runModel: ({ model, thinkingLevel }) =>
+      ai.models.generateContent({
+        model,
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: params.mimeType,
+                data: params.base64Data,
+              },
+            },
+            { text: promptText },
+          ],
         },
-        { text: promptText },
-      ],
-    },
-    config: {
-      systemInstruction,
-      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          detectedTimeZoneHint: {
-            type: Type.STRING,
-            description:
-              'Explicit time zone shown in the screenshot header (e.g. "UTC", "Europe/London", "Local") or empty string if none shown.',
-          },
-          detectedMonthHint: {
-            type: Type.STRING,
-            description: 'Visible month/year header if shown (e.g. "2026-12") or empty string.',
-          },
-          entries: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                rawCode: {
-                  type: Type.STRING,
-                  description: 'Exact roster code printed (e.g. E1, N, SBY, BA117, OFF) or empty string.',
-                },
-                label: {
-                  type: Type.STRING,
-                  description: 'Short simple human-readable label only (max 60 chars).',
-                },
-                startDate: {
-                  type: Type.STRING,
-                  description: 'Start date in YYYY-MM-DD format.',
-                },
-                startTime: {
-                  type: Type.STRING,
-                  description: 'Start time in 24-hour HH:MM format, or empty string if unknown/off.',
-                },
-                endDate: {
-                  type: Type.STRING,
-                  description: 'End date in YYYY-MM-DD format.',
-                },
-                endTime: {
-                  type: Type.STRING,
-                  description: 'End time in 24-hour HH:MM format, or empty string if unknown/off.',
-                },
-                detectedTimeZone: {
-                  type: Type.STRING,
-                  description:
-                    'Time zone for this entry ("UTC", IANA zone like "Europe/London", or "" if not explicitly shown).',
-                },
-                kind: {
-                  type: Type.STRING,
-                  description: '"shift" or "trip"',
-                },
-                shiftCategory: {
-                  type: Type.STRING,
-                  description: '"day", "night", "swing", "on_call", "travel", or "off"',
-                },
-                isOff: {
-                  type: Type.BOOLEAN,
-                },
-                isAwayFromHome: {
-                  type: Type.BOOLEAN,
-                },
-                uncertainties: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                  description: 'Zero or more of: "date", "time", "timezone", "unknown_code".',
-                },
-                uncertaintyNote: {
-                  type: Type.STRING,
-                  description: 'Short plain-English explanation of what is uncertain, or empty string.',
+        config: {
+          systemInstruction,
+          thinkingConfig: { thinkingLevel },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              detectedTimeZoneHint: {
+                type: Type.STRING,
+                description:
+                  'Explicit time zone shown in the screenshot header (e.g. "UTC", "Europe/London", "Local") or empty string if none shown.',
+              },
+              detectedMonthHint: {
+                type: Type.STRING,
+                description: 'Visible month/year header if shown (e.g. "2026-12") or empty string.',
+              },
+              entries: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    rawCode: {
+                      type: Type.STRING,
+                      description: 'Exact roster code printed (e.g. E1, N, SBY, BA117, OFF) or empty string.',
+                    },
+                    label: {
+                      type: Type.STRING,
+                      description: 'Short simple human-readable label only (max 60 chars).',
+                    },
+                    startDate: {
+                      type: Type.STRING,
+                      description: 'Start date in YYYY-MM-DD format.',
+                    },
+                    startTime: {
+                      type: Type.STRING,
+                      description: 'Start time in 24-hour HH:MM format, or empty string if unknown/off.',
+                    },
+                    endDate: {
+                      type: Type.STRING,
+                      description: 'End date in YYYY-MM-DD format.',
+                    },
+                    endTime: {
+                      type: Type.STRING,
+                      description: 'End time in 24-hour HH:MM format, or empty string if unknown/off.',
+                    },
+                    detectedTimeZone: {
+                      type: Type.STRING,
+                      description:
+                        'Time zone for this entry ("UTC", IANA zone like "Europe/London", or "" if not explicitly shown).',
+                    },
+                    kind: {
+                      type: Type.STRING,
+                      description: '"shift" or "trip"',
+                    },
+                    shiftCategory: {
+                      type: Type.STRING,
+                      description: '"day", "night", "swing", "on_call", "travel", or "off"',
+                    },
+                    isOff: {
+                      type: Type.BOOLEAN,
+                    },
+                    isAwayFromHome: {
+                      type: Type.BOOLEAN,
+                    },
+                    detectedColor: {
+                      type: Type.STRING,
+                      description:
+                        'Closest colour if the roster image visibly colour-codes this shift: "sky", "indigo", "emerald", "amber", "rose", "violet", "teal", "slate", or "" if not colour-coded.',
+                    },
+                    uncertainties: {
+                      type: Type.ARRAY,
+                      items: { type: Type.STRING },
+                      description: 'Zero or more of: "date", "time", "timezone", "unknown_code".',
+                    },
+                    uncertaintyNote: {
+                      type: Type.STRING,
+                      description: 'Short plain-English explanation of what is uncertain, or empty string.',
+                    },
+                  },
+                  required: [
+                    'rawCode',
+                    'label',
+                    'startDate',
+                    'startTime',
+                    'endDate',
+                    'endTime',
+                    'detectedTimeZone',
+                    'kind',
+                    'shiftCategory',
+                    'isOff',
+                    'isAwayFromHome',
+                    'detectedColor',
+                    'uncertainties',
+                    'uncertaintyNote',
+                  ],
                 },
               },
-              required: [
-                'rawCode',
-                'label',
-                'startDate',
-                'startTime',
-                'endDate',
-                'endTime',
-                'detectedTimeZone',
-                'kind',
-                'shiftCategory',
-                'isOff',
-                'isAwayFromHome',
-                'uncertainties',
-                'uncertaintyNote',
-              ],
             },
+            required: ['detectedTimeZoneHint', 'detectedMonthHint', 'entries'],
           },
         },
-        required: ['detectedTimeZoneHint', 'detectedMonthHint', 'entries'],
-      },
-    },
+      }),
   });
-
-  let timeoutId: ReturnType<typeof setTimeout> | undefined;
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    timeoutId = setTimeout(() => {
-      reject(
-        new Error(
-          'Scanning took longer than expected. Try cropping closer to the roster table and scanning again.'
-        )
-      );
-    }, GEMINI_SCAN_TIMEOUT_MS);
-  });
-
-  let response;
-  try {
-    response = await Promise.race([geminiPromise, timeoutPromise]);
-  } finally {
-    if (timeoutId !== undefined) {
-      clearTimeout(timeoutId);
-    }
-  }
 
   const rawJson = (response.text ?? '').trim();
   if (!rawJson) {
-    throw new Error('Could not read any shifts from that screenshot.');
+    throw new Error('AI_EMPTY_RESPONSE');
   }
 
   const parsed = JSON.parse(rawJson) as {
@@ -670,6 +864,16 @@ async function parseRosterScreenshotWithGemini(params: {
 
   const allowedUnc = new Set(['date', 'time', 'timezone', 'unknown_code']);
   const allowedCat = new Set(['day', 'night', 'swing', 'on_call', 'travel', 'off']);
+  const allowedColors = new Set([
+    'sky',
+    'indigo',
+    'emerald',
+    'amber',
+    'rose',
+    'violet',
+    'teal',
+    'slate',
+  ]);
 
   const normalizeIsoDate = (raw: unknown): string => {
     if (typeof raw !== 'string') return '';
@@ -790,6 +994,10 @@ async function parseRosterScreenshotWithGemini(params: {
             endDate = addIsoDay(startDate);
           }
         }
+        const rawColor = String(e.detectedColor || '')
+          .trim()
+          .toLowerCase();
+        const detectedColor = allowedColors.has(rawColor) ? rawColor : '';
         const uncertainties = Array.isArray(e.uncertainties)
           ? Array.from(
               new Set(
@@ -813,6 +1021,7 @@ async function parseRosterScreenshotWithGemini(params: {
           shiftCategory,
           isOff,
           isAwayFromHome: Boolean(e.isAwayFromHome) || kind === 'trip',
+          detectedColor,
           uncertainties,
           uncertaintyNote,
         };
@@ -823,6 +1032,8 @@ async function parseRosterScreenshotWithGemini(params: {
     detectedTimeZoneHint: String(parsed.detectedTimeZoneHint || '').trim().slice(0, 60),
     detectedMonthHint: String(parsed.detectedMonthHint || '').trim().slice(0, 20),
     entries: cleanEntries,
+    modelUsed,
+    attempts,
   };
 }
 
@@ -864,6 +1075,7 @@ async function startServer() {
         ? req.body.referenceYearMonth.trim()
         : new Date().toISOString().slice(0, 7);
     const knownCodes = sanitizeKnownCodes(req.body?.knownCodes);
+    const leaveCodes = sanitizeLeaveCodes(req.body?.leaveCodes);
 
     // Strip optional data URL prefix if client sent one
     const base64Clean = imageBase64Raw.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '');
@@ -900,28 +1112,24 @@ async function startServer() {
         homeTimeZone,
         referenceYearMonth,
         knownCodes,
+        leaveCodes,
       });
       res.status(200).json(result);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Could not read that roster photo.';
+      const classified = classifyGeminiError(err, 'scanner');
       console.error('[roster-screenshot] scan failed', {
-        model: 'gemini-3.5-flash',
+        modelsTried: ROSTER_SCAN_MODELS.map((m) => m.model),
         mimeType,
         bytes: decoded.length,
         latencyMs: Date.now() - startedAt,
-        error: msg.slice(0, 200),
+        errorKind: classified.kind,
+        retryable: classified.retryable,
+        error: classified.rawSummary,
       });
-      const status =
-        /PERMISSION_DENIED|API_KEY_INVALID/i.test(msg)
-          ? 502
-          : /RESOURCE_EXHAUSTED|429/i.test(msg)
-            ? 429
-            : 500;
-      res.status(status).json({
-        error:
-          status === 429
-            ? 'AI scanner is busy right now. Please wait a moment and try again.'
-            : msg,
+      res.status(classified.httpStatus).json({
+        error: classified.userMessage,
+        errorType: classified.kind,
+        retryable: classified.retryable,
       });
     }
   });
@@ -1297,80 +1505,75 @@ async function startServer() {
     };
     const promptText = JSON.stringify(compactPayload);
 
-    const DAY_OFF_MODEL = 'gemini-3.5-flash-lite';
-    const GEMINI_PLAN_TIMEOUT_MS = 25_000;
+    const DAY_OFF_MODELS: Array<{
+      model: string;
+      thinkingLevel: ThinkingLevel;
+      timeoutMs: number;
+    }> = [
+      { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 22_000 },
+      { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, timeoutMs: 25_000 },
+    ];
     const startedAt = Date.now();
 
     try {
       const ai = createGeminiClient();
-      const geminiPromise = ai.models.generateContent({
-        model: DAY_OFF_MODEL,
-        contents: `Suggest a day-off plan from this JSON:\n${promptText}`,
-        config: {
-          systemInstruction,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-          maxOutputTokens: 1024,
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              summary: { type: Type.STRING },
-              cautionNote: { type: Type.STRING },
-              suggestions: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    date: { type: Type.STRING },
-                    startTime: { type: Type.STRING },
-                    endTime: { type: Type.STRING },
-                    durationMinutes: { type: Type.INTEGER },
-                    title: { type: Type.STRING },
-                    category: {
-                      type: Type.STRING,
-                      enum: ['rest', 'errand', 'exercise', 'together', 'personal'],
+      const { result: response } = await generateWithTimeoutAndRetries({
+        models: DAY_OFF_MODELS,
+        context: 'assistant',
+        runModel: ({ model, thinkingLevel }) =>
+          ai.models.generateContent({
+            model,
+            contents: `Suggest a day-off plan from this JSON:\n${promptText}`,
+            config: {
+              systemInstruction,
+              thinkingConfig: { thinkingLevel },
+              maxOutputTokens: 1024,
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  summary: { type: Type.STRING },
+                  cautionNote: { type: Type.STRING },
+                  suggestions: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        date: { type: Type.STRING },
+                        startTime: { type: Type.STRING },
+                        endTime: { type: Type.STRING },
+                        durationMinutes: { type: Type.INTEGER },
+                        title: { type: Type.STRING },
+                        category: {
+                          type: Type.STRING,
+                          enum: ['rest', 'errand', 'exercise', 'together', 'personal'],
+                        },
+                        reason: { type: Type.STRING },
+                        suggestedTarget: {
+                          type: Type.STRING,
+                          enum: ['task', 'reminder', 'exercise', 'shared_date_plan'],
+                        },
+                        includesPartner: { type: Type.BOOLEAN },
+                      },
+                      required: [
+                        'date',
+                        'startTime',
+                        'endTime',
+                        'durationMinutes',
+                        'title',
+                        'category',
+                        'reason',
+                        'suggestedTarget',
+                        'includesPartner',
+                      ],
                     },
-                    reason: { type: Type.STRING },
-                    suggestedTarget: {
-                      type: Type.STRING,
-                      enum: ['task', 'reminder', 'exercise', 'shared_date_plan'],
-                    },
-                    includesPartner: { type: Type.BOOLEAN },
                   },
-                  required: [
-                    'date',
-                    'startTime',
-                    'endTime',
-                    'durationMinutes',
-                    'title',
-                    'category',
-                    'reason',
-                    'suggestedTarget',
-                    'includesPartner',
-                  ],
                 },
+                required: ['summary', 'cautionNote', 'suggestions'],
               },
             },
-            required: ['summary', 'cautionNote', 'suggestions'],
-          },
-        },
-      });
-
-      let timeoutId: ReturnType<typeof setTimeout> | undefined;
-      let response: Awaited<typeof geminiPromise>;
-      try {
-        response = await Promise.race([
-          geminiPromise,
-          new Promise<never>((_, reject) => {
-            timeoutId = setTimeout(
-              () => reject(new Error('AI_TIMEOUT')),
-              GEMINI_PLAN_TIMEOUT_MS
-            );
           }),
-        ]);
-      } finally {
-        if (timeoutId) clearTimeout(timeoutId);
-      }
+      });
 
       const rawText = response.text;
       if (!rawText) {
@@ -1474,37 +1677,20 @@ async function startServer() {
       });
     } catch (err) {
       refundUserDayOffUsage(uid);
-      const rawMsg = err instanceof Error ? err.message : String(err);
+      const classified = classifyGeminiError(err, 'assistant');
       const latencyMs = Date.now() - startedAt;
       console.error('[day-off-assistant] request failed', {
-        model: DAY_OFF_MODEL,
+        modelsTried: DAY_OFF_MODELS.map((m) => m.model),
         latencyMs,
         promptChars: promptText.length,
         daysCount: cleanDaysOff.length,
-        error: rawMsg.slice(0, 240),
+        errorKind: classified.kind,
+        error: classified.rawSummary,
       });
 
-      let status = 500;
-      let userError = 'Could not generate a plan right now. Please try again.';
-      if (rawMsg === 'AI_TIMEOUT') {
-        status = 504;
-        userError = 'The AI service timed out after 25 seconds. Please try again.';
-      } else if (/API_KEY_INVALID|PERMISSION_DENIED|GEMINI_API_KEY/i.test(rawMsg)) {
-        status = 502;
-        userError = 'AI service is not configured correctly on the server (check GEMINI_API_KEY).';
-      } else if (/RESOURCE_EXHAUSTED|429|quota/i.test(rawMsg)) {
-        status = 429;
-        userError = 'AI service rate limit reached. Wait a minute and try again.';
-      } else if (/NOT_FOUND|404|model/i.test(rawMsg)) {
-        status = 502;
-        userError = 'Configured AI model is currently unavailable. Please try again shortly.';
-      } else if (rawMsg === 'AI_EMPTY_RESPONSE' || rawMsg === 'AI_INVALID_JSON') {
-        status = 502;
-        userError = 'AI returned an unreadable response. Please tap Suggest again.';
-      }
-
-      res.status(status).json({
-        error: userError,
+      res.status(classified.httpStatus).json({
+        error: classified.userMessage,
+        errorType: classified.kind,
         usage: getUserDayOffUsage(uid),
       });
     }

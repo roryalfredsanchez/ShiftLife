@@ -15,18 +15,25 @@ import {
 import type {
   DayOverride,
   ManualShift,
+  PartnerShift,
+  RosterCode,
   RotaConfig,
   RotaPattern,
   ShiftColor,
   ShiftType,
 } from '../types';
 import {
+  deleteRosterCode,
   deleteRotaConfig,
   deleteRotaPattern,
   deleteShiftType,
+  saveRosterCode,
   saveRotaConfig,
   saveShiftType,
+  updateMatchingImportedShiftColors,
+  updateMatchingManualShiftColors,
 } from '../services/firestoreService';
+import { formatUserFriendlyError } from '../firebase';
 import {
   computeWallClockShiftMetrics,
   DEFAULT_TIME_ZONE,
@@ -46,6 +53,8 @@ interface Props {
   rotaPatterns: RotaPattern[];
   dayOverrides: DayOverride[];
   manualShifts: ManualShift[];
+  rosterCodes?: RosterCode[];
+  myPartnerShifts?: PartnerShift[];
   isOnline: boolean;
   onPatternSaved?: () => void;
   onInspectDate?: (dateIso: string) => void;
@@ -86,6 +95,8 @@ export const ShiftSetupView: React.FC<Props> = ({
   rotaPatterns,
   dayOverrides,
   manualShifts,
+  rosterCodes = [],
+  myPartnerShifts = [],
   isOnline,
   onPatternSaved,
   onInspectDate,
@@ -93,6 +104,8 @@ export const ShiftSetupView: React.FC<Props> = ({
   onEditPattern,
   onOpenRosterImport,
 }) => {
+  const [updatingCodeId, setUpdatingCodeId] = useState<string | null>(null);
+  const [codeColorNotice, setCodeColorNotice] = useState<string | null>(null);
   // Shift Type editor state
   const [editingTypeId, setEditingTypeId] = useState<string | null>(null);
   const [typeName, setTypeName] = useState('');
@@ -235,20 +248,103 @@ export const ShiftSetupView: React.FC<Props> = ({
     }
     setSavingType(true);
     setTypeError(null);
+    const prevType = editingTypeId ? shiftTypesById[editingTypeId] : null;
+    const trimmedName = typeName.trim();
+    const trimmedCode = typeCode.trim() || trimmedName.slice(0, 3).toUpperCase();
     try {
       await saveShiftType(uid, {
         id: editingTypeId ?? undefined,
-        name: typeName.trim(),
-        code: typeCode.trim() || typeName.trim().slice(0, 3).toUpperCase(),
+        name: trimmedName,
+        code: trimmedCode,
         isOff: typeIsOff,
         startTime: typeIsOff ? '' : typeStartTime,
         endTime: typeIsOff ? '' : typeEndTime,
         unpaidBreakMinutes: typeIsOff ? 0 : typeBreakMins,
         color: typeColor,
       });
+
+      // Propagate colour changes across all past & future shifts matching this shift type
+      if (prevType && prevType.color !== typeColor) {
+        const oldCode = prevType.code.trim().toUpperCase();
+        const newCode = trimmedCode.trim().toUpperCase();
+        const oldName = prevType.name.trim().toLowerCase();
+        const newName = trimmedName.trim().toLowerCase();
+
+        const matchingManualIds = manualShifts
+          .filter((ms) => {
+            if (ms.color !== prevType.color) return false;
+            const c = ms.code.trim().toUpperCase();
+            const t = ms.title.trim().toLowerCase();
+            return (
+              (oldCode && c === oldCode) ||
+              (newCode && c === newCode) ||
+              t === oldName ||
+              t === newName
+            );
+          })
+          .map((ms) => ms.id);
+
+        const matchingImportedIds = myPartnerShifts
+          .filter((ps) => {
+            if (ps.color && ps.color !== prevType.color) return false;
+            const c = (ps.code || '').trim().toUpperCase();
+            const t = ps.title.trim().toLowerCase();
+            return (
+              (oldCode && c === oldCode) ||
+              (newCode && c === newCode) ||
+              t === oldName ||
+              t === newName
+            );
+          })
+          .map((ps) => ps.id);
+
+        const matchingCodes = rosterCodes.filter((rc) => {
+          if (rc.color && rc.color !== prevType.color) return false;
+          const c = rc.code.trim().toUpperCase();
+          const l = rc.label.trim().toLowerCase();
+          return (
+            (oldCode && c === oldCode) ||
+            (newCode && c === newCode) ||
+            l === oldName ||
+            l === newName
+          );
+        });
+
+        await Promise.all([
+          matchingManualIds.length > 0
+            ? updateMatchingManualShiftColors(uid, matchingManualIds, typeColor)
+            : Promise.resolve(),
+          matchingImportedIds.length > 0
+            ? updateMatchingImportedShiftColors(uid, matchingImportedIds, typeColor)
+            : Promise.resolve(),
+          ...matchingCodes.map((rc) =>
+            saveRosterCode(uid, {
+              code: rc.code,
+              label: rc.label,
+              isOff: rc.isOff,
+              shiftCategory: rc.shiftCategory,
+              startTime: rc.startTime,
+              endTime: rc.endTime,
+              isAwayFromHome: rc.isAwayFromHome,
+              color: typeColor,
+              isAnnualLeave: rc.isAnnualLeave,
+            })
+          ),
+        ]);
+
+        const totalSynced = matchingManualIds.length + matchingImportedIds.length;
+        const colorName = getShiftColorStyle(typeColor).label;
+        setCodeColorNotice(
+          totalSynced > 0
+            ? `${trimmedName} updated to ${colorName} across all views (${totalSynced} saved ${totalSynced === 1 ? 'shift' : 'shifts'} synced).`
+            : `${trimmedName} updated to ${colorName} across your calendar, Home, and timeline.`
+        );
+        window.setTimeout(() => setCodeColorNotice(null), 5000);
+      }
+
       resetTypeForm();
     } catch (err) {
-      setTypeError(err instanceof Error ? err.message : 'Unable to save shift type.');
+      setTypeError(formatUserFriendlyError(err, 'Unable to save shift type.'));
     } finally {
       setSavingType(false);
     }
@@ -354,6 +450,57 @@ export const ShiftSetupView: React.FC<Props> = ({
     }
   };
 
+  const handleChangeRosterCodeColor = async (rc: RosterCode, nextColor: ShiftColor) => {
+    if (!isOnline) return;
+    setUpdatingCodeId(rc.id);
+    setCodeColorNotice(null);
+    try {
+      await saveRosterCode(uid, {
+        code: rc.code,
+        label: rc.label,
+        isOff: rc.isOff,
+        shiftCategory: rc.shiftCategory,
+        startTime: rc.startTime,
+        endTime: rc.endTime,
+        isAwayFromHome: rc.isAwayFromHome,
+        color: nextColor,
+        isAnnualLeave: rc.isAnnualLeave,
+      });
+      const normCode = rc.code.trim().toUpperCase();
+      const normLabel = rc.label.trim().toLowerCase();
+      const matchingShiftIds = myPartnerShifts
+        .filter((ps) => {
+          const psCode = (ps.code || '').trim().toUpperCase();
+          if (psCode && psCode === normCode) return true;
+          return ps.title.trim().toLowerCase() === normLabel;
+        })
+        .map((ps) => ps.id);
+      if (matchingShiftIds.length > 0) {
+        await updateMatchingImportedShiftColors(uid, matchingShiftIds, nextColor);
+      }
+      const updated = matchingShiftIds.length;
+      const colorName = getShiftColorStyle(nextColor).label;
+      setCodeColorNotice(
+        updated > 0
+          ? `${rc.label} set to ${colorName} (${updated} imported ${updated === 1 ? 'shift' : 'shifts'} updated).`
+          : `${rc.label} set to ${colorName} for future uploads.`
+      );
+      window.setTimeout(() => setCodeColorNotice(null), 4000);
+    } finally {
+      setUpdatingCodeId(null);
+    }
+  };
+
+  const handleDeleteSavedCode = async (rc: RosterCode) => {
+    if (!isOnline) return;
+    setUpdatingCodeId(rc.id);
+    try {
+      await deleteRosterCode(uid, rc.id);
+    } finally {
+      setUpdatingCodeId(null);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Header with primary "Set up a repeating pattern" button */}
@@ -387,6 +534,22 @@ export const ShiftSetupView: React.FC<Props> = ({
           </button>
         </div>
       </div>
+
+      {codeColorNotice && (
+        <div
+          role="status"
+          className="rounded-2xl border border-teal-500/30 bg-teal-500/10 px-4 py-2.5 text-xs sm:text-sm text-teal-800 dark:text-teal-200 flex items-center justify-between gap-2"
+        >
+          <span>{codeColorNotice}</span>
+          <button
+            type="button"
+            onClick={() => setCodeColorNotice(null)}
+            className="text-xs font-semibold opacity-75 hover:opacity-100 cursor-pointer shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* SECTION 1: SHIFT TYPES (Every shift has its own colour AND clear text label) */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
@@ -541,9 +704,9 @@ export const ShiftSetupView: React.FC<Props> = ({
             </button>
           </div>
 
-          <div className="grid grid-cols-3 gap-3">
-            <div className="col-span-2">
-              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="min-w-0 sm:col-span-2">
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5">
                 Label
               </label>
               <input
@@ -552,11 +715,11 @@ export const ShiftSetupView: React.FC<Props> = ({
                 value={typeName}
                 onChange={(e) => setTypeName(e.target.value)}
                 placeholder={typeIsOff ? 'Off' : 'Day, Night, Early, Late...'}
-                className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0D1321] px-3 text-sm text-slate-900 dark:text-slate-100"
+                className="w-full min-w-0 max-w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0D1321] px-3 text-sm text-slate-900 dark:text-slate-100"
               />
             </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+            <div className="min-w-0">
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5">
                 Code
               </label>
               <input
@@ -564,16 +727,16 @@ export const ShiftSetupView: React.FC<Props> = ({
                 value={typeCode}
                 onChange={(e) => setTypeCode(e.target.value.toUpperCase())}
                 placeholder={typeIsOff ? 'OFF' : 'DAY'}
-                className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0D1321] px-3 text-sm font-mono-tabular uppercase text-slate-900 dark:text-slate-100"
+                className="w-full min-w-0 max-w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0D1321] px-3 text-sm font-mono-tabular uppercase text-slate-900 dark:text-slate-100"
               />
             </div>
           </div>
 
           {!typeIsOff && (
             <>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="min-w-0">
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5">
                     Start time
                   </label>
                   <input
@@ -581,11 +744,11 @@ export const ShiftSetupView: React.FC<Props> = ({
                     required
                     value={typeStartTime}
                     onChange={(e) => setTypeStartTime(e.target.value)}
-                    className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0D1321] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
+                    className="w-full min-w-0 max-w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0D1321] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
                   />
                 </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                <div className="min-w-0">
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5">
                     End time
                   </label>
                   <input
@@ -593,7 +756,7 @@ export const ShiftSetupView: React.FC<Props> = ({
                     required
                     value={typeEndTime}
                     onChange={(e) => setTypeEndTime(e.target.value)}
-                    className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0D1321] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
+                    className="w-full min-w-0 max-w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0D1321] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
                   />
                 </div>
               </div>
@@ -650,10 +813,15 @@ export const ShiftSetupView: React.FC<Props> = ({
           )}
 
           <div className="space-y-2">
-            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
-              Shift colour
-            </label>
-            <div className="grid grid-cols-8 gap-2">
+            <div className="flex items-center justify-between gap-2">
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                Shift colour
+              </label>
+              <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                {getShiftColorStyle(typeColor).label}
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-2">
               {SHIFT_COLORS.map((c) => {
                 const selected = typeColor === c.id;
                 return (
@@ -663,7 +831,7 @@ export const ShiftSetupView: React.FC<Props> = ({
                     onClick={() => setTypeColor(c.id)}
                     aria-label={c.label}
                     title={c.label}
-                    className={`min-h-[38px] rounded-xl flex items-center justify-center cursor-pointer transition-transform ${c.swatch} ${
+                    className={`min-w-[38px] min-h-[38px] rounded-xl flex items-center justify-center cursor-pointer transition-transform ${c.swatch} ${
                       selected
                         ? 'ring-2 ring-offset-2 ring-slate-900 dark:ring-white ring-offset-white dark:ring-offset-[#111726] scale-105'
                         : 'opacity-80 hover:opacity-100'
@@ -1129,6 +1297,98 @@ export const ShiftSetupView: React.FC<Props> = ({
           </p>
         )}
       </section>
+
+      {/* SECTION 3: SAVED ROSTER CODES & COLOURS (Change upload colour choices anytime) */}
+      {rosterCodes.length > 0 && (
+        <section className="rounded-3xl border border-slate-200/80 dark:border-white/[0.08] bg-white dark:bg-[#111B2E] p-5 sm:p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-base sm:text-lg font-semibold text-slate-900 dark:text-slate-50">
+                Imported shift colours &amp; codes
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Remembered from your roster uploads. Change a colour to update matching shifts now
+                and on future imports.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={!isOnline}
+              onClick={() => onOpenRosterImport('codes')}
+              className="min-h-[40px] px-3.5 rounded-xl border border-slate-200 dark:border-white/[0.1] text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/[0.06] cursor-pointer disabled:opacity-40"
+            >
+              Manage codes
+            </button>
+          </div>
+
+          {codeColorNotice && (
+            <p role="status" className="text-xs font-medium text-teal-600 dark:text-teal-400">
+              {codeColorNotice}
+            </p>
+          )}
+
+          <div className="divide-y divide-slate-100 dark:divide-white/[0.06]">
+            {rosterCodes.map((rc) => {
+              const currentColor: ShiftColor = rc.color ?? (rc.isAnnualLeave ? 'emerald' : 'sky');
+              const style = getShiftColorStyle(currentColor);
+              const busy = updatingCodeId === rc.id;
+              return (
+                <div
+                  key={rc.id}
+                  className="py-3.5 first:pt-1 last:pb-1 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span
+                      className={`px-2.5 py-1 rounded-xl border text-xs font-bold shrink-0 inline-flex items-center gap-1.5 ${style.cellBg} ${style.cellBorder} ${style.codeText}`}
+                    >
+                      <span className={`w-2 h-2 rounded-full ${style.dot}`} />
+                      <span>{rc.label}</span>
+                    </span>
+                    <div className="min-w-0 text-xs text-slate-500 dark:text-slate-400 font-mono-tabular truncate">
+                      <span>{rc.code.startsWith('GRP_') ? '' : `${rc.code} · `}</span>
+                      {rc.startTime && rc.endTime ? `${rc.startTime}–${rc.endTime} · ` : ''}
+                      <span className="font-sans">{style.label}</span>
+                      {rc.isAnnualLeave ? ' · Annual leave' : ''}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                    {SHIFT_COLORS.map((c) => {
+                      const active = currentColor === c.id;
+                      return (
+                        <button
+                          key={c.id}
+                          type="button"
+                          disabled={!isOnline || busy}
+                          onClick={() => void handleChangeRosterCodeColor(rc, c.id)}
+                          aria-label={`Set ${rc.label} colour to ${c.label}`}
+                          title={c.label}
+                          className={`w-7 h-7 rounded-lg flex items-center justify-center cursor-pointer transition-transform disabled:opacity-40 ${c.swatch} ${
+                            active
+                              ? 'ring-2 ring-offset-1 ring-slate-900 dark:ring-white ring-offset-white dark:ring-offset-[#111B2E] scale-105'
+                              : 'opacity-70 hover:opacity-100'
+                          }`}
+                        >
+                          {active && <Check className="w-3.5 h-3.5 text-white" />}
+                        </button>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      disabled={!isOnline || busy}
+                      onClick={() => void handleDeleteSavedCode(rc)}
+                      aria-label={`Delete saved code ${rc.label}`}
+                      className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer disabled:opacity-40 ml-1"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
     </div>
   );
 };

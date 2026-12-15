@@ -87,6 +87,45 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
+export function formatUserFriendlyError(error: unknown, fallback = 'Something went wrong. Please try again.'): string {
+  const raw = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  if (!raw) return fallback;
+
+  let detail = raw;
+  let pathHint = '';
+  try {
+    const parsed = JSON.parse(raw) as Partial<FirestoreErrorInfo>;
+    if (parsed && typeof parsed.error === 'string') {
+      detail = parsed.error;
+      if (typeof parsed.path === 'string' && parsed.path) {
+        pathHint = parsed.path;
+      }
+    }
+  } catch {
+    // Plain error message
+  }
+
+  const lower = detail.toLowerCase();
+  if (lower.includes('permission-denied') || lower.includes('missing or insufficient permissions')) {
+    return pathHint
+      ? `Could not save to your schedule (${pathHint.split('/').pop()} permission check failed). Refresh and try again.`
+      : 'Permission check failed while saving. Refresh the app and try again.';
+  }
+  if (lower.includes('unauthenticated') || lower.includes('auth')) {
+    return 'Your sign-in session expired. Please sign in again and retry.';
+  }
+  if (lower.includes('unavailable') || lower.includes('offline') || lower.includes('network')) {
+    return 'Connection lost while saving. Check your signal and try again.';
+  }
+  if (lower.includes('not-found') || lower.includes('no document to update')) {
+    return 'An existing item could not be updated because it was removed. Try importing again.';
+  }
+  if (detail.length > 220) {
+    return `${detail.slice(0, 217)}…`;
+  }
+  return detail || fallback;
+}
+
 async function testConnection(): Promise<void> {
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));

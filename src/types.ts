@@ -97,6 +97,9 @@ export interface LeaveAllowanceConfig {
   leaveYearStartMonth: number; // 1..12
   leaveYearStartDay: number;   // 1..28
   ukRegion?: UkBankHolidayRegion;
+  hasAllowance?: boolean;      // Optional annual allowance flag (false = allowance unset)
+  hoursPerLeaveDay?: number;   // Hours in a standard leave day (0.5..24)
+  leaveCodes?: string[];       // Recognised annual leave codes (default ['AL'])
   updatedAt?: Timestamp;
 }
 
@@ -107,6 +110,10 @@ export interface LeaveRequest {
   startDate: string; // YYYY-MM-DD
   endDate: string;   // YYYY-MM-DD
   deductionAmount: number; // Days or hours deducted from balance
+  deductionHours?: number; // Exact hours equivalent for dual days+hours display
+  hoursPerDay?: number;    // Hours per leave day used when creating this request
+  dates?: string[];        // Specific YYYY-MM-DD dates covered (prevents double-counting with dayOverrides)
+  sourceKey?: string;      // Deterministic key for idempotent roster imports
   status: LeaveRequestStatus;
   note: string;
   sharedEventId: string; // Empty string if private, or users/{uid}/sharedEvents doc id when shared
@@ -168,6 +175,8 @@ export interface DayOverride {
   endTime: string;        // HH:MM or ''
   unpaidBreakMinutes: number;
   note: string;
+  leaveStatus?: 'requested' | 'approved'; // Distinguishes requested vs approved annual leave
+  leaveHours?: number;    // Confirmed hours in a leave day (0..24)
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -228,6 +237,7 @@ export interface ResolvedRotaDay {
   code: string;
   color: ShiftColor;
   isOff: boolean;
+  baseDayOffKind?: 'none' | 'rest' | 'leave';
   isLeave: boolean;       // annual_leave or sickness
   isSickness: boolean;
   isOvertime: boolean;
@@ -292,6 +302,42 @@ export interface TogetherWindow {
   isFullDayOff: boolean;  // true when both have 0 shifts overlapping daytime on this date
 }
 
+export type SevenDayViewStyle =
+  | 'compact_list'
+  | 'week_strip'
+  | 'slim_timeline'
+  | 'mini_cards'
+  | 'matrix'
+  | 'grouped_runs'
+  | 'vertical_columns';
+
+export type CombinedCalendarViewStyle =
+  | 'compact_list'
+  | 'week_strip'
+  | 'slim_timeline'
+  | 'split_month'
+  | 'together_first'
+  | 'side_table'
+  | 'overlap_ribbon';
+
+export type HomeTileId =
+  | 'next_shift'
+  | 'seven_day'
+  | 'days_off'
+  | 'next_together'
+  | 'reminders'
+  | 'groceries'
+  | 'next_trip'
+  | 'quick_stats';
+
+export type HomeTileSize = 's' | 'm' | 'l';
+
+export interface HomeTileConfig {
+  id: HomeTileId;
+  visible: boolean;
+  size: HomeTileSize;
+}
+
 export interface UserAccount {
   uid: string;
   displayName: string;
@@ -302,6 +348,9 @@ export interface UserAccount {
   overtimeMultiplier: number;
   workPattern: string;
   aiAssistantEnabled?: boolean;
+  sevenDayViewStyle?: SevenDayViewStyle;
+  combinedCalendarViewStyle?: CombinedCalendarViewStyle;
+  homeLayout?: string[];
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -337,6 +386,10 @@ export interface PartnerShift {
   isAwayFromHome?: boolean;
   source?: PartnerShiftSource;
   externalUid?: string;
+  color?: ShiftColor;
+  code?: string;
+  importBatchId?: string;
+  importFileName?: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -365,6 +418,8 @@ export interface PrivateEvent {
   location: string;
   notes: string;
   completed: boolean;
+  linkedShiftDate?: string;
+  linkedShiftLabel?: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -379,6 +434,8 @@ export interface SharedEvent {
   location: string;
   sharedNote: string;
   completed: boolean;
+  linkedShiftDate?: string;
+  linkedShiftLabel?: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -567,13 +624,15 @@ export interface Partnership {
 export interface RosterCode {
   id: string;
   ownerId: string;
-  code: string; // Uppercase normalized roster code (e.g. E1, L2, SBY, OFF)
-  label: string; // Simple label (e.g. Early, Late, Standby, Off)
+  code: string; // Uppercase normalized roster code (e.g. E1, L2, SBY, OFF, AL)
+  label: string; // Simple label (e.g. Early, Late, Standby, Off, Annual Leave)
   isOff: boolean;
   isAwayFromHome: boolean;
   startTime: string; // HH:MM or ''
   endTime: string; // HH:MM or ''
   shiftCategory: ShiftCategory;
+  color?: ShiftColor;
+  isAnnualLeave?: boolean;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }

@@ -2,6 +2,7 @@ import type {
   DayOverride,
   LeaveAllowanceConfig,
   LeaveAllowanceUnit,
+  LeaveRequest,
   ManualShift,
   OvertimeLog,
   PartnerShift,
@@ -66,14 +67,24 @@ export interface LeaveEntryItem {
   date: string;
   note: string;
   isTaken: boolean;
+  status: 'approved' | 'requested';
+  source: 'override' | 'request';
   baseShiftName: string | null;
   hoursEquivalent: number;
   dayValue: number;
 }
 
+export interface KnownLeaveDayHoursResult {
+  hours: number | null;
+  source: 'configured' | 'pattern' | 'unknown';
+}
+
 export interface LeaveBalanceSummary {
   unit: LeaveAllowanceUnit;
   isConfigured: boolean;
+  hasAllowance: boolean;
+  hoursPerLeaveDay: number | null;
+  hoursPerLeaveDayKnown: boolean;
   leaveYearStart: string;
   leaveYearEnd: string;
   leaveYearLabel: string;
@@ -86,15 +97,27 @@ export interface LeaveBalanceSummary {
   remaining: number;
   takenDaysCount: number;
   bookedDaysCount: number;
+  takenDays: number;
+  takenHours: number;
+  bookedDays: number;
+  bookedHours: number;
+  pendingDays: number;
+  pendingHours: number;
+  usedDays: number;
+  usedHours: number;
+  remainingDays: number | null;
+  remainingHours: number | null;
   entries: LeaveEntryItem[];
 }
 
 export const DEFAULT_LEAVE_ALLOWANCE: Omit<LeaveAllowanceConfig, 'ownerId'> = {
   unit: 'days',
-  annualAllowance: 28,
+  annualAllowance: 0,
   carriedOver: 0,
   leaveYearStartMonth: 4,
   leaveYearStartDay: 1,
+  hasAllowance: false,
+  leaveCodes: ['AL'],
 };
 
 const SHORT_MONTHS = [
@@ -440,14 +463,84 @@ export function resolveLeaveYearBounds(
   return { startDate, endDate, label };
 }
 
+function computeShiftTypePaidHours(st: ShiftType): number | null {
+  if (st.isOff || !st.startTime || !st.endTime) return null;
+  const [sh, sm] = st.startTime.split(':').map(Number);
+  const [eh, em] = st.endTime.split(':').map(Number);
+  if ([sh, sm, eh, em].some((n) => !Number.isFinite(n))) return null;
+  let gross = eh * 60 + em - (sh * 60 + sm);
+  if (gross <= 0) gross += 24 * 60;
+  const paid = Math.max(0, gross - (st.unpaidBreakMinutes || 0));
+  if (paid <= 0) return null;
+  return Math.round((paid / 60) * 100) / 100;
+}
+
 /**
- * Computes annual leave entitlement, taken vs booked leave, and remaining balance
- * for the selected leave year in either `days` or `hours` mode.
+ * Determines whether the user's hours in a leave day are known:
+ * 1. Explicit `allowanceConfig.hoursPerLeaveDay` (highest priority)
+ * 2. Consistent shift duration from active rota pattern / shift types (when all active working shifts match)
+ * 3. Otherwise `null` (`unknown`) so the UI can prompt the user cleanly.
+ */
+export function resolveKnownLeaveDayHours(params: {
+  allowanceConfig: LeaveAllowanceConfig | null;
+  shiftTypes: ShiftType[];
+  rotaConfig?: RotaConfig | null;
+  rotaPatterns?: RotaPattern[];
+}): KnownLeaveDayHoursResult {
+  const configured = params.allowanceConfig?.hoursPerLeaveDay;
+  if (typeof configured === 'number' && Number.isFinite(configured) && configured >= 0.5 && configured <= 24) {
+    return { hours: Math.round(configured * 100) / 100, source: 'configured' };
+  }
+
+  // Prefer shift types actively referenced in the user's rota patterns / rotaConfig
+  const referencedIds = new Set<string>();
+  for (const id of params.rotaConfig?.cycleDays ?? []) {
+    if (id) referencedIds.add(id);
+  }
+  for (const pat of params.rotaPatterns ?? []) {
+    for (const id of pat.cycleDays) {
+      if (id) referencedIds.add(id);
+    }
+  }
+
+  const candidateTypes =
+    referencedIds.size > 0
+      ? params.shiftTypes.filter((st) => referencedIds.has(st.id) && !st.isOff)
+      : params.shiftTypes.filter((st) => !st.isOff);
+
+  const durations: number[] = [];
+  for (const st of candidateTypes) {
+    const hrs = computeShiftTypePaidHours(st);
+    if (hrs !== null) durations.push(hrs);
+  }
+
+  if (durations.length > 0) {
+    const min = Math.min(...durations);
+    const max = Math.max(...durations);
+    // Only auto-infer when working shift lengths are uniform (within 15 min)
+    if (max - min <= 0.25) {
+      const avg = durations.reduce((a, b) => a + b, 0) / durations.length;
+      return { hours: Math.round(avg * 100) / 100, source: 'pattern' };
+    }
+  }
+
+  return { hours: null, source: 'unknown' };
+}
+
+/**
+ * Computes annual leave entitlement, taken vs booked vs pending leave (in BOTH days and hours),
+ * and remaining balance (only when an optional allowance is configured) for the selected leave year.
+ *
+ * Deduplicates dates across `dayOverrides` and `leaveRequests` so re-uploading a roster or
+ * syncing a leave request to the calendar NEVER counts the same leave twice.
+ * Unapproved leave (`leaveStatus === 'requested'` or `LeaveRequest.status === 'requested' | 'planned' | 'declined'`)
+ * is NEVER counted as taken or booked.
  */
 export function computeLeaveBalanceSummary(params: {
   todayIso: string;
   allowanceConfig: LeaveAllowanceConfig | null;
   dayOverrides: DayOverride[];
+  leaveRequests?: LeaveRequest[];
   rotaConfig: RotaConfig | null;
   rotaPatterns?: RotaPattern[];
   shiftTypes: ShiftType[];
@@ -455,6 +548,20 @@ export function computeLeaveBalanceSummary(params: {
   fallbackShiftHours?: number;
 }): LeaveBalanceSummary {
   const cfg = params.allowanceConfig ?? DEFAULT_LEAVE_ALLOWANCE;
+  const hasAllowance = Boolean(
+    params.allowanceConfig &&
+      (params.allowanceConfig.hasAllowance === true ||
+        (params.allowanceConfig.hasAllowance === undefined &&
+          params.allowanceConfig.annualAllowance > 0))
+  );
+
+  const knownHoursResult = resolveKnownLeaveDayHours({
+    allowanceConfig: params.allowanceConfig,
+    shiftTypes: params.shiftTypes,
+    rotaConfig: params.rotaConfig,
+    rotaPatterns: params.rotaPatterns,
+  });
+
   const bounds = resolveLeaveYearBounds(
     params.todayIso,
     cfg.leaveYearStartMonth,
@@ -463,7 +570,7 @@ export function computeLeaveBalanceSummary(params: {
   );
 
   const shiftTypesById = indexShiftTypes(params.shiftTypes);
-  const fallbackHours = params.fallbackShiftHours ?? 8;
+  const effectiveHoursPerDay = knownHoursResult.hours ?? params.fallbackShiftHours ?? 8;
 
   const leaveOverrides = params.dayOverrides
     .filter(
@@ -474,62 +581,239 @@ export function computeLeaveBalanceSummary(params: {
     )
     .sort((a, b) => a.date.localeCompare(b.date));
 
-  let taken = 0;
-  let booked = 0;
+  let takenDays = 0;
+  let takenHours = 0;
+  let bookedDays = 0;
+  let bookedHours = 0;
+  let pendingDays = 0;
+  let pendingHours = 0;
   let takenDaysCount = 0;
   let bookedDaysCount = 0;
 
-  const entries: LeaveEntryItem[] = leaveOverrides.map((ov) => {
+  const round2 = (n: number) => Math.round(n * 100) / 100;
+  const countedOverrideDates = new Set<string>();
+  const entries: LeaveEntryItem[] = [];
+
+  // 1. Count annual leave from dayOverrides first (single source per calendar date)
+  for (const ov of leaveOverrides) {
+    if (countedOverrideDates.has(ov.date)) continue;
+    countedOverrideDates.add(ov.date);
+
     const base = resolveBasePatternShiftForDate(
       ov.date,
       params.rotaConfig,
       shiftTypesById,
       params.rotaPatterns ?? []
     );
-    const hoursEquivalent = base
-      ? Math.round((base.paidMinutes / 60) * 100) / 100
-      : fallbackHours;
-    const isTaken = ov.date <= params.todayIso;
-    const unitDelta = cfg.unit === 'hours' ? hoursEquivalent : 1;
+    const hoursEquivalent =
+      typeof ov.leaveHours === 'number' && ov.leaveHours > 0
+        ? round2(ov.leaveHours)
+        : base
+          ? round2(base.paidMinutes / 60)
+          : effectiveHoursPerDay;
 
-    if (isTaken) {
-      taken += unitDelta;
+    const status: 'approved' | 'requested' =
+      ov.leaveStatus === 'requested' ? 'requested' : 'approved';
+    const isTaken = status === 'approved' && ov.date <= params.todayIso;
+
+    if (status === 'requested') {
+      pendingDays += 1;
+      pendingHours += hoursEquivalent;
+    } else if (isTaken) {
+      takenDays += 1;
+      takenHours += hoursEquivalent;
       takenDaysCount += 1;
     } else {
-      booked += unitDelta;
+      bookedDays += 1;
+      bookedHours += hoursEquivalent;
       bookedDaysCount += 1;
     }
 
-    return {
+    entries.push({
       date: ov.date,
       note: ov.note,
       isTaken,
+      status,
+      source: 'override',
       baseShiftName: base ? base.shiftType.name : null,
       hoursEquivalent,
       dayValue: 1,
-    };
-  });
+    });
+  }
 
-  const round2 = (n: number) => Math.round(n * 100) / 100;
-  const totalEntitlement = round2(cfg.annualAllowance + cfg.carriedOver);
+  // 2. Fold in leaveRequests for dates not already counted via dayOverrides (no double-counting!)
+  const countedRequestDates = new Set<string>(countedOverrideDates);
+  for (const req of params.leaveRequests ?? []) {
+    if (req.status === 'declined') continue;
+    if (req.endDate < bounds.startDate || req.startDate > bounds.endDate) continue;
+
+    // Resolve exact dates belonging to this request within the leave year
+    let reqDates: string[] = [];
+    if (req.dates && req.dates.length > 0) {
+      reqDates = Array.from(new Set(req.dates))
+        .filter((d) => d >= bounds.startDate && d <= bounds.endDate)
+        .sort();
+    } else if (req.startDate && req.endDate) {
+      const clampedStart = req.startDate < bounds.startDate ? bounds.startDate : req.startDate;
+      const clampedEnd = req.endDate > bounds.endDate ? bounds.endDate : req.endDate;
+      const span = Math.min(90, Math.max(1, diffDays(clampedStart, clampedEnd) + 1));
+      for (let i = 0; i < span; i++) {
+        reqDates.push(addDays(clampedStart, i));
+      }
+    }
+
+    const uncoveredDates = reqDates.filter((d) => !countedRequestDates.has(d));
+    if (uncoveredDates.length === 0) continue;
+
+    for (const d of uncoveredDates) {
+      countedRequestDates.add(d);
+    }
+
+    const totalSpanCount = Math.max(1, reqDates.length);
+    const uncoveredRatio = uncoveredDates.length / totalSpanCount;
+    const reqHoursPerDay =
+      typeof req.hoursPerDay === 'number' && req.hoursPerDay > 0
+        ? req.hoursPerDay
+        : effectiveHoursPerDay;
+
+    // Derive total days & hours for this request accurately
+    let reqTotalDays: number;
+    let reqTotalHours: number;
+    if (cfg.unit === 'hours' && !(req.dates && req.dates.length > 0)) {
+      reqTotalHours =
+        typeof req.deductionHours === 'number' && req.deductionHours > 0
+          ? req.deductionHours
+          : req.deductionAmount;
+      reqTotalDays = reqHoursPerDay > 0 ? reqTotalHours / reqHoursPerDay : uncoveredDates.length;
+    } else {
+      reqTotalDays =
+        req.dates && req.dates.length > 0
+          ? req.dates.length
+          : req.deductionAmount > 0
+            ? req.deductionAmount
+            : totalSpanCount;
+      reqTotalHours =
+        typeof req.deductionHours === 'number' && req.deductionHours > 0
+          ? req.deductionHours
+          : reqTotalDays * reqHoursPerDay;
+    }
+
+    const uncoveredDays = round2(reqTotalDays * uncoveredRatio);
+    const uncoveredHours = round2(reqTotalHours * uncoveredRatio);
+
+    if (req.status === 'approved') {
+      const takenDatesCount = uncoveredDates.filter((d) => d <= params.todayIso).length;
+      const bookedDatesCount = uncoveredDates.length - takenDatesCount;
+      const takenFraction = takenDatesCount / uncoveredDates.length;
+      const bookedFraction = bookedDatesCount / uncoveredDates.length;
+
+      takenDays += uncoveredDays * takenFraction;
+      takenHours += uncoveredHours * takenFraction;
+      takenDaysCount += takenDatesCount;
+
+      bookedDays += uncoveredDays * bookedFraction;
+      bookedHours += uncoveredHours * bookedFraction;
+      bookedDaysCount += bookedDatesCount;
+
+      const perDateDays = uncoveredDays / uncoveredDates.length;
+      const perDateHours = uncoveredHours / uncoveredDates.length;
+      for (const d of uncoveredDates) {
+        entries.push({
+          date: d,
+          note: req.title || req.note,
+          isTaken: d <= params.todayIso,
+          status: 'approved',
+          source: 'request',
+          baseShiftName: null,
+          hoursEquivalent: round2(perDateHours),
+          dayValue: round2(perDateDays),
+        });
+      }
+    } else {
+      // 'requested' or 'planned' — NEVER count as taken or booked!
+      pendingDays += uncoveredDays;
+      pendingHours += uncoveredHours;
+
+      const perDateDays = uncoveredDays / uncoveredDates.length;
+      const perDateHours = uncoveredHours / uncoveredDates.length;
+      for (const d of uncoveredDates) {
+        entries.push({
+          date: d,
+          note: req.title || req.note,
+          isTaken: false,
+          status: 'requested',
+          source: 'request',
+          baseShiftName: null,
+          hoursEquivalent: round2(perDateHours),
+          dayValue: round2(perDateDays),
+        });
+      }
+    }
+  }
+
+  entries.sort((a, b) => a.date.localeCompare(b.date));
+
+  const takenDaysR = round2(takenDays);
+  const takenHoursR = round2(takenHours);
+  const bookedDaysR = round2(bookedDays);
+  const bookedHoursR = round2(bookedHours);
+  const pendingDaysR = round2(pendingDays);
+  const pendingHoursR = round2(pendingHours);
+  const usedDaysR = round2(takenDaysR + bookedDaysR);
+  const usedHoursR = round2(takenHoursR + bookedHoursR);
+
+  const taken = cfg.unit === 'hours' ? takenHoursR : takenDaysR;
+  const booked = cfg.unit === 'hours' ? bookedHoursR : bookedDaysR;
+  const totalEntitlement = hasAllowance ? round2(cfg.annualAllowance + cfg.carriedOver) : 0;
   const usedTotal = round2(taken + booked);
-  const remaining = round2(totalEntitlement - usedTotal);
+  const remaining = hasAllowance ? round2(totalEntitlement - usedTotal) : 0;
+
+  let remainingDays: number | null = null;
+  let remainingHours: number | null = null;
+  if (hasAllowance) {
+    if (cfg.unit === 'hours') {
+      remainingHours = remaining;
+      remainingDays =
+        knownHoursResult.hours && knownHoursResult.hours > 0
+          ? round2(remaining / knownHoursResult.hours)
+          : round2(remaining / effectiveHoursPerDay);
+    } else {
+      remainingDays = remaining;
+      remainingHours =
+        knownHoursResult.hours && knownHoursResult.hours > 0
+          ? round2(remaining * knownHoursResult.hours)
+          : null;
+    }
+  }
 
   return {
     unit: cfg.unit,
     isConfigured: Boolean(params.allowanceConfig),
+    hasAllowance,
+    hoursPerLeaveDay: knownHoursResult.hours,
+    hoursPerLeaveDayKnown: knownHoursResult.hours !== null,
     leaveYearStart: bounds.startDate,
     leaveYearEnd: bounds.endDate,
     leaveYearLabel: bounds.label,
-    annualAllowance: cfg.annualAllowance,
-    carriedOver: cfg.carriedOver,
+    annualAllowance: hasAllowance ? cfg.annualAllowance : 0,
+    carriedOver: hasAllowance ? cfg.carriedOver : 0,
     totalEntitlement,
-    taken: round2(taken),
-    booked: round2(booked),
+    taken,
+    booked,
     usedTotal,
     remaining,
     takenDaysCount,
     bookedDaysCount,
+    takenDays: takenDaysR,
+    takenHours: takenHoursR,
+    bookedDays: bookedDaysR,
+    bookedHours: bookedHoursR,
+    pendingDays: pendingDaysR,
+    pendingHours: pendingHoursR,
+    usedDays: usedDaysR,
+    usedHours: usedHoursR,
+    remainingDays,
+    remainingHours,
     entries,
   };
 }
@@ -539,6 +823,16 @@ export function formatLeaveAmount(value: number, unit: LeaveAllowanceUnit): stri
   const numStr = Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
   if (unit === 'hours') return `${numStr}h`;
   return `${numStr} ${Math.abs(rounded) === 1 ? 'day' : 'days'}`;
+}
+
+export function formatLeaveDaysAndHours(
+  days: number,
+  hours: number | null,
+  showHours = true
+): string {
+  const daysStr = formatLeaveAmount(days, 'days');
+  if (!showHours || hours === null) return daysStr;
+  return `${daysStr} · ${formatLeaveAmount(hours, 'hours')}`;
 }
 
 export function formatSignedMinutes(deltaMinutes: number): string {

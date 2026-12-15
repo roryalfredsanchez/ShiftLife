@@ -2,6 +2,7 @@ import { deleteUser, reauthenticateWithPopup, type User } from 'firebase/auth';
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   type DocumentData,
   getDoc,
@@ -22,6 +23,7 @@ import type {
   AvailabilityStatus,
   BillSplitMode,
   Budget,
+  CombinedCalendarViewStyle,
   CoupleIdea,
   CoupleIdeaCategory,
   CoupleIdeaDuration,
@@ -35,6 +37,7 @@ import type {
   Goal,
   GroceryCategory,
   Habit,
+  HomeTileConfig,
   HouseholdNote,
   HouseholdNoteKind,
   LeaveAllowanceConfig,
@@ -64,6 +67,7 @@ import type {
   RotaConfig,
   RotaPattern,
   SavingsGoal,
+  SevenDayViewStyle,
   SharedBill,
   SharedEvent,
   SharedSavingsGoal,
@@ -97,11 +101,17 @@ import { clearOfflineRotaCache } from '../utils/offlineRotaCache';
 import { DEFAULT_TIME_ZONE } from '../utils/rotaEngine';
 import { sanitizeSimpleLabel, type IcsPreviewItem } from '../utils/icsParser';
 import {
+  groupContiguousLeaveDates,
   makeRosterCodeDocId,
   normalizeRosterCode,
   resolveDraftUtcRange,
   type RosterDraftItem,
 } from '../utils/rosterImport';
+import {
+  encodeHomeLayout,
+  resolveCombinedCalendarViewStyle,
+  resolveSevenDayViewStyle,
+} from '../utils/homeLayout';
 
 // ============================================================================
 // USER ACCOUNT & AVAILABILITY BOOTSTRAP
@@ -228,6 +238,36 @@ export async function updateAiAssistantPreference(
       aiAssistantEnabled: Boolean(enabled),
       updatedAt: serverTimestamp(),
     });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function updateUserViewPreferences(
+  uid: string,
+  updates: {
+    sevenDayViewStyle?: SevenDayViewStyle;
+    combinedCalendarViewStyle?: CombinedCalendarViewStyle;
+    homeLayout?: HomeTileConfig[];
+  }
+): Promise<void> {
+  const path = `users/${uid}`;
+  const payload: Record<string, unknown> = {
+    updatedAt: serverTimestamp(),
+  };
+  if (updates.sevenDayViewStyle !== undefined) {
+    payload.sevenDayViewStyle = resolveSevenDayViewStyle(updates.sevenDayViewStyle);
+  }
+  if (updates.combinedCalendarViewStyle !== undefined) {
+    payload.combinedCalendarViewStyle = resolveCombinedCalendarViewStyle(
+      updates.combinedCalendarViewStyle
+    );
+  }
+  if (updates.homeLayout !== undefined) {
+    payload.homeLayout = encodeHomeLayout(updates.homeLayout);
+  }
+  try {
+    await updateDoc(doc(db, 'users', uid), payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -508,20 +548,36 @@ export async function importIcsShiftsBatch(
   uid: string,
   items: IcsPreviewItem[]
 ): Promise<{ created: number; updated: number }> {
-  const toSave = items.filter((item) => item.selected && item.status !== 'unchanged');
-  if (toSave.length === 0) return { created: 0, updated: 0 };
+  const toSaveRaw = items.filter((item) => item.selected && item.status !== 'unchanged');
+  if (toSaveRaw.length === 0) return { created: 0, updated: 0 };
+
+  // Deduplicate by docId inside a single batch so duplicate UIDs never collide
+  const dedupedByDocId = new Map<string, IcsPreviewItem>();
+  for (const item of toSaveRaw) {
+    const docId = item.existingShiftId || item.entry.docId;
+    dedupedByDocId.set(docId, item);
+  }
+  const toSave = Array.from(dedupedByDocId.entries());
 
   let created = 0;
   let updated = 0;
 
   try {
-    const chunkSize = 200;
+    const chunkSize = 100;
     for (let i = 0; i < toSave.length; i += chunkSize) {
       const slice = toSave.slice(i, i + chunkSize);
-      const batch = writeBatch(db);
 
-      for (const item of slice) {
-        const docId = item.existingShiftId || item.entry.docId;
+      // Verify actual document existence so re-imports ALWAYS update in place instead of failing createdAt immutability
+      const existsFlags = await Promise.all(
+        slice.map(async ([docId, item]) => {
+          if (item.status === 'updated' && item.existingShiftId) return true;
+          const snap = await getDoc(doc(db, 'users', uid, 'partnerShifts', docId));
+          return snap.exists();
+        })
+      );
+
+      const batch = writeBatch(db);
+      slice.forEach(([docId, item], idx) => {
         const ref = doc(db, 'users', uid, 'partnerShifts', docId);
         const fields = {
           title: clampStr(item.entry.title, 100) || 'Duty',
@@ -535,7 +591,7 @@ export async function importIcsShiftsBatch(
           externalUid: clampStr(item.entry.externalUid, 128),
         };
 
-        if (item.status === 'updated' && item.existingShiftId) {
+        if (existsFlags[idx]) {
           batch.update(ref, {
             ...fields,
             updatedAt: serverTimestamp(),
@@ -550,7 +606,7 @@ export async function importIcsShiftsBatch(
           });
           created++;
         }
-      }
+      });
 
       await batch.commit();
     }
@@ -570,6 +626,8 @@ export interface RosterCodeFormInput {
   startTime: string;
   endTime: string;
   shiftCategory: ShiftCategory;
+  color?: ShiftColor;
+  isAnnualLeave?: boolean;
 }
 
 /**
@@ -585,7 +643,8 @@ export async function saveRosterCode(
     throw new Error('Enter a roster code (letters, numbers, or short symbols).');
   }
   const cleanLabel = clampStr(sanitizeSimpleLabel(input.label || cleanCode), 60) || cleanCode;
-  const isOff = Boolean(input.isOff);
+  const isAnnualLeave = Boolean(input.isAnnualLeave);
+  const isOff = isAnnualLeave ? true : Boolean(input.isOff);
   const isAwayFromHome = isOff ? false : Boolean(input.isAwayFromHome);
   const timeRe = /^([01]\d|2[0-3]):[0-5]\d$/;
   const startTime = isOff || !timeRe.test(input.startTime) ? '' : input.startTime;
@@ -601,7 +660,7 @@ export async function saveRosterCode(
   const codeId = input.id || makeRosterCodeDocId(cleanCode);
   const ref = doc(db, 'users', uid, 'rosterCodes', codeId);
 
-  const fields = {
+  const fields: Record<string, unknown> = {
     code: cleanCode,
     label: cleanLabel,
     isOff,
@@ -609,7 +668,11 @@ export async function saveRosterCode(
     startTime,
     endTime,
     shiftCategory,
+    isAnnualLeave,
   };
+  if (input.color) {
+    fields.color = input.color;
+  }
 
   try {
     const existing = await getDoc(ref);
@@ -630,7 +693,15 @@ export async function saveRosterCode(
     return {
       id: codeId,
       ownerId: uid,
-      ...fields,
+      code: cleanCode,
+      label: cleanLabel,
+      isOff,
+      isAwayFromHome,
+      startTime,
+      endTime,
+      shiftCategory,
+      color: input.color,
+      isAnnualLeave,
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `users/${uid}/rosterCodes/${codeId}`);
@@ -645,21 +716,103 @@ export async function deleteRosterCode(uid: string, codeId: string): Promise<voi
   }
 }
 
+export async function clearAllRosterCodes(uid: string, codeIds: string[]): Promise<number> {
+  const uniqueIds = Array.from(new Set(codeIds.filter((id) => typeof id === 'string' && id.length > 0)));
+  if (uniqueIds.length === 0) return 0;
+  try {
+    const CHUNK = 400;
+    for (let i = 0; i < uniqueIds.length; i += CHUNK) {
+      const batch = writeBatch(db);
+      for (const id of uniqueIds.slice(i, i + CHUNK)) {
+        batch.delete(doc(db, 'users', uid, 'rosterCodes', id));
+      }
+      await batch.commit();
+    }
+    return uniqueIds.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `users/${uid}/rosterCodes`);
+  }
+}
+
+export async function resetLeaveImportRules(
+  uid: string,
+  currentAllowance?: LeaveAllowanceConfig | null
+): Promise<void> {
+  const ref = doc(db, 'users', uid, 'leaveAllowance', 'current');
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return;
+    await updateDoc(ref, {
+      unit: currentAllowance?.unit ?? 'days',
+      annualAllowance: clampNum(Number(currentAllowance?.annualAllowance) || 0, 0, 3000),
+      carriedOver: clampNum(Number(currentAllowance?.carriedOver) || 0, -500, 1000),
+      leaveYearStartMonth: clampNum(Math.round(currentAllowance?.leaveYearStartMonth ?? 4), 1, 12),
+      leaveYearStartDay: clampNum(Math.round(currentAllowance?.leaveYearStartDay ?? 1), 1, 28),
+      ukRegion: currentAllowance?.ukRegion ?? 'england-and-wales',
+      leaveCodes: ['AL'],
+      hoursPerLeaveDay: deleteField(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}/leaveAllowance/current`);
+  }
+}
+
+export interface RosterImportCommitOptions {
+  importBatchId?: string;
+  importFileName?: string;
+  leaveOptions?: {
+    leaveStatus: 'requested' | 'approved';
+    hoursPerLeaveDay: number;
+    createLeaveRequests: boolean;
+    leaveRequestTitle?: string;
+    leaveUnit?: LeaveAllowanceUnit;
+    existingDayOverrides?: DayOverride[];
+    existingLeaveRequests?: LeaveRequest[];
+  };
+  colorGroupsToRemember?: Array<{
+    persistCode: string;
+    label: string;
+    startTime: string;
+    endTime: string;
+    shiftCategory: ShiftCategory;
+    isAwayFromHome: boolean;
+    isAnnualLeave: boolean;
+    color: ShiftColor;
+  }>;
+}
+
 /**
- * Commits confirmed screenshot or `.ics` roster drafts into the signed-in user's OWN
- * `users/{uid}/partnerShifts` collection.
- * - Stores ONLY UTC times and a simple sanitized label (never stores screenshots or employer metadata).
- * - Updates matched existing entries in place so re-importing never creates duplicates.
+ * Commits confirmed screenshot or `.ics` roster drafts into the signed-in user's OWN collections:
+ * - Shifts -> `users/{uid}/partnerShifts` (with saved colour, code, and import file metadata)
+ * - Annual leave -> `users/{uid}/dayOverrides/{date}` (+ optional deterministic `leaveRequests`)
+ * - Remembered colour groups -> `users/{uid}/rosterCodes` so future uploads remember colour choices.
  */
 export async function commitRosterImportBatch(
   uid: string,
-  drafts: RosterDraftItem[]
-): Promise<{ created: number; updated: number; skippedOff: number }> {
+  drafts: RosterDraftItem[],
+  options?: RosterImportCommitOptions
+): Promise<{
+  created: number;
+  updated: number;
+  skippedOff: number;
+  leaveDaysSaved: number;
+  leaveRequestsSaved: number;
+}> {
   let skippedOff = 0;
-  const actionable: Array<{ draft: RosterDraftItem; startUtcIso: string; endUtcIso: string }> = [];
+  const actionableShifts: Array<{ draft: RosterDraftItem; startUtcIso: string; endUtcIso: string }> = [];
+  const actionableLeaveDrafts: RosterDraftItem[] = [];
 
   for (const draft of drafts) {
     if (!draft.selected) continue;
+    if (draft.isAnnualLeave) {
+      if (draft.matchStatus === 'unchanged') continue;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(draft.startDate)) {
+        throw new Error(`Check the date for annual leave "${draft.label || 'AL'}" before saving.`);
+      }
+      actionableLeaveDrafts.push(draft);
+      continue;
+    }
     if (draft.isOff) {
       skippedOff++;
       continue;
@@ -671,31 +824,52 @@ export async function commitRosterImportBatch(
         `Check dates and times for "${draft.label || draft.rawCode || 'duty'}" before saving.`
       );
     }
-    actionable.push({
+    actionableShifts.push({
       draft,
       startUtcIso: new Date(range.startUtcMs).toISOString(),
       endUtcIso: new Date(range.endUtcMs).toISOString(),
     });
   }
 
-  if (actionable.length === 0) {
-    return { created: 0, updated: 0, skippedOff };
-  }
+  const batchId = clampStr(options?.importBatchId || makeSafeId('imp'), 128);
+  const fileName = clampStr(options?.importFileName || '', 120);
 
   let created = 0;
   let updated = 0;
+  let leaveDaysSaved = 0;
+  let leaveRequestsSaved = 0;
 
   try {
-    const chunkSize = 200;
-    for (let i = 0; i < actionable.length; i += chunkSize) {
-      const slice = actionable.slice(i, i + chunkSize);
-      const batch = writeBatch(db);
+    // 1. Save regular shifts & trips to partnerShifts (deduped by docId, verified create vs update)
+    const uniqueShiftsByDocId = new Map<
+      string,
+      { draft: RosterDraftItem; startUtcIso: string; endUtcIso: string }
+    >();
+    for (const item of actionableShifts) {
+      const docId = item.draft.matchedShiftId || item.draft.docId;
+      uniqueShiftsByDocId.set(docId, item);
+    }
+    const dedupedShifts = Array.from(uniqueShiftsByDocId.entries());
 
-      for (const { draft, startUtcIso, endUtcIso } of slice) {
-        const docId = draft.matchedShiftId || draft.docId;
+    const chunkSize = 100;
+    for (let i = 0; i < dedupedShifts.length; i += chunkSize) {
+      const slice = dedupedShifts.slice(i, i + chunkSize);
+
+      // Verify existence for docs not already known to be updates so re-imports never fail on createdAt
+      const existsFlags = await Promise.all(
+        slice.map(async ([docId, { draft }]) => {
+          if (draft.matchStatus === 'updated' && draft.matchedShiftId) return true;
+          const snap = await getDoc(doc(db, 'users', uid, 'partnerShifts', docId));
+          return snap.exists();
+        })
+      );
+
+      const batch = writeBatch(db);
+      slice.forEach(([docId, { draft, startUtcIso, endUtcIso }], idx) => {
         const ref = doc(db, 'users', uid, 'partnerShifts', docId);
         const isAway = Boolean(draft.isAwayFromHome);
-        const fields = {
+        const cleanCode = draft.rawCode ? clampStr(normalizeRosterCode(draft.rawCode), 24) : '';
+        const fields: Record<string, unknown> = {
           title: clampStr(sanitizeSimpleLabel(draft.label || draft.rawCode || 'Duty'), 100) || 'Duty',
           kind: (isAway ? 'trip' : draft.kind) as ShiftKind,
           shiftCategory: (isAway ? 'travel' : draft.shiftCategory === 'off' ? 'day' : draft.shiftCategory) as ShiftCategory,
@@ -706,8 +880,12 @@ export async function commitRosterImportBatch(
           source: draft.source,
           externalUid: clampStr(draft.externalUid, 128),
         };
+        if (draft.color) fields.color = draft.color;
+        if (cleanCode) fields.code = cleanCode;
+        if (batchId) fields.importBatchId = batchId;
+        if (fileName) fields.importFileName = fileName;
 
-        if (draft.matchStatus === 'updated' && draft.matchedShiftId) {
+        if (existsFlags[idx]) {
           batch.update(ref, {
             ...fields,
             updatedAt: serverTimestamp(),
@@ -722,14 +900,196 @@ export async function commitRosterImportBatch(
           });
           created++;
         }
-      }
+      });
 
       await batch.commit();
     }
 
-    return { created, updated, skippedOff };
+    // 2. Save annual leave days idempotently to dayOverrides/{date} + optional LeaveRequests
+    if (actionableLeaveDrafts.length > 0) {
+      const leaveOpts = options?.leaveOptions;
+      const leaveStatus: 'requested' | 'approved' = leaveOpts?.leaveStatus ?? 'approved';
+      const hoursPerDay = clampNum(Number(leaveOpts?.hoursPerLeaveDay) || 8, 0.5, 24);
+      const existingOvDates = new Set(
+        (leaveOpts?.existingDayOverrides ?? []).map((ov) => ov.date)
+      );
+
+      // Deduplicate by date inside the current batch
+      const uniqueLeaveByDate = new Map<string, RosterDraftItem>();
+      for (const d of actionableLeaveDrafts) {
+        if (!uniqueLeaveByDate.has(d.startDate)) {
+          uniqueLeaveByDate.set(d.startDate, d);
+        }
+      }
+
+      const leaveDates = Array.from(uniqueLeaveByDate.keys()).sort();
+      const ovExistsFlags = await Promise.all(
+        leaveDates.map(async (dateKey) => {
+          if (existingOvDates.has(dateKey)) return true;
+          const snap = await getDoc(doc(db, 'users', uid, 'dayOverrides', dateKey));
+          return snap.exists();
+        })
+      );
+
+      const batch = writeBatch(db);
+      leaveDates.forEach((dateKey, idx) => {
+        const draft = uniqueLeaveByDate.get(dateKey)!;
+        const ovRef = doc(db, 'users', uid, 'dayOverrides', dateKey);
+        const ovFields = {
+          overrideType: 'annual_leave' as DayOverrideType,
+          shiftTypeId: '',
+          customLabel: clampStr(draft.label || 'Annual Leave', 60) || 'Annual Leave',
+          startTime: '',
+          endTime: '',
+          unpaidBreakMinutes: 0,
+          note: fileName ? clampStr(`Imported from ${fileName}`, 400) : 'Imported from roster',
+          leaveStatus,
+          leaveHours: hoursPerDay,
+          updatedAt: serverTimestamp(),
+        };
+        if (ovExistsFlags[idx]) {
+          batch.update(ovRef, ovFields);
+        } else {
+          batch.set(ovRef, {
+            ownerId: uid,
+            date: dateKey,
+            ...ovFields,
+            createdAt: serverTimestamp(),
+          });
+        }
+        leaveDaysSaved++;
+      });
+      await batch.commit();
+
+      if (leaveOpts?.createLeaveRequests) {
+        const spans = groupContiguousLeaveDates(leaveDates);
+        const existingReqs = leaveOpts.existingLeaveRequests ?? [];
+        for (const span of spans) {
+          const existingMatch = existingReqs.find(
+            (r) =>
+              r.id === span.docId ||
+              r.sourceKey === span.sourceKey ||
+              (r.startDate === span.startDate && r.endDate === span.endDate && r.status !== 'declined')
+          );
+          const totalDays = span.dates.length;
+          const totalHours = Math.round(totalDays * hoursPerDay * 100) / 100;
+          const deductionAmount = leaveOpts.leaveUnit === 'hours' ? totalHours : totalDays;
+          const reqTitle =
+            clampStr(leaveOpts.leaveRequestTitle || 'Annual leave', 100) || 'Annual leave';
+
+          await saveLeaveRequest(uid, {
+            id: existingMatch?.id || span.docId,
+            upsert: !existingMatch,
+            title: existingMatch?.title || reqTitle,
+            startDate: span.startDate,
+            endDate: span.endDate,
+            deductionAmount,
+            deductionHours: totalHours,
+            hoursPerDay,
+            dates: span.dates,
+            sourceKey: span.sourceKey,
+            status: leaveStatus,
+            note: existingMatch?.note || (fileName ? `Imported from ${fileName}` : 'Imported from roster'),
+            shareWithPartner: Boolean(existingMatch?.sharedEventId),
+            existingSharedEventId: existingMatch?.sharedEventId || '',
+          });
+          leaveRequestsSaved++;
+        }
+      }
+    }
+
+    // 3. Persist remembered colour groups into rosterCodes (non-fatal if skipped)
+    if (options?.colorGroupsToRemember && options.colorGroupsToRemember.length > 0) {
+      for (const grp of options.colorGroupsToRemember) {
+        const code = normalizeRosterCode(grp.persistCode);
+        if (!code) continue;
+        try {
+          await saveRosterCode(uid, {
+            code,
+            label: grp.label || code,
+            isOff: grp.isAnnualLeave ? true : false,
+            isAwayFromHome: grp.isAnnualLeave ? false : grp.isAwayFromHome,
+            startTime: grp.isAnnualLeave ? '' : grp.startTime,
+            endTime: grp.isAnnualLeave ? '' : grp.endTime,
+            shiftCategory: grp.isAnnualLeave ? 'off' : grp.shiftCategory,
+            color: grp.color,
+            isAnnualLeave: grp.isAnnualLeave,
+          });
+        } catch {
+          // Non-fatal: shifts are already committed cleanly
+        }
+      }
+    }
+
+    return { created, updated, skippedOff, leaveDaysSaved, leaveRequestsSaved };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `users/${uid}/partnerShifts/roster_import`);
+  }
+}
+
+export async function deleteImportBatchShifts(uid: string, shiftIds: string[]): Promise<number> {
+  if (shiftIds.length === 0) return 0;
+  try {
+    const chunkSize = 400;
+    for (let i = 0; i < shiftIds.length; i += chunkSize) {
+      const slice = shiftIds.slice(i, i + chunkSize);
+      const batch = writeBatch(db);
+      for (const id of slice) {
+        batch.delete(doc(db, 'users', uid, 'partnerShifts', id));
+      }
+      await batch.commit();
+    }
+    return shiftIds.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `users/${uid}/partnerShifts/import_batch`);
+  }
+}
+
+export async function updateMatchingImportedShiftColors(
+  uid: string,
+  shiftIds: string[],
+  color: ShiftColor
+): Promise<void> {
+  if (shiftIds.length === 0) return;
+  try {
+    const chunkSize = 400;
+    for (let i = 0; i < shiftIds.length; i += chunkSize) {
+      const slice = shiftIds.slice(i, i + chunkSize);
+      const batch = writeBatch(db);
+      for (const id of slice) {
+        batch.update(doc(db, 'users', uid, 'partnerShifts', id), {
+          color,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}/partnerShifts/recolor`);
+  }
+}
+
+export async function updateMatchingManualShiftColors(
+  uid: string,
+  shiftIds: string[],
+  color: ShiftColor
+): Promise<void> {
+  if (shiftIds.length === 0) return;
+  try {
+    const chunkSize = 400;
+    for (let i = 0; i < shiftIds.length; i += chunkSize) {
+      const slice = shiftIds.slice(i, i + chunkSize);
+      const batch = writeBatch(db);
+      for (const id of slice) {
+        batch.update(doc(db, 'users', uid, 'manualShifts', id), {
+          color,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}/manualShifts/recolor`);
   }
 }
 
@@ -745,12 +1105,22 @@ export interface EventFormInput {
   location: string;
   note: string;
   isShared: boolean;
+  linkedShiftDate?: string;
+  linkedShiftLabel?: string;
 }
 
 export async function createEventOrReminder(uid: string, input: EventFormInput): Promise<string> {
   const eventId = makeSafeId('evt');
   const colName = input.isShared ? 'sharedEvents' : 'privateEvents';
   const ref = doc(db, 'users', uid, colName, eventId);
+  const linkedShiftDate =
+    input.linkedShiftDate && /^\d{4}-\d{2}-\d{2}$/.test(input.linkedShiftDate)
+      ? input.linkedShiftDate
+      : '';
+  const linkedShiftLabel = clampStr(input.linkedShiftLabel || '', 100);
+  const linkFields: Record<string, unknown> = {};
+  if (linkedShiftDate) linkFields.linkedShiftDate = linkedShiftDate;
+  if (linkedShiftLabel) linkFields.linkedShiftLabel = linkedShiftLabel;
 
   try {
     if (input.isShared) {
@@ -763,6 +1133,7 @@ export async function createEventOrReminder(uid: string, input: EventFormInput):
         location: clampStr(input.location, 100),
         sharedNote: clampStr(input.note, 400),
         completed: false,
+        ...linkFields,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -776,6 +1147,7 @@ export async function createEventOrReminder(uid: string, input: EventFormInput):
         location: clampStr(input.location, 100),
         notes: clampStr(input.note, 1000),
         completed: false,
+        ...linkFields,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -811,6 +1183,13 @@ export async function moveEventPrivacy(
   const batch = writeBatch(db);
   const privateRef = doc(db, 'users', uid, 'privateEvents', event.id);
   const sharedRef = doc(db, 'users', uid, 'sharedEvents', event.id);
+  const linkFields: Record<string, unknown> = {};
+  if (event.linkedShiftDate && /^\d{4}-\d{2}-\d{2}$/.test(event.linkedShiftDate)) {
+    linkFields.linkedShiftDate = event.linkedShiftDate;
+  }
+  if (event.linkedShiftLabel) {
+    linkFields.linkedShiftLabel = clampStr(event.linkedShiftLabel, 100);
+  }
 
   try {
     if (currentlyShared) {
@@ -825,6 +1204,7 @@ export async function moveEventPrivacy(
         location: clampStr(sh.location, 100),
         notes: clampStr(sh.sharedNote, 1000),
         completed: sh.completed,
+        ...linkFields,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -840,6 +1220,7 @@ export async function moveEventPrivacy(
         location: clampStr(pr.location, 100),
         sharedNote: clampStr(pr.notes, 400),
         completed: pr.completed,
+        ...linkFields,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -2678,10 +3059,13 @@ export async function saveLeaveAllowance(
     leaveYearStartMonth: number;
     leaveYearStartDay: number;
     ukRegion?: UkBankHolidayRegion;
+    hasAllowance?: boolean;
+    hoursPerLeaveDay?: number;
+    leaveCodes?: string[];
   }
 ): Promise<void> {
   const ref = doc(db, 'users', uid, 'leaveAllowance', 'current');
-  const payload = {
+  const payload: Record<string, unknown> = {
     unit: input.unit,
     annualAllowance: clampNum(Number(input.annualAllowance) || 0, 0, 3000),
     carriedOver: clampNum(Number(input.carriedOver) || 0, -500, 1000),
@@ -2690,6 +3074,22 @@ export async function saveLeaveAllowance(
     ukRegion: input.ukRegion ?? 'england-and-wales',
     updatedAt: serverTimestamp(),
   };
+
+  if (typeof input.hasAllowance === 'boolean') {
+    payload.hasAllowance = input.hasAllowance;
+  }
+  if (typeof input.hoursPerLeaveDay === 'number' && Number.isFinite(input.hoursPerLeaveDay)) {
+    payload.hoursPerLeaveDay = clampNum(Math.round(input.hoursPerLeaveDay * 100) / 100, 0.5, 24);
+  }
+  if (Array.isArray(input.leaveCodes)) {
+    payload.leaveCodes = Array.from(
+      new Set(
+        input.leaveCodes
+          .map((c) => normalizeRosterCode(String(c || '')))
+          .filter((c) => c.length >= 1 && c.length <= 24)
+      )
+    ).slice(0, 20);
+  }
 
   try {
     const snap = await getDoc(ref);
@@ -2730,17 +3130,21 @@ export async function saveLeaveRequest(
   uid: string,
   input: {
     id?: string;
+    upsert?: boolean;
     title: string;
     startDate: string;
     endDate: string;
     deductionAmount: number;
+    deductionHours?: number;
+    hoursPerDay?: number;
+    dates?: string[];
+    sourceKey?: string;
     status: LeaveRequestStatus;
     note: string;
     shareWithPartner?: boolean;
     existingSharedEventId?: string;
   }
 ): Promise<string> {
-  const isUpdate = Boolean(input.id);
   const requestId = input.id || makeSafeId('lvr');
   const startDate = clampStr(input.startDate, 10);
   const endDate = clampStr(input.endDate, 10) >= startDate ? clampStr(input.endDate, 10) : startDate;
@@ -2781,7 +3185,7 @@ export async function saveLeaveRequest(
   }
 
   const ref = doc(db, 'users', uid, 'leaveRequests', requestId);
-  const fields = {
+  const fields: Record<string, unknown> = {
     title: cleanTitle,
     startDate,
     endDate,
@@ -2792,8 +3196,30 @@ export async function saveLeaveRequest(
     updatedAt: serverTimestamp(),
   };
 
+  if (typeof input.deductionHours === 'number' && Number.isFinite(input.deductionHours)) {
+    fields.deductionHours = clampNum(Math.round(input.deductionHours * 100) / 100, 0, 2400);
+  }
+  if (typeof input.hoursPerDay === 'number' && Number.isFinite(input.hoursPerDay)) {
+    fields.hoursPerDay = clampNum(Math.round(input.hoursPerDay * 100) / 100, 0.5, 24);
+  }
+  if (Array.isArray(input.dates)) {
+    fields.dates = Array.from(
+      new Set(input.dates.filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)))
+    )
+      .sort()
+      .slice(0, 60);
+  }
+  if (typeof input.sourceKey === 'string' && input.sourceKey.trim()) {
+    fields.sourceKey = clampStr(input.sourceKey, 128);
+  }
+
   try {
-    if (isUpdate) {
+    let shouldUpdate = Boolean(input.id) && !input.upsert;
+    if (input.id && input.upsert) {
+      const snap = await getDoc(ref);
+      shouldUpdate = snap.exists();
+    }
+    if (shouldUpdate) {
       batch.update(ref, fields);
     } else {
       batch.set(ref, {
@@ -2820,11 +3246,34 @@ export async function updateLeaveRequestStatus(
     startDate: req.startDate,
     endDate: req.endDate,
     deductionAmount: req.deductionAmount,
+    deductionHours: req.deductionHours,
+    hoursPerDay: req.hoursPerDay,
+    dates: req.dates,
+    sourceKey: req.sourceKey,
     status,
     note: req.note,
     shareWithPartner: Boolean(req.sharedEventId) && status !== 'declined',
     existingSharedEventId: req.sharedEventId,
   });
+  // Also sync any matching dayOverrides for this request's dates when switching between requested/approved
+  if (req.dates && req.dates.length > 0 && (status === 'approved' || status === 'requested')) {
+    const batch = writeBatch(db);
+    let hasUpdates = false;
+    for (const dateKey of req.dates.slice(0, 60)) {
+      const ovRef = doc(db, 'users', uid, 'dayOverrides', dateKey);
+      const snap = await getDoc(ovRef);
+      if (snap.exists() && snap.data()?.overrideType === 'annual_leave') {
+        batch.update(ovRef, {
+          leaveStatus: status,
+          updatedAt: serverTimestamp(),
+        });
+        hasUpdates = true;
+      }
+    }
+    if (hasUpdates) {
+      await batch.commit();
+    }
+  }
 }
 
 export async function toggleLeaveRequestShared(
@@ -2838,6 +3287,10 @@ export async function toggleLeaveRequestShared(
     startDate: req.startDate,
     endDate: req.endDate,
     deductionAmount: req.deductionAmount,
+    deductionHours: req.deductionHours,
+    hoursPerDay: req.hoursPerDay,
+    dates: req.dates,
+    sourceKey: req.sourceKey,
     status: req.status,
     note: req.note,
     shareWithPartner,
@@ -3253,13 +3706,15 @@ export interface DayOverrideFormInput {
   endTime: string;
   unpaidBreakMinutes: number;
   note: string;
+  leaveStatus?: 'requested' | 'approved';
+  leaveHours?: number;
 }
 
 export async function saveDayOverride(uid: string, input: DayOverrideFormInput): Promise<void> {
   const dateKey = clampStr(input.date, 10);
   const ref = doc(db, 'users', uid, 'dayOverrides', dateKey);
   const isLeave = input.overrideType === 'sickness' || input.overrideType === 'annual_leave';
-  const payload = {
+  const payload: Record<string, unknown> = {
     overrideType: input.overrideType,
     shiftTypeId: isLeave ? '' : clampStr(input.shiftTypeId, 128),
     customLabel: clampStr(input.customLabel, 60),
@@ -3269,6 +3724,15 @@ export async function saveDayOverride(uid: string, input: DayOverrideFormInput):
     note: clampStr(input.note, 400),
     updatedAt: serverTimestamp(),
   };
+
+  if (input.overrideType === 'annual_leave') {
+    if (input.leaveStatus === 'requested' || input.leaveStatus === 'approved') {
+      payload.leaveStatus = input.leaveStatus;
+    }
+    if (typeof input.leaveHours === 'number' && Number.isFinite(input.leaveHours)) {
+      payload.leaveHours = clampNum(Math.round(input.leaveHours * 100) / 100, 0, 24);
+    }
+  }
 
   try {
     const snap = await getDoc(ref);

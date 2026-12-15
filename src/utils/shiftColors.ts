@@ -1,4 +1,4 @@
-import type { ShiftColor } from '../types';
+import type { RosterCode, ShiftColor, ShiftType } from '../types';
 
 export interface ShiftColorStyle {
   id: ShiftColor;
@@ -9,6 +9,11 @@ export interface ShiftColorStyle {
   codeText: string;
   accentText: string;
   dot: string;
+  barBg: string;
+  barText: string;
+  barBorder: string;
+  bufferBg: string;
+  bufferBorder: string;
 }
 
 export const SHIFT_COLORS: ShiftColorStyle[] = [
@@ -21,6 +26,11 @@ export const SHIFT_COLORS: ShiftColorStyle[] = [
     codeText: 'text-amber-700 dark:text-amber-300',
     accentText: 'text-amber-600 dark:text-amber-400',
     dot: 'bg-amber-500 dark:bg-amber-400',
+    barBg: 'bg-amber-500 dark:bg-amber-500/90',
+    barText: 'text-slate-950',
+    barBorder: 'border-amber-600/40 dark:border-amber-300/50',
+    bufferBg: 'bg-amber-500/15 dark:bg-amber-400/15',
+    bufferBorder: 'border-amber-500/45 dark:border-amber-400/40',
   },
   {
     id: 'sky',
@@ -31,6 +41,11 @@ export const SHIFT_COLORS: ShiftColorStyle[] = [
     codeText: 'text-sky-700 dark:text-sky-300',
     accentText: 'text-sky-600 dark:text-sky-400',
     dot: 'bg-sky-500 dark:bg-sky-400',
+    barBg: 'bg-sky-600 dark:bg-sky-500/90',
+    barText: 'text-white',
+    barBorder: 'border-sky-700/40 dark:border-sky-300/40',
+    bufferBg: 'bg-sky-500/15 dark:bg-sky-400/15',
+    bufferBorder: 'border-sky-500/45 dark:border-sky-400/40',
   },
   {
     id: 'indigo',
@@ -41,6 +56,11 @@ export const SHIFT_COLORS: ShiftColorStyle[] = [
     codeText: 'text-indigo-700 dark:text-indigo-300',
     accentText: 'text-indigo-600 dark:text-indigo-400',
     dot: 'bg-indigo-500 dark:bg-indigo-400',
+    barBg: 'bg-indigo-600 dark:bg-indigo-500/90',
+    barText: 'text-white',
+    barBorder: 'border-indigo-700/40 dark:border-indigo-300/40',
+    bufferBg: 'bg-indigo-500/15 dark:bg-indigo-400/15',
+    bufferBorder: 'border-indigo-500/45 dark:border-indigo-400/40',
   },
   {
     id: 'emerald',
@@ -51,6 +71,11 @@ export const SHIFT_COLORS: ShiftColorStyle[] = [
     codeText: 'text-emerald-700 dark:text-emerald-300',
     accentText: 'text-emerald-600 dark:text-emerald-400',
     dot: 'bg-emerald-500 dark:bg-emerald-400',
+    barBg: 'bg-emerald-600 dark:bg-emerald-500/90',
+    barText: 'text-white',
+    barBorder: 'border-emerald-700/40 dark:border-emerald-300/40',
+    bufferBg: 'bg-emerald-500/15 dark:bg-emerald-400/15',
+    bufferBorder: 'border-emerald-500/45 dark:border-emerald-400/40',
   },
   {
     id: 'rose',
@@ -61,6 +86,11 @@ export const SHIFT_COLORS: ShiftColorStyle[] = [
     codeText: 'text-rose-700 dark:text-rose-300',
     accentText: 'text-rose-600 dark:text-rose-400',
     dot: 'bg-rose-500 dark:bg-rose-400',
+    barBg: 'bg-rose-600 dark:bg-rose-500/90',
+    barText: 'text-white',
+    barBorder: 'border-rose-700/40 dark:border-rose-300/40',
+    bufferBg: 'bg-rose-500/15 dark:bg-rose-400/15',
+    bufferBorder: 'border-rose-500/45 dark:border-rose-400/40',
   },
   {
     id: 'violet',
@@ -71,6 +101,11 @@ export const SHIFT_COLORS: ShiftColorStyle[] = [
     codeText: 'text-violet-700 dark:text-violet-300',
     accentText: 'text-violet-600 dark:text-violet-400',
     dot: 'bg-violet-500 dark:bg-violet-400',
+    barBg: 'bg-violet-600 dark:bg-violet-500/90',
+    barText: 'text-white',
+    barBorder: 'border-violet-700/40 dark:border-violet-300/40',
+    bufferBg: 'bg-violet-500/15 dark:bg-violet-400/15',
+    bufferBorder: 'border-violet-500/45 dark:border-violet-400/40',
   },
   {
     id: 'teal',
@@ -81,6 +116,11 @@ export const SHIFT_COLORS: ShiftColorStyle[] = [
     codeText: 'text-teal-700 dark:text-teal-300',
     accentText: 'text-teal-600 dark:text-teal-400',
     dot: 'bg-teal-500 dark:bg-teal-400',
+    barBg: 'bg-teal-600 dark:bg-teal-500/90',
+    barText: 'text-white',
+    barBorder: 'border-teal-700/40 dark:border-teal-300/40',
+    bufferBg: 'bg-teal-500/15 dark:bg-teal-400/15',
+    bufferBorder: 'border-teal-500/45 dark:border-teal-400/40',
   },
   {
     id: 'slate',
@@ -91,6 +131,11 @@ export const SHIFT_COLORS: ShiftColorStyle[] = [
     codeText: 'text-slate-600 dark:text-slate-400',
     accentText: 'text-slate-500 dark:text-slate-400',
     dot: 'bg-slate-400 dark:bg-slate-500',
+    barBg: 'bg-slate-600 dark:bg-slate-500/90',
+    barText: 'text-white',
+    barBorder: 'border-slate-700/40 dark:border-slate-300/30',
+    bufferBg: 'bg-slate-500/15 dark:bg-slate-400/15',
+    bufferBorder: 'border-slate-400/50 dark:border-slate-500/50',
   },
 ];
 
@@ -102,6 +147,128 @@ const COLOR_MAP: Record<ShiftColor, ShiftColorStyle> = SHIFT_COLORS.reduce(
   {} as Record<ShiftColor, ShiftColorStyle>
 );
 
-export function getShiftColorStyle(color: ShiftColor): ShiftColorStyle {
+export function getShiftColorStyle(color: ShiftColor | undefined | null): ShiftColorStyle {
+  if (!color) return COLOR_MAP.slate;
   return COLOR_MAP[color] ?? COLOR_MAP.slate;
+}
+
+function normKey(v: string | undefined | null): string {
+  return String(v || '')
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, ' ');
+}
+
+/**
+ * Matches a shift (manual, imported, or roster code) to one of the user's configured ShiftTypes
+ * by short code first, then by exact label/name.
+ */
+export function findMatchingShiftType(
+  item: { code?: string; label?: string; title?: string },
+  shiftTypes: ShiftType[]
+): ShiftType | null {
+  if (!shiftTypes || shiftTypes.length === 0) return null;
+  const codeKey = normKey(item.code);
+  const labelKey = normKey(item.label || item.title);
+
+  if (codeKey) {
+    const byCode = shiftTypes.find((st) => normKey(st.code) === codeKey);
+    if (byCode) return byCode;
+  }
+  if (labelKey) {
+    const byName = shiftTypes.find((st) => normKey(st.name) === labelKey);
+    if (byName) return byName;
+  }
+  return null;
+}
+
+export interface UnifiedColorResolution {
+  color: ShiftColor;
+  matchedShiftType: ShiftType | null;
+  isCustomColor: boolean;
+  source: 'shift_type' | 'custom_override' | 'imported' | 'default';
+}
+
+/**
+ * Single authoritative shift colour resolver used across Setup, Calendar, Home, 7-day Timeline,
+ * and Combined Together views.
+ * - If a shift matches a configured ShiftType and has a different stored colour, flags `isCustomColor: true`
+ *   so the UI can show it clearly and offer "Reset to [ShiftType] colour".
+ * - Otherwise uses the ShiftType colour, falling back to learned RosterCode colour or category default.
+ */
+export function resolveUnifiedShiftColor(params: {
+  storedColor?: ShiftColor;
+  code?: string;
+  label?: string;
+  title?: string;
+  shiftCategory?: string;
+  isAwayFromHome?: boolean;
+  shiftTypes: ShiftType[];
+  rosterCodes?: RosterCode[];
+}): UnifiedColorResolution {
+  const matchedShiftType = findMatchingShiftType(params, params.shiftTypes);
+  const codeKey = normKey(params.code);
+  const matchedRosterCode =
+    codeKey && params.rosterCodes
+      ? params.rosterCodes.find((rc) => normKey(rc.code) === codeKey) ?? null
+      : null;
+
+  if (params.storedColor && COLOR_MAP[params.storedColor]) {
+    if (matchedShiftType) {
+      if (params.storedColor !== matchedShiftType.color) {
+        return {
+          color: params.storedColor,
+          matchedShiftType,
+          isCustomColor: true,
+          source: 'custom_override',
+        };
+      }
+      return {
+        color: matchedShiftType.color,
+        matchedShiftType,
+        isCustomColor: false,
+        source: 'shift_type',
+      };
+    }
+    return {
+      color: params.storedColor,
+      matchedShiftType: null,
+      isCustomColor: false,
+      source: 'imported',
+    };
+  }
+
+  if (matchedShiftType) {
+    return {
+      color: matchedShiftType.color,
+      matchedShiftType,
+      isCustomColor: false,
+      source: 'shift_type',
+    };
+  }
+
+  if (matchedRosterCode?.color && COLOR_MAP[matchedRosterCode.color]) {
+    return {
+      color: matchedRosterCode.color,
+      matchedShiftType: null,
+      isCustomColor: false,
+      source: 'imported',
+    };
+  }
+
+  const fallback: ShiftColor =
+    params.isAwayFromHome || params.shiftCategory === 'travel'
+      ? 'violet'
+      : params.shiftCategory === 'night'
+        ? 'indigo'
+        : params.shiftCategory === 'off'
+          ? 'slate'
+          : 'sky';
+
+  return {
+    color: fallback,
+    matchedShiftType: null,
+    isCustomColor: false,
+    source: 'default',
+  };
 }

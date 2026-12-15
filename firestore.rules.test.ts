@@ -3240,6 +3240,474 @@ describe('ShiftLife Firestore Security Rules — Privacy & Isolation Suite', () 
     expect(engine.db.has(`partnerships/${pid}`)).toBe(false);
     expect(engine.db.has(`partnerships/${pid}/sharedTrips/strp_del`)).toBe(false);
   });
+
+  it('36. Validates annual leave codes, leaveStatus, shift colours, and import batch metadata while preserving strict privacy', () => {
+    linkAliceAndBob('SHFT-V210-3601');
+
+    // Optional allowance + hoursPerLeaveDay + custom leaveCodes on leaveAllowance/current
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/leaveAllowance/current`, ALICE, {
+        ownerId: ALICE.uid,
+        unit: 'days',
+        annualAllowance: 0,
+        carriedOver: 0,
+        leaveYearStartMonth: 4,
+        leaveYearStartDay: 1,
+        hasAllowance: false,
+        hoursPerLeaveDay: 7.5,
+        leaveCodes: ['AL', 'HOL'],
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Reject out-of-range hoursPerLeaveDay (>24)
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}/leaveAllowance/current`, ALICE, {
+        hoursPerLeaveDay: 30,
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // Day override with requested leaveStatus & leaveHours (strictly private)
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/dayOverrides/2026-09-10`, ALICE, {
+        ownerId: ALICE.uid,
+        date: '2026-09-10',
+        overrideType: 'annual_leave',
+        shiftTypeId: '',
+        customLabel: 'Annual Leave',
+        startTime: '',
+        endTime: '',
+        unpaidBreakMinutes: 0,
+        note: 'From roster upload',
+        leaveStatus: 'requested',
+        leaveHours: 7.5,
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Reject invalid leaveStatus
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/dayOverrides/2026-09-11`, ALICE, {
+        ownerId: ALICE.uid,
+        date: '2026-09-11',
+        overrideType: 'annual_leave',
+        shiftTypeId: '',
+        customLabel: 'Annual Leave',
+        startTime: '',
+        endTime: '',
+        unpaidBreakMinutes: 0,
+        note: '',
+        leaveStatus: 'invalid_status',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // Leave request with deductionHours, hoursPerDay, dates, sourceKey (strictly private)
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/leaveRequests/lvr_imp_1`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'Annual leave (roster import)',
+        startDate: '2026-09-10',
+        endDate: '2026-09-11',
+        deductionAmount: 2,
+        deductionHours: 15,
+        hoursPerDay: 7.5,
+        dates: ['2026-09-10', '2026-09-11'],
+        sourceKey: 'roster_import:2026-09-10:2026-09-11',
+        status: 'requested',
+        note: '',
+        sharedEventId: '',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+    expect(engine.canGet(`users/${ALICE.uid}/leaveRequests/lvr_imp_1`, BOB)).toBe(false);
+    expect(engine.canGet(`users/${ALICE.uid}/leaveRequests/lvr_imp_1`, CHARLIE)).toBe(false);
+
+    // Imported partnerShift with colour, code, importBatchId & importFileName (Partner RO, outsider denied)
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/partnerShifts/imp_col_1`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'Early',
+        kind: 'shift',
+        shiftCategory: 'day',
+        startAt: '2026-09-12T06:00:00.000Z',
+        endAt: '2026-09-12T14:00:00.000Z',
+        location: '',
+        isAwayFromHome: false,
+        source: 'screenshot',
+        externalUid: 'ss:2026-09-12:0',
+        color: 'teal',
+        code: 'E1',
+        importBatchId: 'batch_sep_2026',
+        importFileName: 'September_Roster.png',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Reject invalid ShiftColor on partnerShifts and rosterCodes
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/partnerShifts/imp_bad_col`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'Early',
+        kind: 'shift',
+        shiftCategory: 'day',
+        startAt: '2026-09-13T06:00:00.000Z',
+        endAt: '2026-09-13T14:00:00.000Z',
+        location: '',
+        color: 'neon_pink',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/rosterCodes/rc_al`, ALICE, {
+        ownerId: ALICE.uid,
+        code: 'HOL',
+        label: 'Holiday',
+        isOff: true,
+        isAwayFromHome: false,
+        startTime: '',
+        endTime: '',
+        shiftCategory: 'off',
+        color: 'emerald',
+        isAnnualLeave: true,
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+    expect(engine.canGet(`users/${ALICE.uid}/partnerShifts/imp_col_1`, BOB)).toBe(true);
+    expect(engine.canGet(`users/${ALICE.uid}/partnerShifts/imp_col_1`, CHARLIE)).toBe(false);
+    expect(engine.canGet(`users/${ALICE.uid}/rosterCodes/rc_al`, BOB)).toBe(false);
+  });
+
+  it('37. Keeps Schedule reminders private by default (with optional shift link) and exposes shared reminders read-only to linked partner only', () => {
+    const pid = linkAliceAndBob('SHFT-V210-3701');
+
+    // Private reminder with linkedShiftDate & linkedShiftLabel
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/privateEvents/rem_priv_1`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'Pack uniform & badge',
+        kind: 'reminder',
+        startAt: '2026-09-14T05:30:00.000Z',
+        endAt: '',
+        location: '',
+        notes: '',
+        completed: false,
+        linkedShiftDate: '2026-09-14',
+        linkedShiftLabel: 'Early (06:00–14:00)',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Linked partner Bob and stranger Charlie are DENIED from reading Alice's private reminder
+    expect(engine.canGet(`users/${ALICE.uid}/privateEvents/rem_priv_1`, BOB)).toBe(false);
+    expect(engine.canGet(`users/${ALICE.uid}/privateEvents/rem_priv_1`, CHARLIE)).toBe(false);
+
+    // Shared reminder with linkedShiftDate & linkedShiftLabel
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/sharedEvents/rem_shared_1`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'School pickup before night shift',
+        kind: 'reminder',
+        startAt: '2026-09-15T15:15:00.000Z',
+        endAt: '',
+        location: '',
+        sharedNote: '',
+        completed: false,
+        linkedShiftDate: '2026-09-15',
+        linkedShiftLabel: 'Night (22:00–06:00)',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Linked partner Bob can read Alice's shared reminder, cannot edit/delete; Charlie denied
+    expect(engine.canGet(`users/${ALICE.uid}/sharedEvents/rem_shared_1`, BOB)).toBe(true);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}/sharedEvents/rem_shared_1`, BOB, {
+        completed: true,
+        updatedAt: now,
+      })
+    ).toBe(false);
+    expect(engine.canDelete(`users/${ALICE.uid}/sharedEvents/rem_shared_1`, BOB)).toBe(false);
+    expect(engine.canGet(`users/${ALICE.uid}/sharedEvents/rem_shared_1`, CHARLIE)).toBe(false);
+
+    // Reject malformed linkedShiftDate
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/privateEvents/rem_bad_date`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'Bad link',
+        kind: 'reminder',
+        startAt: '2026-09-15T09:00:00.000Z',
+        endAt: '',
+        location: '',
+        notes: '',
+        completed: false,
+        linkedShiftDate: 'not-a-date',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // Unlink immediately revokes Bob's access to Alice's shared reminder
+    expect(engine.canDelete(`partnerships/${pid}`, ALICE)).toBe(true);
+    expect(engine.canGet(`users/${ALICE.uid}/sharedEvents/rem_shared_1`, BOB)).toBe(false);
+  });
+
+  it('38. Allows updating v2 fields during .ics re-imports, colour syncs, leave status edits, and reminder updates while denying non-owners', () => {
+    linkAliceAndBob('SHFT-V220-3801');
+
+    // Seed an existing .ics imported partnerShift and rosterCode
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/partnerShifts/ics_shift_1`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'Day Shift',
+        kind: 'shift',
+        shiftCategory: 'day',
+        startAt: '2026-10-01T07:00:00.000Z',
+        endAt: '2026-10-01T15:00:00.000Z',
+        location: '',
+        isAwayFromHome: false,
+        source: 'ics',
+        externalUid: 'uid-day-1',
+        color: 'sky',
+        code: 'DAY',
+        importBatchId: 'batch_1',
+        importFileName: 'oct.ics',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Re-importing the same .ics updates title/times/color/code/importBatchId/importFileName cleanly
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}/partnerShifts/ics_shift_1`, ALICE, {
+        title: 'Early Day Shift',
+        color: 'amber',
+        code: 'ED',
+        importBatchId: 'batch_2',
+        importFileName: 'oct_v2.ics',
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Partner Bob and outsider Charlie are still DENIED updating Alice's imported shift colour
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}/partnerShifts/ics_shift_1`, BOB, {
+        color: 'rose',
+        updatedAt: now,
+      })
+    ).toBe(false);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}/partnerShifts/ics_shift_1`, CHARLIE, {
+        color: 'rose',
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // Updating rosterCode color & isAnnualLeave
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/rosterCodes/rc_ed`, ALICE, {
+        ownerId: ALICE.uid,
+        code: 'ED',
+        label: 'Early Day',
+        isOff: false,
+        isAwayFromHome: false,
+        startTime: '07:00',
+        endTime: '15:00',
+        shiftCategory: 'day',
+        color: 'sky',
+        isAnnualLeave: false,
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}/rosterCodes/rc_ed`, ALICE, {
+        color: 'amber',
+        isAnnualLeave: false,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Updating dayOverride leaveStatus & leaveHours
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/dayOverrides/2026-10-05`, ALICE, {
+        ownerId: ALICE.uid,
+        date: '2026-10-05',
+        overrideType: 'annual_leave',
+        shiftTypeId: '',
+        customLabel: 'Annual Leave',
+        startTime: '',
+        endTime: '',
+        unpaidBreakMinutes: 0,
+        note: '',
+        leaveStatus: 'requested',
+        leaveHours: 7.5,
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}/dayOverrides/2026-10-05`, ALICE, {
+        leaveStatus: 'approved',
+        leaveHours: 8,
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Updating leaveAllowance hasAllowance, hoursPerLeaveDay, leaveCodes
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/leaveAllowance/current`, ALICE, {
+        ownerId: ALICE.uid,
+        unit: 'days',
+        annualAllowance: 25,
+        carriedOver: 0,
+        leaveYearStartMonth: 4,
+        leaveYearStartDay: 1,
+        hasAllowance: true,
+        hoursPerLeaveDay: 7.5,
+        leaveCodes: ['AL'],
+        updatedAt: now,
+      })
+    ).toBe(true);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}/leaveAllowance/current`, ALICE, {
+        hasAllowance: false,
+        hoursPerLeaveDay: 8,
+        leaveCodes: ['AL', 'HOL'],
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Updating leaveRequests deductionHours, hoursPerDay, dates, sourceKey
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/leaveRequests/lvr_upd`, ALICE, {
+        ownerId: ALICE.uid,
+        title: 'Holiday',
+        startDate: '2026-10-05',
+        endDate: '2026-10-06',
+        deductionAmount: 2,
+        deductionHours: 15,
+        hoursPerDay: 7.5,
+        dates: ['2026-10-05', '2026-10-06'],
+        sourceKey: 'manual:1',
+        status: 'requested',
+        note: '',
+        sharedEventId: '',
+        createdAt: now,
+        updatedAt: now,
+      })
+    ).toBe(true);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}/leaveRequests/lvr_upd`, ALICE, {
+        status: 'approved',
+        deductionHours: 16,
+        hoursPerDay: 8,
+        dates: ['2026-10-05', '2026-10-06'],
+        sourceKey: 'manual:1',
+        updatedAt: now,
+      })
+    ).toBe(true);
+  });
+
+  it('39. Validates per-user compact view templates and Home screen layout on users/{uid} while keeping them strictly private', () => {
+    linkAliceAndBob('SHFT-VIEW-3901');
+
+    // Owner Alice can save all 7 7-day styles, all 7 combined calendar styles, and a valid homeLayout
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}`, ALICE, {
+        sevenDayViewStyle: 'vertical_columns',
+        combinedCalendarViewStyle: 'overlap_ribbon',
+        homeLayout: [
+          'next_shift:1:l',
+          'seven_day:1:m',
+          'days_off:1:s',
+          'next_together:1:s',
+          'reminders:1:m',
+          'groceries:1:m',
+          'next_trip:0:s',
+          'quick_stats:0:s',
+        ],
+        updatedAt: now,
+      })
+    ).toBe(true);
+
+    // Reject invalid 7-day view style
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}`, ALICE, {
+        sevenDayViewStyle: 'invalid_template',
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // Reject invalid combined calendar view style
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}`, ALICE, {
+        combinedCalendarViewStyle: 'invalid_combined',
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // Reject malformed homeLayout entries, empty array, or oversized array (>12)
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}`, ALICE, {
+        homeLayout: ['next_shift:1:xl'],
+        updatedAt: now,
+      })
+    ).toBe(false);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}`, ALICE, {
+        homeLayout: ['{"id":"next_shift"}'],
+        updatedAt: now,
+      })
+    ).toBe(false);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}`, ALICE, {
+        homeLayout: [],
+        updatedAt: now,
+      })
+    ).toBe(false);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}`, ALICE, {
+        homeLayout: Array.from({ length: 13 }, (_, i) => `tile_${i}:1:s`),
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // Reject shadow field alongside view preference update
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}`, ALICE, {
+        sevenDayViewStyle: 'compact_list',
+        role: 'admin',
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // Linked partner Bob and outsider Charlie CANNOT read or modify Alice's view preferences
+    expect(engine.canGet(`users/${ALICE.uid}`, BOB)).toBe(false);
+    expect(engine.canGet(`users/${ALICE.uid}`, CHARLIE)).toBe(false);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}`, BOB, {
+        sevenDayViewStyle: 'matrix',
+        updatedAt: now,
+      })
+    ).toBe(false);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}`, CHARLIE, {
+        homeLayout: ['next_shift:0:s'],
+        updatedAt: now,
+      })
+    ).toBe(false);
+  });
 });
 
 

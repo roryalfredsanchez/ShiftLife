@@ -44,6 +44,34 @@
         "aiAssistantEnabled": {
           "type": "boolean"
         },
+        "sevenDayViewStyle": {
+          "type": "string",
+          "enum": [
+            "compact_list",
+            "week_strip",
+            "slim_timeline",
+            "mini_cards",
+            "matrix",
+            "grouped_runs",
+            "vertical_columns"
+          ]
+        },
+        "combinedCalendarViewStyle": {
+          "type": "string",
+          "enum": [
+            "compact_list",
+            "week_strip",
+            "slim_timeline",
+            "split_month",
+            "together_first",
+            "side_table",
+            "overlap_ribbon"
+          ]
+        },
+        "homeLayout": {
+          "type": "array",
+          "description": "Bounded ordered list of encoded home tile entries (<tileId>:<0|1>:<s|m|l>), max 12 entries."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -171,6 +199,22 @@
           "type": "string",
           "maxLength": 128
         },
+        "color": {
+          "type": "string",
+          "enum": ["amber", "sky", "indigo", "emerald", "rose", "violet", "teal", "slate"]
+        },
+        "code": {
+          "type": "string",
+          "maxLength": 24
+        },
+        "importBatchId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "importFileName": {
+          "type": "string",
+          "maxLength": 120
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -290,6 +334,14 @@
         "completed": {
           "type": "boolean"
         },
+        "linkedShiftDate": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "linkedShiftLabel": {
+          "type": "string",
+          "maxLength": 100
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -351,6 +403,14 @@
         },
         "completed": {
           "type": "boolean"
+        },
+        "linkedShiftDate": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "linkedShiftLabel": {
+          "type": "string",
+          "maxLength": 100
         },
         "createdAt": {
           "type": "string",
@@ -1070,6 +1130,13 @@
           "type": "string",
           "maxLength": 400
         },
+        "leaveStatus": {
+          "type": "string",
+          "enum": ["requested", "approved"]
+        },
+        "leaveHours": {
+          "type": "number"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -1201,6 +1268,13 @@
           "type": "string",
           "enum": ["day", "night", "swing", "on_call", "travel", "off"]
         },
+        "color": {
+          "type": "string",
+          "enum": ["amber", "sky", "indigo", "emerald", "rose", "violet", "teal", "slate"]
+        },
+        "isAnnualLeave": {
+          "type": "boolean"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -1315,6 +1389,15 @@
         "ukRegion": {
           "type": "string",
           "enum": ["england-and-wales", "scotland", "northern-ireland"]
+        },
+        "hasAllowance": {
+          "type": "boolean"
+        },
+        "hoursPerLeaveDay": {
+          "type": "number"
+        },
+        "leaveCodes": {
+          "type": "array"
         },
         "updatedAt": {
           "type": "string",
@@ -2092,6 +2175,19 @@
         },
         "deductionAmount": {
           "type": "number"
+        },
+        "deductionHours": {
+          "type": "number"
+        },
+        "hoursPerDay": {
+          "type": "number"
+        },
+        "dates": {
+          "type": "array"
+        },
+        "sourceKey": {
+          "type": "string",
+          "maxLength": 128
         },
         "status": {
           "type": "string",

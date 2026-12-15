@@ -507,4 +507,69 @@ describe('Together Availability Engine — Travel, Post-Night Sleep, Crew Trips 
     expect(preview!.partnerImpact!.deltaMinutes).toBe(-480);
     expect(preview!.partnerImpact!.lostBothOffDates).toEqual(['2026-05-15', '2026-05-16']);
   });
+
+  it('treats rest days and annual leave as whole-day, marking them partly used and adjusting together/free times when an event or shift is added', () => {
+    const leaveOverride = {
+      id: '2026-06-10',
+      ownerId: 'u1',
+      date: '2026-06-10',
+      overrideType: 'annual_leave' as const,
+      shiftTypeId: '',
+      customLabel: 'Annual Leave',
+      startTime: '',
+      endTime: '',
+      unpaidBreakMinutes: 0,
+      note: '',
+    };
+    const dentistEvent = {
+      id: 'ev_dentist',
+      title: 'Dentist',
+      kind: 'event' as const,
+      startAt: '2026-06-10T10:00:00.000Z', // 11:00 BST
+      endAt: '2026-06-10T12:00:00.000Z', // 13:00 BST
+      completed: false,
+    };
+
+    const days = buildCombinedCalendarDays({
+      startDateIso: '2026-06-10',
+      dayCount: 2,
+      todayIso: '2026-06-10',
+      homeTimeZone: 'Europe/London',
+      mySchedule: {
+        rotaConfig: null,
+        shiftTypes: [],
+        dayOverrides: [leaveOverride],
+        manualShifts: [],
+        partnerShifts: [],
+        events: [dentistEvent],
+        buffers: { travelBeforeMinutes: 30, travelAfterMinutes: 30, nightShiftSleepMinutes: 420 },
+        homeTimeZone: 'Europe/London',
+      },
+      partnerSchedule: {
+        rotaConfig: null,
+        shiftTypes: [],
+        manualShifts: [],
+        partnerShifts: [],
+        buffers: { travelBeforeMinutes: 0, travelAfterMinutes: 0, nightShiftSleepMinutes: 0 },
+        homeTimeZone: 'Europe/London',
+      },
+      mergedSharedEvents: [],
+    });
+
+    // Jun 10: Annual Leave with a 2-hour event (11:00–13:00 BST) -> partly used, 14h waking free left (07:00–23:00 minus 2h), together split around event!
+    expect(days[0].myBaseDayOffKind).toBe('leave');
+    expect(days[0].myPartlyUsed).toBe(true);
+    expect(days[0].myFreeMinutes).toBe(14 * 60);
+    expect(days[0].bothOff).toBe(false);
+    expect(days[0].togetherBands.map((b) => `${b.startTimeLabel}-${b.endTimeLabel}`)).toEqual([
+      '07:00-11:00',
+      '13:00-23:00',
+    ]);
+
+    // Jun 11: Pure rest day with no events/shifts -> full day free (16h waking: 07:00–23:00)
+    expect(days[1].myBaseDayOffKind).toBe('rest');
+    expect(days[1].myPartlyUsed).toBe(false);
+    expect(days[1].myFreeMinutes).toBe(16 * 60);
+    expect(days[1].bothOff).toBe(true);
+  });
 });

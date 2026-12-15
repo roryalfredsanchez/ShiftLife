@@ -20,14 +20,18 @@ import {
 import type {
   DayOverride,
   DayOverrideType,
+  LeaveAllowanceConfig,
   ManualShift,
   OvertimeCompensation,
   OvertimeLog,
   PartnerAvailability,
   PartnerShift,
+  PrivateEvent,
   ResolvedRotaDay,
+  RosterCode,
   RotaConfig,
   RotaPattern,
+  SharedEvent,
   ShiftColor,
   ShiftType,
 } from '../types';
@@ -40,7 +44,10 @@ import {
   saveDayOverride,
   saveManualShift,
   saveOvertimeLog,
+  updateMatchingImportedShiftColors,
+  updateMatchingManualShiftColors,
 } from '../services/firestoreService';
+import { formatUserFriendlyError } from '../firebase';
 import {
   computeShiftInterval,
   DEFAULT_TIME_ZONE,
@@ -53,17 +60,24 @@ import {
   indexShiftTypes,
   resolveEffectivePatternForDate,
   resolveRotaDay,
+  resolveWallClockToUtcMs,
 } from '../utils/rotaEngine';
 import {
+  collectPersonBusyIntervals,
   computeOvertimeImpact,
   computeSwapTogetherImpact,
   extractAvailabilityBuffers,
   formatUtcInHomeDateTime,
   formatUtcInHomeTimeHHMM,
+  mergeSimpleIntervals,
   parseUtcOrLocalTimestamp,
 } from '../utils/togetherEngine';
-import { formatSignedMinutes } from '../utils/workAnalytics';
-import { getShiftColorStyle, SHIFT_COLORS } from '../utils/shiftColors';
+import { formatSignedMinutes, resolveKnownLeaveDayHours } from '../utils/workAnalytics';
+import {
+  getShiftColorStyle,
+  resolveUnifiedShiftColor,
+  SHIFT_COLORS,
+} from '../utils/shiftColors';
 import { SwapImpactPreviewCard } from './SwapImpactPreviewCard';
 
 interface Props {
@@ -75,6 +89,11 @@ interface Props {
   manualShifts: ManualShift[];
   myPartnerShifts?: PartnerShift[];
   overtimeLogs?: OvertimeLog[];
+  rosterCodes?: RosterCode[];
+  privateEvents?: PrivateEvent[];
+  sharedEvents?: SharedEvent[];
+  partnerSharedEvents?: SharedEvent[];
+  leaveAllowance?: LeaveAllowanceConfig | null;
   homeTimeZone?: string;
   hasPartner?: boolean;
   partnerDisplayName?: string | null;
@@ -160,6 +179,11 @@ export const ShiftCalendarView: React.FC<Props> = ({
   manualShifts,
   myPartnerShifts = [],
   overtimeLogs = [],
+  rosterCodes = [],
+  privateEvents = [],
+  sharedEvents = [],
+  partnerSharedEvents = [],
+  leaveAllowance = null,
   homeTimeZone,
   hasPartner = false,
   partnerDisplayName = null,
@@ -231,6 +255,7 @@ export const ShiftCalendarView: React.FC<Props> = ({
   const [ovEndTime, setOvEndTime] = useState<string>('16:00');
   const [ovBreakMins, setOvBreakMins] = useState<number>(30);
   const [ovNote, setOvNote] = useState<string>('');
+  const [ovLeaveStatus, setOvLeaveStatus] = useState<'approved' | 'requested'>('approved');
   const [savingOv, setSavingOv] = useState(false);
   const [ovError, setOvError] = useState<string | null>(null);
 
@@ -238,6 +263,35 @@ export const ShiftCalendarView: React.FC<Props> = ({
   const overridesMap = useMemo(() => indexOverrides(dayOverrides), [dayOverrides]);
   const manualMap = useMemo(() => indexManualShiftsByDate(manualShifts), [manualShifts]);
   const workingTemplates = useMemo(() => shiftTypes.filter((s) => !s.isOff), [shiftTypes]);
+  const [resettingColorId, setResettingColorId] = useState<string | null>(null);
+
+  const myEvents = useMemo(
+    () => [...privateEvents, ...sharedEvents],
+    [privateEvents, sharedEvents]
+  );
+
+  const eventsByDate = useMemo(() => {
+    const map: Record<string, Array<{ id: string; title: string; startMs: number; endMs: number; isShared: boolean }>> = {};
+    for (const ev of myEvents) {
+      if (ev.completed) continue;
+      const startMs = parseUtcOrLocalTimestamp(ev.startAt, timeZone);
+      if (Number.isNaN(startMs)) continue;
+      let endMs = ev.endAt ? parseUtcOrLocalTimestamp(ev.endAt, timeZone) : NaN;
+      if (Number.isNaN(endMs) || endMs <= startMs) {
+        endMs = startMs + 60 * 60_000;
+      }
+      const dateIso = getIsoDateInTimeZone(startMs, timeZone);
+      if (!map[dateIso]) map[dateIso] = [];
+      map[dateIso].push({
+        id: ev.id,
+        title: ev.title,
+        startMs,
+        endMs,
+        isShared: sharedEvents.some((s) => s.id === ev.id),
+      });
+    }
+    return map;
+  }, [myEvents, sharedEvents, timeZone]);
 
   const importedByDate = useMemo(() => {
     const map: Record<string, PartnerShift[]> = {};
@@ -458,6 +512,7 @@ export const ShiftCalendarView: React.FC<Props> = ({
       setOvEndTime(existingOv.endTime || '16:00');
       setOvBreakMins(existingOv.unpaidBreakMinutes);
       setOvNote(existingOv.note);
+      setOvLeaveStatus(existingOv.leaveStatus === 'requested' ? 'requested' : 'approved');
     } else {
       setOvType(hasAnyPattern ? 'swap' : 'annual_leave');
       setOvShiftTypeId(firstWorking?.id || '');
@@ -466,6 +521,7 @@ export const ShiftCalendarView: React.FC<Props> = ({
       setOvEndTime(firstWorking?.endTime || '16:00');
       setOvBreakMins(firstWorking?.unpaidBreakMinutes ?? 30);
       setOvNote('');
+      setOvLeaveStatus('approved');
     }
     setSheetTab('manual');
   }, [
@@ -554,7 +610,7 @@ export const ShiftCalendarView: React.FC<Props> = ({
       });
       setEditingManualId(null);
     } catch (err) {
-      setMsError(err instanceof Error ? err.message : 'Unable to save shift.');
+      setMsError(formatUserFriendlyError(err, 'Unable to save shift.'));
     } finally {
       setSavingMs(false);
     }
@@ -564,6 +620,26 @@ export const ShiftCalendarView: React.FC<Props> = ({
     if (!isOnline) return;
     await deleteManualShift(uid, shiftId);
     if (editingManualId === shiftId) setEditingManualId(null);
+  };
+
+  const handleResetManualShiftColor = async (shiftId: string, targetColor: ShiftColor) => {
+    if (!isOnline) return;
+    setResettingColorId(shiftId);
+    try {
+      await updateMatchingManualShiftColors(uid, [shiftId], targetColor);
+    } finally {
+      setResettingColorId(null);
+    }
+  };
+
+  const handleResetImportedShiftColor = async (shiftId: string, targetColor: ShiftColor) => {
+    if (!isOnline) return;
+    setResettingColorId(shiftId);
+    try {
+      await updateMatchingImportedShiftColors(uid, [shiftId], targetColor);
+    } finally {
+      setResettingColorId(null);
+    }
   };
 
   const handleSelectOverrideShiftType = (id: string) => {
@@ -626,10 +702,12 @@ export const ShiftCalendarView: React.FC<Props> = ({
         rotaConfig,
         rotaPatterns,
         shiftTypes,
+        rosterCodes,
         dayOverrides,
         manualShifts,
         partnerShifts: myPartnerShifts,
         overtimeLogs,
+        events: myEvents,
         buffers: myBuffers,
         homeTimeZone: timeZone,
       },
@@ -639,6 +717,7 @@ export const ShiftCalendarView: React.FC<Props> = ({
         shiftTypes: partnerShiftTypes,
         manualShifts: partnerManualShifts,
         partnerShifts,
+        events: partnerSharedEvents,
         buffers: partnerBuffers,
         homeTimeZone: partnerAvailability?.homeTimeZone || partnerRotaConfig?.timeZone || timeZone,
       },
@@ -661,16 +740,19 @@ export const ShiftCalendarView: React.FC<Props> = ({
     rotaConfig,
     rotaPatterns,
     shiftTypes,
+    rosterCodes,
     dayOverrides,
     manualShifts,
     myPartnerShifts,
     overtimeLogs,
+    myEvents,
     myBuffers,
     partnerRotaConfig,
     partnerRotaPatterns,
     partnerShiftTypes,
     partnerManualShifts,
     partnerShifts,
+    partnerSharedEvents,
     partnerBuffers,
     partnerAvailability?.homeTimeZone,
   ]);
@@ -707,10 +789,12 @@ export const ShiftCalendarView: React.FC<Props> = ({
         rotaConfig,
         rotaPatterns,
         shiftTypes,
+        rosterCodes,
         dayOverrides,
         manualShifts,
         partnerShifts: myPartnerShifts,
         overtimeLogs,
+        events: myEvents,
         buffers: myBuffers,
         homeTimeZone: timeZone,
       },
@@ -721,6 +805,7 @@ export const ShiftCalendarView: React.FC<Props> = ({
             shiftTypes: partnerShiftTypes,
             manualShifts: partnerManualShifts,
             partnerShifts,
+            events: partnerSharedEvents,
             buffers: partnerBuffers,
             homeTimeZone:
               partnerAvailability?.homeTimeZone || partnerRotaConfig?.timeZone || timeZone,
@@ -742,10 +827,12 @@ export const ShiftCalendarView: React.FC<Props> = ({
     rotaConfig,
     rotaPatterns,
     shiftTypes,
+    rosterCodes,
     dayOverrides,
     manualShifts,
     myPartnerShifts,
     overtimeLogs,
+    myEvents,
     myBuffers,
     hasPartner,
     partnerRotaConfig,
@@ -753,8 +840,68 @@ export const ShiftCalendarView: React.FC<Props> = ({
     partnerShiftTypes,
     partnerManualShifts,
     partnerShifts,
+    partnerSharedEvents,
     partnerBuffers,
     partnerAvailability?.homeTimeZone,
+  ]);
+
+  // Recalculated waking free time & partly-used status for the currently open Day Sheet
+  const selectedDayFreeSummary = useMemo(() => {
+    if (!selectedDate || !selectedDay) return null;
+    const dayStart = resolveWallClockToUtcMs(selectedDate, '07:00', timeZone, true);
+    const dayEnd = resolveWallClockToUtcMs(selectedDate, '23:00', timeZone, true);
+    const totalWakingMins = Math.max(0, Math.round((dayEnd - dayStart) / 60_000));
+    const myBusy = mergeSimpleIntervals(
+      collectPersonBusyIntervals(
+        {
+          rotaConfig,
+          rotaPatterns,
+          shiftTypes,
+          rosterCodes,
+          dayOverrides,
+          manualShifts,
+          partnerShifts: myPartnerShifts,
+          overtimeLogs,
+          events: myEvents,
+          buffers: myBuffers,
+          homeTimeZone: timeZone,
+        },
+        selectedDate,
+        1
+      )
+    );
+    let busyMins = 0;
+    for (const b of myBusy) {
+      const s = Math.max(dayStart, b.start);
+      const e = Math.min(dayEnd, b.end);
+      if (e > s) busyMins += Math.round((e - s) / 60_000);
+    }
+    const freeMinutes = Math.max(0, totalWakingMins - busyMins);
+    const dayImportedCount = (importedByDate[selectedDate] ?? []).length;
+    const dayOtCount = (overtimeByDate[selectedDate] ?? []).length;
+    const dayEvCount = (eventsByDate[selectedDate] ?? []).length;
+    const hasActivity =
+      selectedDay.shifts.length > 0 || dayImportedCount > 0 || dayOtCount > 0 || dayEvCount > 0;
+    const baseKind = selectedDay.baseDayOffKind ?? (selectedDay.isLeave ? 'leave' : selectedDay.isOff ? 'rest' : 'none');
+    const isPartlyUsed = baseKind !== 'none' && hasActivity;
+    return { freeMinutes, totalWakingMins, isPartlyUsed, baseKind };
+  }, [
+    selectedDate,
+    selectedDay,
+    timeZone,
+    rotaConfig,
+    rotaPatterns,
+    shiftTypes,
+    rosterCodes,
+    dayOverrides,
+    manualShifts,
+    myPartnerShifts,
+    overtimeLogs,
+    myEvents,
+    myBuffers,
+    importedByDate,
+    overtimeByDate,
+    eventsByDate,
   ]);
 
   const handleSaveOvertime = async (e: React.FormEvent) => {
@@ -842,6 +989,15 @@ export const ShiftCalendarView: React.FC<Props> = ({
     setOvError(null);
     try {
       const isSwappedToOff = ovType === 'swap' && ovShiftTypeId && typesMap[ovShiftTypeId]?.isOff;
+      const knownLeaveHours =
+        ovType === 'annual_leave'
+          ? resolveKnownLeaveDayHours({
+              allowanceConfig: leaveAllowance,
+              shiftTypes,
+              rotaConfig,
+              rotaPatterns,
+            }).hours
+          : null;
       await saveDayOverride(uid, {
         date: selectedDate,
         overrideType: ovType,
@@ -854,6 +1010,12 @@ export const ShiftCalendarView: React.FC<Props> = ({
         unpaidBreakMinutes:
           ovType === 'annual_leave' || ovType === 'sickness' || isSwappedToOff ? 0 : ovBreakMins,
         note: ovNote.trim(),
+        ...(ovType === 'annual_leave'
+          ? {
+              leaveStatus: ovLeaveStatus,
+              ...(knownLeaveHours ? { leaveHours: knownLeaveHours } : {}),
+            }
+          : {}),
       });
       setSelectedDate(null);
     } catch (err) {
@@ -1070,22 +1232,57 @@ export const ShiftCalendarView: React.FC<Props> = ({
           ))}
 
           {calendarGrid.days.map((day) => {
-            const style = getShiftColorStyle(day.color);
             const isToday = day.date === todayIso;
             const dayNum = Number(day.date.split('-')[2]);
             const calDst = getCalendarDateDstTransition(day.date, timeZone);
             const dayImported = importedByDate[day.date] ?? [];
             const dayOvertime = overtimeByDate[day.date] ?? [];
+            const dayEvents = eventsByDate[day.date] ?? [];
+            const dayOverride = overridesMap[day.date];
+            const isRequestedLeave =
+              day.overrideType === 'annual_leave' && dayOverride?.leaveStatus === 'requested';
             const dayOtMinutes = dayOvertime.reduce((sum, ot) => sum + ot.minutes, 0);
             const totalItems = day.shifts.length + dayImported.length;
             const hasMulti = totalItems > 1;
+            const baseOffKind =
+              day.baseDayOffKind ?? (day.isLeave ? 'leave' : day.isOff ? 'rest' : 'none');
+            const isPartlyUsed =
+              baseOffKind !== 'none' &&
+              (day.shifts.length > 0 ||
+                dayImported.length > 0 ||
+                dayOvertime.length > 0 ||
+                dayEvents.length > 0);
+            const primaryShiftColor: ShiftColor =
+              day.shifts.length > 0
+                ? resolveUnifiedShiftColor({
+                    storedColor: day.shifts[0].color,
+                    code: day.shifts[0].code,
+                    label: day.shifts[0].label,
+                    shiftTypes,
+                    rosterCodes,
+                  }).color
+                : dayImported.length > 0 && !day.isLeave
+                  ? resolveUnifiedShiftColor({
+                      storedColor: dayImported[0].color,
+                      code: dayImported[0].code,
+                      title: dayImported[0].title,
+                      shiftCategory: dayImported[0].shiftCategory,
+                      isAwayFromHome: dayImported[0].isAwayFromHome,
+                      shiftTypes,
+                      rosterCodes,
+                    }).color
+                  : day.color;
+            const style = getShiftColorStyle(primaryShiftColor);
+            const cellSurfaceClasses = isRequestedLeave
+              ? 'bg-amber-500/[0.08] dark:bg-amber-500/[0.11] border-dashed border-amber-500/60 dark:border-amber-400/55'
+              : `${style.cellBg} ${style.cellBorder}`;
 
             return (
               <button
                 key={day.date}
                 type="button"
                 onClick={() => setSelectedDate(day.date)}
-                className={`min-h-[72px] sm:min-h-[96px] p-1.5 sm:p-2 rounded-2xl border text-left flex flex-col justify-between transition-all hover:scale-[1.01] cursor-pointer overflow-hidden ${style.cellBg} ${style.cellBorder} ${
+                className={`min-h-[74px] sm:min-h-[96px] p-1.5 sm:p-2 rounded-2xl border text-left flex flex-col justify-between transition-all hover:scale-[1.01] cursor-pointer overflow-hidden ${cellSurfaceClasses} ${
                   day.hasClashes
                     ? 'ring-2 ring-rose-500 dark:ring-rose-400'
                     : isToday
@@ -1114,23 +1311,34 @@ export const ShiftCalendarView: React.FC<Props> = ({
                       (day.isOverridden ||
                         day.manualShiftCount > 0 ||
                         dayImported.length > 0 ||
-                        dayOvertime.length > 0) && (
+                        dayOvertime.length > 0 ||
+                        dayEvents.length > 0) && (
                         <span
                           title={
-                            dayOvertime.length > 0
-                              ? `+${formatMinutesAsHours(dayOtMinutes)} overtime`
-                              : dayImported.length > 0
-                                ? `${dayImported.length} imported duty/trip`
-                                : day.manualShiftCount > 0
-                                  ? `${day.manualShiftCount} manual shift(s)`
-                                  : `Overridden: ${day.overrideType}`
+                            isPartlyUsed
+                              ? `${baseOffKind === 'leave' ? 'Annual leave' : 'Rest day'} · Partly used`
+                              : dayOvertime.length > 0
+                                ? `+${formatMinutesAsHours(dayOtMinutes)} overtime`
+                                : dayImported.length > 0
+                                  ? `${dayImported.length} imported duty/trip`
+                                  : day.manualShiftCount > 0
+                                    ? `${day.manualShiftCount} manual shift(s)`
+                                    : dayEvents.length > 0
+                                      ? `${dayEvents.length} plan/event`
+                                      : isRequestedLeave
+                                        ? 'Annual leave (Requested)'
+                                        : `Overridden: ${day.overrideType}`
                           }
                           className={`w-1.5 h-1.5 rounded-full ${
                             dayOvertime.length > 0
                               ? 'bg-violet-500 dark:bg-violet-400'
                               : dayImported.length > 0
-                                ? 'bg-teal-500 dark:bg-teal-400'
-                                : 'bg-amber-500 dark:bg-amber-400'
+                                ? style.dot
+                                : isPartlyUsed
+                                  ? 'bg-amber-500 dark:bg-amber-400'
+                                  : dayEvents.length > 0
+                                    ? 'bg-teal-500 dark:bg-teal-400'
+                                    : 'bg-amber-500 dark:bg-amber-400'
                           }`}
                         />
                       )}
@@ -1150,7 +1358,15 @@ export const ShiftCalendarView: React.FC<Props> = ({
                   {hasMulti ? (
                     <>
                       {day.shifts.slice(0, 2).map((sh) => {
-                        const sStyle = getShiftColorStyle(sh.color);
+                        const sStyle = getShiftColorStyle(
+                          resolveUnifiedShiftColor({
+                            storedColor: sh.color,
+                            code: sh.code,
+                            label: sh.label,
+                            shiftTypes,
+                            rosterCodes,
+                          }).color
+                        );
                         return (
                           <div key={sh.id} className="flex items-center gap-1 min-w-0">
                             <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${sStyle.dot}`} />
@@ -1163,14 +1379,29 @@ export const ShiftCalendarView: React.FC<Props> = ({
                         );
                       })}
                       {day.shifts.length < 2 &&
-                        dayImported.slice(0, 2 - day.shifts.length).map((ps) => (
-                          <div key={ps.id} className="flex items-center gap-1 min-w-0">
-                            <span className="w-1.5 h-1.5 rounded-full shrink-0 bg-teal-500" />
-                            <span className="text-[10px] sm:text-[11px] font-bold truncate leading-tight text-teal-800 dark:text-teal-300">
-                              {ps.title}
-                            </span>
-                          </div>
-                        ))}
+                        dayImported.slice(0, 2 - day.shifts.length).map((ps) => {
+                          const pStyle = getShiftColorStyle(
+                            resolveUnifiedShiftColor({
+                              storedColor: ps.color,
+                              code: ps.code,
+                              title: ps.title,
+                              shiftCategory: ps.shiftCategory,
+                              isAwayFromHome: ps.isAwayFromHome,
+                              shiftTypes,
+                              rosterCodes,
+                            }).color
+                          );
+                          return (
+                            <div key={ps.id} className="flex items-center gap-1 min-w-0">
+                              <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${pStyle.dot}`} />
+                              <span
+                                className={`text-[10px] sm:text-[11px] font-bold truncate leading-tight ${pStyle.codeText}`}
+                              >
+                                {ps.title}
+                              </span>
+                            </div>
+                          );
+                        })}
                       {totalItems > 2 && (
                         <p className="text-[9px] font-bold font-mono-tabular text-slate-500 dark:text-slate-400 leading-none">
                           +{totalItems - 2} more
@@ -1191,14 +1422,31 @@ export const ShiftCalendarView: React.FC<Props> = ({
                         {day.shifts[0].startTime}–{day.shifts[0].endTime}
                       </p>
                     </>
-                  ) : dayImported.length === 1 ? (
+                  ) : dayImported.length === 1 && !day.isLeave ? (
                     <>
-                      <div className="flex items-center gap-1 min-w-0">
-                        <span className="w-1.5 h-1.5 rounded-full shrink-0 bg-teal-500" />
-                        <span className="text-[10px] sm:text-xs font-bold truncate leading-tight text-teal-800 dark:text-teal-300">
-                          {dayImported[0].title}
-                        </span>
-                      </div>
+                      {(() => {
+                        const pStyle = getShiftColorStyle(
+                          resolveUnifiedShiftColor({
+                            storedColor: dayImported[0].color,
+                            code: dayImported[0].code,
+                            title: dayImported[0].title,
+                            shiftCategory: dayImported[0].shiftCategory,
+                            isAwayFromHome: dayImported[0].isAwayFromHome,
+                            shiftTypes,
+                            rosterCodes,
+                          }).color
+                        );
+                        return (
+                          <div className="flex items-center gap-1 min-w-0">
+                            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${pStyle.dot}`} />
+                            <span
+                              className={`text-[10px] sm:text-xs font-bold truncate leading-tight ${pStyle.codeText}`}
+                            >
+                              {dayImported[0].title}
+                            </span>
+                          </div>
+                        );
+                      })()}
                       <p className="hidden sm:block text-[10px] font-mono-tabular text-slate-600 dark:text-slate-300 truncate pl-2.5">
                         {(() => {
                           const s = parseUtcOrLocalTimestamp(dayImported[0].startAt, timeZone);
@@ -1208,19 +1456,30 @@ export const ShiftCalendarView: React.FC<Props> = ({
                         })()}
                       </p>
                     </>
-                  ) : dayOtMinutes > 0 ? null : (
+                  ) : dayOtMinutes > 0 && !day.isLeave ? null : (
                     <>
-                      <p
-                        className={`text-[10px] sm:text-xs font-semibold truncate leading-tight ${style.codeText}`}
-                      >
-                        {day.isLeave ? day.label : hasAnyPattern ? day.label : ''}
-                      </p>
-                      {!hasAnyPattern && !day.isLeave && (
+                      {isRequestedLeave ? (
+                        <p className="text-[10px] sm:text-xs font-semibold truncate leading-tight text-amber-700 dark:text-amber-300">
+                          AL · Req
+                        </p>
+                      ) : (
+                        <p
+                          className={`text-[10px] sm:text-xs font-semibold truncate leading-tight ${style.codeText}`}
+                        >
+                          {day.isLeave ? day.label : hasAnyPattern ? day.label : ''}
+                        </p>
+                      )}
+                      {!hasAnyPattern && !day.isLeave && dayEvents.length === 0 && (
                         <p className="hidden sm:block text-[10px] text-slate-400 dark:text-slate-500 truncate">
                           Tap to add
                         </p>
                       )}
                     </>
+                  )}
+                  {isPartlyUsed && (
+                    <p className="text-[9px] sm:text-[10px] font-semibold text-amber-700 dark:text-amber-300 truncate leading-tight">
+                      {baseOffKind === 'leave' ? 'Leave · Partly used' : 'Partly used'}
+                    </p>
                   )}
                   {dayOtMinutes > 0 && (
                     <p className="text-[9px] sm:text-[10px] font-bold font-mono-tabular text-violet-700 dark:text-violet-300 truncate leading-tight">
@@ -1254,6 +1513,26 @@ export const ShiftCalendarView: React.FC<Props> = ({
               </div>
             );
           })}
+          {rosterCodes
+            .filter((rc) => rc.color && !rc.isAnnualLeave)
+            .slice(0, 8)
+            .map((rc) => {
+              const style = getShiftColorStyle(rc.color!);
+              return (
+                <div
+                  key={`rc_${rc.id}`}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border ${style.cellBg} ${style.cellBorder}`}
+                >
+                  <span className={`w-2 h-2 rounded-full ${style.dot}`} />
+                  <span className={`font-semibold ${style.codeText}`}>{rc.label}</span>
+                  {rc.startTime && rc.endTime && (
+                    <span className="font-mono-tabular text-slate-600 dark:text-slate-300">
+                      {rc.startTime}–{rc.endTime}
+                    </span>
+                  )}
+                </div>
+              );
+            })}
         </div>
         <span>Tap any day to add, edit, or override shifts.</span>
       </div>
@@ -1314,33 +1593,119 @@ export const ShiftCalendarView: React.FC<Props> = ({
               </div>
             )}
 
+            {/* Whole-day Rest / Annual Leave & Partly-Used Summary */}
+            {selectedDayFreeSummary && selectedDayFreeSummary.baseKind !== 'none' && (
+              <div
+                className={`rounded-2xl border px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2 ${
+                  selectedDayFreeSummary.isPartlyUsed
+                    ? 'border-amber-500/35 bg-amber-500/10 text-amber-900 dark:text-amber-200'
+                    : 'border-teal-500/30 bg-teal-500/10 text-teal-900 dark:text-teal-200'
+                }`}
+              >
+                <span className="font-semibold">
+                  {selectedDayFreeSummary.baseKind === 'leave'
+                    ? selectedDayFreeSummary.isPartlyUsed
+                      ? `${selectedDay.label || 'Annual leave'} · Partly used`
+                      : `${selectedDay.label || 'Annual leave'} · Full day`
+                    : selectedDayFreeSummary.isPartlyUsed
+                      ? 'Rest day · Partly used'
+                      : 'Rest day · Full day'}
+                </span>
+                <span className="font-mono-tabular font-semibold">
+                  {formatMinutesAsHours(selectedDayFreeSummary.freeMinutes)} waking free time
+                </span>
+              </div>
+            )}
+
+            {/* Events & Plans on This Date */}
+            {(eventsByDate[selectedDate] ?? []).length > 0 && (
+              <div className="space-y-1.5">
+                <span className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  Plans &amp; reminders ({(eventsByDate[selectedDate] ?? []).length})
+                </span>
+                <div className="space-y-1.5">
+                  {(eventsByDate[selectedDate] ?? []).map((ev) => (
+                    <div
+                      key={ev.id}
+                      className="rounded-2xl border border-teal-500/30 bg-teal-500/[0.08] px-3.5 py-2.5 text-xs flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                          {ev.title}
+                        </p>
+                        <p className="font-mono-tabular text-slate-600 dark:text-slate-300 mt-0.5">
+                          {formatUtcInHomeTimeHHMM(ev.startMs, timeZone)}–
+                          {formatUtcInHomeTimeHHMM(ev.endMs, timeZone)}
+                          {ev.isShared ? ' · Shared' : ' · Private'}
+                        </p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {/* Imported Roster Shifts / Trips on This Date */}
             {(importedByDate[selectedDate] ?? []).length > 0 && (
               <div className="space-y-2">
-                <span className="block text-xs font-semibold text-teal-700 dark:text-teal-300">
+                <span className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
                   Imported shifts &amp; duties ({(importedByDate[selectedDate] ?? []).length})
                 </span>
                 {(importedByDate[selectedDate] ?? []).map((ps) => {
                   const sMs = parseUtcOrLocalTimestamp(ps.startAt, timeZone);
                   const eMs = parseUtcOrLocalTimestamp(ps.endAt, timeZone);
+                  const colorRes = resolveUnifiedShiftColor({
+                    storedColor: ps.color,
+                    code: ps.code,
+                    title: ps.title,
+                    shiftCategory: ps.shiftCategory,
+                    isAwayFromHome: ps.isAwayFromHome,
+                    shiftTypes,
+                    rosterCodes,
+                  });
+                  const pStyle = getShiftColorStyle(colorRes.color);
                   return (
                     <div
                       key={ps.id}
-                      className="rounded-2xl border border-teal-500/30 bg-teal-500/[0.07] p-3.5 flex items-center justify-between gap-2.5"
+                      className={`rounded-2xl border p-3.5 flex items-center justify-between gap-2.5 ${pStyle.cellBg} ${pStyle.cellBorder}`}
                     >
-                      <div className="min-w-0">
+                      <div className="min-w-0 space-y-1">
                         <div className="flex items-center gap-2 flex-wrap">
-                          <span className="w-2 h-2 rounded-full shrink-0 bg-teal-500" />
-                          <span className="text-sm font-bold text-slate-900 dark:text-slate-100 truncate">
+                          <span className={`w-2 h-2 rounded-full shrink-0 ${pStyle.dot}`} />
+                          <span className={`text-sm font-bold truncate ${pStyle.codeText}`}>
                             {ps.title}
                           </span>
                           <span className="text-xs text-slate-500 dark:text-slate-400">
-                            · {ps.source === 'screenshot' ? 'Screenshot' : ps.source === 'ics' ? '.ics' : 'Duty'}
+                            · {pStyle.label}
+                            {' · '}
+                            {ps.source === 'screenshot' ? 'Screenshot' : ps.source === 'ics' ? '.ics' : 'Duty'}
                             {ps.isAwayFromHome ? ' · Away from home' : ''}
                           </span>
                         </div>
+                        {colorRes.isCustomColor && colorRes.matchedShiftType && (
+                          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                            <span className="px-2 py-0.5 rounded-md bg-slate-900/10 dark:bg-white/10 font-semibold text-slate-700 dark:text-slate-200">
+                              Imported colour ({pStyle.label})
+                            </span>
+                            <button
+                              type="button"
+                              disabled={!isOnline || resettingColorId === ps.id}
+                              onClick={() =>
+                                void handleResetImportedShiftColor(
+                                  ps.id,
+                                  colorRes.matchedShiftType!.color
+                                )
+                              }
+                              className="text-amber-700 dark:text-amber-300 font-semibold underline underline-offset-2 cursor-pointer disabled:opacity-40"
+                            >
+                              {resettingColorId === ps.id
+                                ? 'Resetting...'
+                                : `Reset to ${colorRes.matchedShiftType.name} colour (${getShiftColorStyle(colorRes.matchedShiftType.color).label})`}
+                            </button>
+                          </div>
+                        )}
                         {!Number.isNaN(sMs) && !Number.isNaN(eMs) && (
-                          <p className="text-xs font-mono-tabular text-slate-600 dark:text-slate-300 mt-1">
+                          <p className="text-xs font-mono-tabular text-slate-600 dark:text-slate-300">
                             {formatUtcInHomeDateTime(sMs, timeZone)} →{' '}
                             {formatUtcInHomeDateTime(eMs, timeZone)}
                           </p>
@@ -1377,13 +1742,27 @@ export const ShiftCalendarView: React.FC<Props> = ({
               {selectedDay.shifts.length === 0 ? (
                 <div className="rounded-2xl border border-slate-200/80 dark:border-white/[0.08] bg-slate-50 dark:bg-[#0B0F1A] px-3.5 py-3 text-xs text-slate-500 dark:text-slate-400">
                   {selectedDay.isLeave
-                    ? `Marked as ${selectedDay.label}. Add a one-off shift below or revert leave.`
+                    ? `Marked as ${selectedDay.label}${
+                        selectedDay.overrideType === 'annual_leave' &&
+                        overridesMap[selectedDate]?.leaveStatus === 'requested'
+                          ? ' (Requested — not counted as taken yet)'
+                          : selectedDay.overrideType === 'annual_leave'
+                            ? ' (Approved)'
+                            : ''
+                      }. Add a one-off shift below or revert leave.`
                     : 'No pattern or manual shifts on this date yet. Add a shift below.'}
                 </div>
               ) : (
                 <div className="space-y-2">
                   {selectedDay.shifts.map((sh) => {
-                    const style = getShiftColorStyle(sh.color);
+                    const colorRes = resolveUnifiedShiftColor({
+                      storedColor: sh.color,
+                      code: sh.code,
+                      label: sh.label,
+                      shiftTypes,
+                      rosterCodes,
+                    });
+                    const style = getShiftColorStyle(colorRes.color);
                     const manualDoc = sh.manualShiftId
                       ? selectedDayManualDocs.find((m) => m.id === sh.manualShiftId)
                       : undefined;
@@ -1393,7 +1772,7 @@ export const ShiftCalendarView: React.FC<Props> = ({
                         key={sh.id}
                         className={`rounded-2xl border p-3.5 flex items-center justify-between gap-2.5 ${style.cellBg} ${style.cellBorder}`}
                       >
-                        <div className="min-w-0">
+                        <div className="min-w-0 space-y-1">
                           <div className="flex items-center gap-2 flex-wrap">
                             <span className={`w-2 h-2 rounded-full shrink-0 ${style.dot}`} />
                             <span className={`text-sm font-bold truncate ${style.codeText}`}>
@@ -1403,7 +1782,29 @@ export const ShiftCalendarView: React.FC<Props> = ({
                               · {sh.source === 'manual' ? 'Manual' : sh.source === 'override' ? 'Override' : 'Pattern'}
                             </span>
                           </div>
-                          <p className="text-xs font-mono-tabular text-slate-600 dark:text-slate-300 mt-1">
+                          {manualDoc && colorRes.isCustomColor && colorRes.matchedShiftType && (
+                            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                              <span className="px-2 py-0.5 rounded-md bg-slate-900/10 dark:bg-white/10 font-semibold text-slate-700 dark:text-slate-200">
+                                Custom colour ({style.label})
+                              </span>
+                              <button
+                                type="button"
+                                disabled={!isOnline || resettingColorId === manualDoc.id}
+                                onClick={() =>
+                                  void handleResetManualShiftColor(
+                                    manualDoc.id,
+                                    colorRes.matchedShiftType!.color
+                                  )
+                                }
+                                className="text-amber-700 dark:text-amber-300 font-semibold underline underline-offset-2 cursor-pointer disabled:opacity-40"
+                              >
+                                {resettingColorId === manualDoc.id
+                                  ? 'Resetting...'
+                                  : `Reset to ${colorRes.matchedShiftType.name} colour (${getShiftColorStyle(colorRes.matchedShiftType.color).label})`}
+                              </button>
+                            </div>
+                          )}
+                          <p className="text-xs font-mono-tabular text-slate-600 dark:text-slate-300">
                             {sh.startTime}–{sh.endTime}
                             {sh.crossesMidnight ? ` (ends ${sh.endDate})` : ''} ·{' '}
                             {formatMinutesAsHours(sh.paidMinutes)} paid
@@ -1567,64 +1968,84 @@ export const ShiftCalendarView: React.FC<Props> = ({
                   </div>
                 )}
 
-                <div className="grid grid-cols-3 gap-2.5">
-                  <div className="col-span-2">
-                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="min-w-0 sm:col-span-2">
+                    <label
+                      htmlFor="ds-shift-label"
+                      className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5"
+                    >
                       Shift label
                     </label>
                     <input
+                      id="ds-shift-label"
                       required
                       maxLength={60}
                       value={msTitle}
                       onChange={(e) => setMsTitle(e.target.value)}
                       placeholder="e.g. Evening cover, Split shift"
-                      className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm text-slate-900 dark:text-slate-100"
+                      className="w-full min-w-0 max-w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm text-slate-900 dark:text-slate-100"
                     />
                   </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                  <div className="min-w-0">
+                    <label
+                      htmlFor="ds-shift-code"
+                      className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5"
+                    >
                       Short code
                     </label>
                     <input
+                      id="ds-shift-code"
                       maxLength={6}
                       value={msCode}
                       onChange={(e) => setMsCode(e.target.value.toUpperCase())}
                       placeholder="SHF"
-                      className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm font-mono-tabular uppercase text-slate-900 dark:text-slate-100"
+                      className="w-full min-w-0 max-w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm font-mono-tabular uppercase text-slate-900 dark:text-slate-100"
                     />
                   </div>
                 </div>
 
-                <div className="grid grid-cols-3 gap-2.5">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                      Start
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="min-w-0">
+                    <label
+                      htmlFor="ds-shift-start"
+                      className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5"
+                    >
+                      Start time
                     </label>
                     <input
+                      id="ds-shift-start"
                       type="time"
                       required
                       value={msStartTime}
                       onChange={(e) => setMsStartTime(e.target.value)}
-                      className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-2.5 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
+                      className="w-full min-w-0 max-w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
                     />
                   </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                      End
+                  <div className="min-w-0">
+                    <label
+                      htmlFor="ds-shift-end"
+                      className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5"
+                    >
+                      End time
                     </label>
                     <input
+                      id="ds-shift-end"
                       type="time"
                       required
                       value={msEndTime}
                       onChange={(e) => setMsEndTime(e.target.value)}
-                      className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-2.5 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
+                      className="w-full min-w-0 max-w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
                     />
                   </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                      Break (m)
+                  <div className="min-w-0">
+                    <label
+                      htmlFor="ds-shift-break"
+                      className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5"
+                    >
+                      Unpaid break (mins)
                     </label>
                     <input
+                      id="ds-shift-break"
                       type="number"
                       min={0}
                       max={240}
@@ -1632,36 +2053,41 @@ export const ShiftCalendarView: React.FC<Props> = ({
                       onChange={(e) =>
                         setMsBreakMins(Math.max(0, Math.min(240, Number(e.target.value) || 0)))
                       }
-                      className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-2.5 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
+                      className="w-full min-w-0 max-w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
                     />
                   </div>
                 </div>
 
                 {manualIntervalPreview && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono-tabular text-slate-600 dark:text-slate-300">
-                    <span className="inline-flex items-center gap-1.5">
-                      <Clock className="w-3.5 h-3.5 text-amber-500" />
-                      {formatMinutesAsHours(manualIntervalPreview.paidMinutes)} paid
-                      {manualIntervalPreview.crossesMidnight ? ' · Overnight (+1d)' : ''}
-                      {manualIntervalPreview.dstDeltaMinutes !== 0
-                        ? ` · DST ${manualIntervalPreview.dstDeltaMinutes > 0 ? `+${formatMinutesAsHours(manualIntervalPreview.dstDeltaMinutes)}` : `-${formatMinutesAsHours(Math.abs(manualIntervalPreview.dstDeltaMinutes))}`}`
-                        : ''}
-                    </span>
+                  <div className="space-y-2.5 text-xs text-slate-600 dark:text-slate-300">
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-mono-tabular">
+                      <span className="inline-flex items-center gap-1.5">
+                        <Clock className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                        {formatMinutesAsHours(manualIntervalPreview.paidMinutes)} paid
+                        {manualIntervalPreview.crossesMidnight ? ' · Overnight (+1d)' : ''}
+                        {manualIntervalPreview.dstDeltaMinutes !== 0
+                          ? ` · DST ${manualIntervalPreview.dstDeltaMinutes > 0 ? `+${formatMinutesAsHours(manualIntervalPreview.dstDeltaMinutes)}` : `-${formatMinutesAsHours(Math.abs(manualIntervalPreview.dstDeltaMinutes))}`}`
+                          : ''}
+                      </span>
+                      <span className="font-sans text-slate-500 dark:text-slate-400">
+                        Colour: <strong className="text-slate-800 dark:text-slate-100">{getShiftColorStyle(msColor).label}</strong>
+                      </span>
+                    </div>
 
-                    <div className="flex items-center gap-1">
+                    <div className="flex flex-wrap items-center gap-2">
                       {SHIFT_COLORS.map((c) => (
                         <button
                           key={c.id}
                           type="button"
                           onClick={() => setMsColor(c.id)}
                           aria-label={c.label}
-                          className={`w-6 h-6 rounded-lg flex items-center justify-center cursor-pointer ${c.swatch} ${
+                          className={`min-w-[36px] min-h-[36px] rounded-xl flex items-center justify-center cursor-pointer ${c.swatch} ${
                             msColor === c.id
-                              ? 'ring-2 ring-offset-1 ring-slate-900 dark:ring-white ring-offset-white dark:ring-offset-[#111726]'
-                              : 'opacity-75'
+                              ? 'ring-2 ring-offset-2 ring-slate-900 dark:ring-white ring-offset-white dark:ring-offset-[#111726]'
+                              : 'opacity-75 hover:opacity-100'
                           }`}
                         >
-                          {msColor === c.id && <Check className="w-3 h-3 text-white" />}
+                          {msColor === c.id && <Check className="w-4 h-4 text-white" />}
                         </button>
                       ))}
                     </div>
@@ -1757,29 +2183,29 @@ export const ShiftCalendarView: React.FC<Props> = ({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                      Start
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="min-w-0">
+                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5">
+                      Start time
                     </label>
                     <input
                       type="time"
                       required
                       value={otStartTime}
                       onChange={(e) => setOtStartTime(e.target.value)}
-                      className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
+                      className="w-full min-w-0 max-w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
                     />
                   </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                      End
+                  <div className="min-w-0">
+                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5">
+                      End time
                     </label>
                     <input
                       type="time"
                       required
                       value={otEndTime}
                       onChange={(e) => setOtEndTime(e.target.value)}
-                      className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
+                      className="w-full min-w-0 max-w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
                     />
                   </div>
                 </div>
@@ -1975,34 +2401,34 @@ export const ShiftCalendarView: React.FC<Props> = ({
                     </div>
 
                     {!(ovType === 'swap' && ovShiftTypeId && typesMap[ovShiftTypeId]?.isOff) && (
-                      <div className="grid grid-cols-3 gap-3">
-                        <div>
-                          <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                            Start
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div className="min-w-0">
+                          <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5">
+                            Start time
                           </label>
                           <input
                             type="time"
                             required
                             value={ovStartTime}
                             onChange={(e) => setOvStartTime(e.target.value)}
-                            className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-2.5 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
+                            className="w-full min-w-0 max-w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
                           />
                         </div>
-                        <div>
-                          <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                            End
+                        <div className="min-w-0">
+                          <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5">
+                            End time
                           </label>
                           <input
                             type="time"
                             required
                             value={ovEndTime}
                             onChange={(e) => setOvEndTime(e.target.value)}
-                            className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-2.5 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
+                            className="w-full min-w-0 max-w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
                           />
                         </div>
-                        <div>
-                          <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                            Break (m)
+                        <div className="min-w-0">
+                          <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5">
+                            Unpaid break (mins)
                           </label>
                           <input
                             type="number"
@@ -2014,7 +2440,7 @@ export const ShiftCalendarView: React.FC<Props> = ({
                                 Math.max(0, Math.min(240, Number(e.target.value) || 0))
                               )
                             }
-                            className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-2.5 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
+                            className="w-full min-w-0 max-w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0B0F1A] px-3 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
                           />
                         </div>
                       </div>
@@ -2033,6 +2459,38 @@ export const ShiftCalendarView: React.FC<Props> = ({
                       </div>
                     )}
                   </>
+                )}
+
+                {ovType === 'annual_leave' && (
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                      Leave status
+                    </label>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setOvLeaveStatus('approved')}
+                        className={`min-h-[42px] px-3 rounded-xl border text-xs font-bold transition-colors cursor-pointer ${
+                          ovLeaveStatus === 'approved'
+                            ? 'bg-emerald-500/15 border-emerald-500/60 text-emerald-800 dark:text-emerald-200'
+                            : 'border-slate-200 dark:border-white/[0.1] text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        Approved (counts in balance)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setOvLeaveStatus('requested')}
+                        className={`min-h-[42px] px-3 rounded-xl border border-dashed text-xs font-bold transition-colors cursor-pointer ${
+                          ovLeaveStatus === 'requested'
+                            ? 'bg-amber-500/15 border-amber-500/60 text-amber-800 dark:text-amber-200'
+                            : 'border-slate-200 dark:border-white/[0.1] text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        Requested (pending)
+                      </button>
+                    </div>
+                  </div>
                 )}
 
                 <div>

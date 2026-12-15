@@ -272,4 +272,89 @@ describe('SevenDayTimeline math — overnight shifts, DST spans & dual partner l
       isCurrent: false,
     });
   });
+
+  it('marks rest days and annual leave as partly used when an event is added and applies unified shift type colours', () => {
+    const nowMs = resolveWallClockToUtcMs('2026-07-01', '08:00', 'Europe/London');
+    const shiftTypes = [
+      {
+        id: 'st_early',
+        ownerId: 'u1',
+        name: 'Early',
+        code: 'E1',
+        isOff: false,
+        startTime: '06:00',
+        endTime: '14:00',
+        unpaidBreakMinutes: 30,
+        color: 'emerald' as const,
+      },
+    ];
+    const rows = buildSevenDayTimeline({
+      nowMs,
+      timeZone: 'Europe/London',
+      myRotaConfig: null,
+      myShiftTypes: shiftTypes,
+      myDayOverrides: [
+        {
+          id: '2026-07-01',
+          ownerId: 'u1',
+          date: '2026-07-01',
+          overrideType: 'annual_leave',
+          shiftTypeId: '',
+          customLabel: 'Annual Leave',
+          startTime: '',
+          endTime: '',
+          unpaidBreakMinutes: 0,
+          note: '',
+        },
+      ],
+      myManualShifts: [],
+      myPartnerShifts: [
+        {
+          id: 'ps_e1',
+          ownerId: 'u1',
+          title: 'Early',
+          code: 'E1',
+          kind: 'shift',
+          shiftCategory: 'day',
+          startAt: '2026-07-02T05:00:00.000Z', // 06:00 BST
+          endAt: '2026-07-02T13:00:00.000Z', // 14:00 BST
+          location: '',
+          isAwayFromHome: false,
+          source: 'ics',
+        },
+      ],
+      myEvents: [
+        {
+          id: 'ev_1',
+          title: 'Lunch with family',
+          kind: 'date_plan',
+          startAt: '2026-07-01T11:00:00.000Z', // 12:00 BST
+          endAt: '2026-07-01T13:00:00.000Z', // 14:00 BST
+          completed: false,
+        },
+      ],
+      highlightShift: null,
+      hasPartner: false,
+      partnerRotaConfig: null,
+      partnerShiftTypes: [],
+      partnerManualShifts: [],
+      partnerShifts: [],
+    });
+
+    // Day 0 (Annual Leave + 2h event): partly used with 14h waking free time remaining (07:00–23:00 minus 2h)
+    expect(rows[0].baseDayOffKind).toBe('leave');
+    expect(rows[0].isPartlyUsed).toBe(true);
+    expect(rows[0].freeMinutes).toBe(14 * 60);
+    expect(rows[0].myBlocks).toHaveLength(1);
+    expect(rows[0].myBlocks[0].blockKind).toBe('event');
+
+    // Day 1 (Imported shift matching ShiftType E1): inherits emerald ShiftType colour
+    expect(rows[1].myBlocks).toHaveLength(1);
+    expect(rows[1].myBlocks[0].color).toBe('emerald');
+
+    // Day 2 (Untouched rest day): full day free (16h waking: 07:00–23:00)
+    expect(rows[2].baseDayOffKind).toBe('rest');
+    expect(rows[2].isPartlyUsed).toBe(false);
+    expect(rows[2].freeMinutes).toBe(16 * 60);
+  });
 });

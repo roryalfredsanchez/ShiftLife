@@ -5,6 +5,8 @@ import type {
   OvertimeLog,
   PartnerAvailability,
   PartnerShift,
+  PrivateEvent,
+  RosterCode,
   RotaConfig,
   RotaPattern,
   SharedEvent,
@@ -22,6 +24,7 @@ import {
   getWallClockPartsInTimeZone,
   resolveWallClockToUtcMs,
 } from './rotaEngine';
+import { resolveUnifiedShiftColor } from './shiftColors';
 
 const MS_PER_MINUTE = 60_000;
 const MS_PER_HOUR = 3_600_000;
@@ -51,7 +54,12 @@ export function extractAvailabilityBuffers(
   };
 }
 
-export type BusyReason = 'work' | 'trip_away' | 'travel' | 'sleep';
+export type BusyReason = 'work' | 'trip_away' | 'event' | 'travel' | 'sleep';
+
+export type ScheduleEventInput = Pick<
+  PrivateEvent | SharedEvent,
+  'id' | 'title' | 'kind' | 'startAt' | 'endAt' | 'completed'
+>;
 
 export interface BusyInterval {
   start: number;
@@ -68,10 +76,12 @@ export interface PersonScheduleInput {
   rotaConfig: RotaConfig | null;
   rotaPatterns?: RotaPattern[];
   shiftTypes: ShiftType[];
+  rosterCodes?: RosterCode[];
   dayOverrides?: DayOverride[];
   manualShifts: ManualShift[];
   partnerShifts: PartnerShift[];
   overtimeLogs?: OvertimeLog[];
+  events?: ScheduleEventInput[];
   buffers: AvailabilityBuffers;
   homeTimeZone?: string;
 }
@@ -106,6 +116,7 @@ export interface HolidayWindow {
 export interface CombinedLaneBlock {
   id: string;
   label: string;
+  color: ShiftColor;
   reason: BusyReason;
   isAwayFromHome: boolean;
   leftPct: number;
@@ -133,6 +144,9 @@ export interface CombinedCalendarDay {
   date: string;
   isToday: boolean;
   bothOff: boolean;
+  myBaseDayOffKind: 'none' | 'rest' | 'leave';
+  myPartlyUsed: boolean;
+  myFreeMinutes: number;
   myPrimaryBlocks: CombinedLaneBlock[];
   myBufferBlocks: CombinedLaneBlock[];
   partnerPrimaryBlocks: CombinedLaneBlock[];
@@ -360,13 +374,17 @@ export function collectPersonBusyIntervals(
       ps.title,
       isTrip
     );
-    const color: ShiftColor = isTrip
-      ? 'violet'
-      : ps.shiftCategory === 'night'
-        ? 'indigo'
-        : 'sky';
+    const resolvedColor = resolveUnifiedShiftColor({
+      storedColor: ps.color,
+      code: ps.code,
+      title: ps.title,
+      shiftCategory: ps.shiftCategory,
+      isAwayFromHome: isTrip,
+      shiftTypes: schedule.shiftTypes,
+      rosterCodes: schedule.rosterCodes,
+    }).color;
 
-    pushWithBuffers(s, e, ps.title, color, isTrip, isNight, `ps_${ps.id}`);
+    pushWithBuffers(s, e, ps.title, resolvedColor, isTrip, isNight, `ps_${ps.id}`);
   }
 
   // Timed OvertimeLog entries (with startTime + endTime) immediately count as busy work
@@ -399,6 +417,37 @@ export function collectPersonBusyIntervals(
     } catch {
       // Ignore malformed overtime timestamps
     }
+  }
+
+  // Personal events, date plans, and timed reminders count as busy time (without work travel/sleep buffers)
+  // so rest days and annual leave days automatically become "partly used" and adjust free/together time.
+  for (const ev of schedule.events ?? []) {
+    if (ev.completed) continue;
+    if (!ev.startAt) continue;
+    const s = parseUtcOrLocalTimestamp(ev.startAt, personTz);
+    if (Number.isNaN(s)) continue;
+    let e = ev.endAt ? parseUtcOrLocalTimestamp(ev.endAt, personTz) : Number.NaN;
+    if (Number.isNaN(e) || e <= s) {
+      if (ev.kind === 'reminder') {
+        // Timed reminder defaults to 30m so adding a plan/reminder adjusts free time
+        const p = getWallClockPartsInTimeZone(s, personTz);
+        if (p.hour === 0 && p.minute === 0) continue;
+        e = s + 30 * MS_PER_MINUTE;
+      } else {
+        e = s + 60 * MS_PER_MINUTE;
+      }
+    }
+    if (e < windowStartUtc || s > windowEndUtc) continue;
+    intervals.push({
+      start: s,
+      end: e,
+      reason: 'event',
+      label: ev.title || 'Plan',
+      color: ev.kind === 'date_plan' ? 'teal' : 'amber',
+      isAwayFromHome: false,
+      isPrimaryDuty: true,
+      sourceId: `ev_${ev.id}`,
+    });
   }
 
   return intervals;
@@ -464,8 +513,9 @@ function dominantBusyReason(
   detailedBusy: BusyInterval[]
 ): BusyReason {
   const priority: Record<BusyReason, number> = {
-    trip_away: 4,
-    work: 3,
+    trip_away: 5,
+    work: 4,
+    event: 3,
     sleep: 2,
     travel: 1,
   };
@@ -730,7 +780,8 @@ function clipBusyToCombinedDay(
   const out: CombinedLaneBlock[] = [];
 
   for (const item of items) {
-    const isPrimary = item.reason === 'work' || item.reason === 'trip_away';
+    const isPrimary =
+      item.reason === 'work' || item.reason === 'trip_away' || item.reason === 'event';
     if (primaryOnly !== isPrimary) continue;
     if (item.end <= dayStartMs || item.start >= dayEndMs) continue;
 
@@ -741,6 +792,7 @@ function clipBusyToCombinedDay(
     out.push({
       id: `${item.sourceId || item.label}_${dayStartMs}`,
       label: item.label,
+      color: item.color,
       reason: item.reason,
       isAwayFromHome: Boolean(item.isAwayFromHome),
       leftPct: ((clippedStart - dayStartMs) / daySpanMs) * 100,
@@ -810,6 +862,17 @@ export function buildCombinedCalendarDays(params: {
     }
   }
 
+  const myRotaDays = generateRotaRange(
+    params.startDateIso,
+    params.dayCount,
+    params.mySchedule.rotaConfig,
+    params.mySchedule.shiftTypes,
+    params.mySchedule.dayOverrides ?? [],
+    params.mySchedule.manualShifts,
+    params.mySchedule.rotaPatterns ?? [],
+    tz
+  );
+
   const days: CombinedCalendarDay[] = [];
   for (let i = 0; i < params.dayCount; i++) {
     const dateIso = addDays(params.startDateIso, i);
@@ -824,6 +887,18 @@ export function buildCombinedCalendarDays(params: {
     const myDayBusy = myMerged.filter((b) => b.end > wakeStart && b.start < daytimeEnd);
     const partnerDayBusy = partnerMerged.filter((b) => b.end > wakeStart && b.start < daytimeEnd);
     const bothOff = myDayBusy.length === 0 && partnerDayBusy.length === 0;
+
+    const myFreeSlices = subtractIntervals(wakeStart, wakeEnd, myMerged);
+    const myFreeMinutes = myFreeSlices.reduce(
+      (sum, sl) => sum + Math.round((sl.end - sl.start) / MS_PER_MINUTE),
+      0
+    );
+
+    const myPrimaryBlocks = clipBusyToCombinedDay(myDetailed, dayStartMs, dayEndMs, tz, true);
+    const myRota = myRotaDays[i];
+    const myBaseDayOffKind: 'none' | 'rest' | 'leave' =
+      myRota?.baseDayOffKind ?? (myRota?.isLeave ? 'leave' : myRota?.isOff ? 'rest' : 'none');
+    const myPartlyUsed = myBaseDayOffKind !== 'none' && myPrimaryBlocks.length > 0;
 
     const togetherSlices = subtractIntervals(wakeStart, wakeEnd, combinedBusy).filter(
       (sl) => sl.end - sl.start >= 60 * MS_PER_MINUTE
@@ -842,7 +917,10 @@ export function buildCombinedCalendarDays(params: {
       date: dateIso,
       isToday: dateIso === params.todayIso,
       bothOff,
-      myPrimaryBlocks: clipBusyToCombinedDay(myDetailed, dayStartMs, dayEndMs, tz, true),
+      myBaseDayOffKind,
+      myPartlyUsed,
+      myFreeMinutes,
+      myPrimaryBlocks,
       myBufferBlocks: clipBusyToCombinedDay(myDetailed, dayStartMs, dayEndMs, tz, false),
       partnerPrimaryBlocks: clipBusyToCombinedDay(partnerDetailed, dayStartMs, dayEndMs, tz, true),
       partnerBufferBlocks: clipBusyToCombinedDay(partnerDetailed, dayStartMs, dayEndMs, tz, false),

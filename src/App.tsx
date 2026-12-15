@@ -19,13 +19,15 @@ import {
   Users,
 } from 'lucide-react';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
-import { ensureUserInitialized } from './services/firestoreService';
+import { ensureUserInitialized, updateUserViewPreferences } from './services/firestoreService';
 import type {
+  CombinedCalendarViewStyle,
   CoupleIdea,
   DayOverride,
   ExercisePlan,
   Goal,
   Habit,
+  HomeTileConfig,
   HouseholdNote,
   LeaveAllowanceConfig,
   LeaveRequest,
@@ -44,6 +46,7 @@ import type {
   RotaConfig,
   RotaPattern,
   ScheduleSubTab,
+  SevenDayViewStyle,
   SharedEvent,
   SharedTrip,
   ShiftType,
@@ -71,6 +74,8 @@ import { AccountModal } from './components/AccountModal';
 import { QuickAddIrregularModal } from './components/QuickAddIrregularModal';
 import { RepeatingPatternModal } from './components/RepeatingPatternModal';
 import { RosterImportModal } from './components/RosterImportModal';
+import { ImportedFilesPanel } from './components/ImportedFilesPanel';
+import { ScheduleRemindersPanel } from './components/ScheduleRemindersPanel';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import {
@@ -79,6 +84,17 @@ import {
   saveOfflineRotaSnapshot,
 } from './utils/offlineRotaCache';
 import { DEFAULT_TIME_ZONE, indexOverrides } from './utils/rotaEngine';
+import {
+  decodeHomeLayout,
+  DEFAULT_COMBINED_CALENDAR_VIEW_STYLE,
+  DEFAULT_SEVEN_DAY_VIEW_STYLE,
+  encodeHomeLayout,
+  getDefaultHomeLayout,
+  loadCachedViewPrefs,
+  resolveCombinedCalendarViewStyle,
+  resolveSevenDayViewStyle,
+  saveCachedViewPrefs,
+} from './utils/homeLayout';
 
 const NAV_ITEMS: Array<{
   id: NavSection;
@@ -133,6 +149,14 @@ export default function App() {
     return 'dark';
   });
   const [darkMode, setDarkMode] = useState<boolean>(() => resolveDark(themePref));
+
+  // Per-user compact view templates & customisable Home layout
+  const [sevenDayViewStyle, setSevenDayViewStyle] = useState<SevenDayViewStyle>(
+    DEFAULT_SEVEN_DAY_VIEW_STYLE
+  );
+  const [combinedCalendarViewStyle, setCombinedCalendarViewStyle] =
+    useState<CombinedCalendarViewStyle>(DEFAULT_COMBINED_CALENDAR_VIEW_STYLE);
+  const [homeLayout, setHomeLayout] = useState<HomeTileConfig[]>(() => getDefaultHomeLayout());
 
   const [pendingInviteCode, setPendingInviteCode] = useState<string | null>(() => {
     const params = new URLSearchParams(window.location.search);
@@ -256,6 +280,9 @@ export default function App() {
     setEditingPattern(null);
     setQuickAddState({ open: false });
     setRosterImportModal({ open: false });
+    setSevenDayViewStyle(DEFAULT_SEVEN_DAY_VIEW_STYLE);
+    setCombinedCalendarViewStyle(DEFAULT_COMBINED_CALENDAR_VIEW_STYLE);
+    setHomeLayout(getDefaultHomeLayout());
     setImportToast(null);
     if (!preserveOfflineCache) {
       setOfflineSnapshot(null);
@@ -969,6 +996,86 @@ export default function App() {
     offlineSnapshot?.displayName ||
     'ShiftLife Member';
 
+  // Hydrate per-user view preferences & Home layout from Firestore account (with offline local cache fallback)
+  useEffect(() => {
+    if (!effectiveUid) return;
+    if (account) {
+      const nextSeven = resolveSevenDayViewStyle(account.sevenDayViewStyle);
+      const nextCombined = resolveCombinedCalendarViewStyle(account.combinedCalendarViewStyle);
+      const nextLayout = decodeHomeLayout(account.homeLayout);
+      setSevenDayViewStyle(nextSeven);
+      setCombinedCalendarViewStyle(nextCombined);
+      setHomeLayout(nextLayout);
+      saveCachedViewPrefs(effectiveUid, {
+        sevenDayViewStyle: nextSeven,
+        combinedCalendarViewStyle: nextCombined,
+        homeLayout: encodeHomeLayout(nextLayout),
+      });
+      return;
+    }
+    const cached = loadCachedViewPrefs(effectiveUid);
+    if (cached) {
+      setSevenDayViewStyle(cached.sevenDayViewStyle);
+      setCombinedCalendarViewStyle(cached.combinedCalendarViewStyle);
+      setHomeLayout(decodeHomeLayout(cached.homeLayout));
+    }
+  }, [
+    effectiveUid,
+    account?.sevenDayViewStyle,
+    account?.combinedCalendarViewStyle,
+    account?.homeLayout,
+    account,
+  ]);
+
+  const handleChangeSevenDayViewStyle = (style: SevenDayViewStyle) => {
+    const resolved = resolveSevenDayViewStyle(style);
+    setSevenDayViewStyle(resolved);
+    if (effectiveUid) {
+      saveCachedViewPrefs(effectiveUid, {
+        sevenDayViewStyle: resolved,
+        combinedCalendarViewStyle,
+        homeLayout: encodeHomeLayout(homeLayout),
+      });
+    }
+    if (uid && isOnline && !offlineFallbackActive) {
+      void updateUserViewPreferences(uid, { sevenDayViewStyle: resolved });
+    }
+  };
+
+  const handleChangeCombinedCalendarViewStyle = (style: CombinedCalendarViewStyle) => {
+    const resolved = resolveCombinedCalendarViewStyle(style);
+    setCombinedCalendarViewStyle(resolved);
+    if (effectiveUid) {
+      saveCachedViewPrefs(effectiveUid, {
+        sevenDayViewStyle,
+        combinedCalendarViewStyle: resolved,
+        homeLayout: encodeHomeLayout(homeLayout),
+      });
+    }
+    if (uid && isOnline && !offlineFallbackActive) {
+      void updateUserViewPreferences(uid, { combinedCalendarViewStyle: resolved });
+    }
+  };
+
+  const handleSaveHomeLayout = async (tiles: HomeTileConfig[]) => {
+    const normalized = decodeHomeLayout(encodeHomeLayout(tiles));
+    setHomeLayout(normalized);
+    if (effectiveUid) {
+      saveCachedViewPrefs(effectiveUid, {
+        sevenDayViewStyle,
+        combinedCalendarViewStyle,
+        homeLayout: encodeHomeLayout(normalized),
+      });
+    }
+    if (uid && isOnline && !offlineFallbackActive) {
+      await updateUserViewPreferences(uid, { homeLayout: normalized });
+    }
+  };
+
+  const handleResetHomeLayout = async () => {
+    await handleSaveHomeLayout(getDefaultHomeLayout());
+  };
+
   if (
     !offlineFallbackActive &&
     (!authReady || (firebaseUser && !account && initializingAccount && isOnline))
@@ -1085,6 +1192,7 @@ export default function App() {
         {/* TAB 1: HOME */}
         {section === 'dashboard' && (
           <DashboardView
+            uid={effectiveUid}
             displayName={effectiveDisplayName}
             myAvailability={myAvailability}
             shiftTypes={shiftTypes}
@@ -1093,13 +1201,19 @@ export default function App() {
             dayOverrides={dayOverrides}
             manualShifts={manualShifts}
             myPartnerShifts={shifts}
+            rosterCodes={rosterCodes}
             overtimeLogs={overtimeLogs}
+            privateEvents={privateEvents}
+            sharedEvents={sharedEvents}
+            partnerSharedEvents={partnerSharedEvents}
             leaveAllowance={leaveAllowance}
             leaveRequests={leaveRequests}
             trips={trips}
             sharedTrips={sharedTrips}
             sleepLogs={sleepLogs}
             lifeTasks={lifeTasks}
+            shoppingItems={shoppingItems}
+            privateShoppingItems={privateShoppingItems}
             partnership={partnership}
             partnerDisplayName={partnerDisplayName}
             partnerAvailability={partnerAvailability}
@@ -1108,6 +1222,10 @@ export default function App() {
             partnerRotaPatterns={partnerRotaPatterns}
             partnerManualShifts={partnerManualShifts}
             partnerShifts={partnerShifts}
+            sevenDayViewStyle={sevenDayViewStyle}
+            homeLayout={homeLayout}
+            onChangeSevenDayViewStyle={handleChangeSevenDayViewStyle}
+            onSaveHomeLayout={handleSaveHomeLayout}
             isOnline={isOnline && !offlineFallbackActive}
             offlineSavedAt={offlineSavedAt}
             onNavigate={navigateTo}
@@ -1154,31 +1272,66 @@ export default function App() {
             </div>
 
             {scheduleSubTab === 'calendar' && (
-              <ShiftCalendarView
-                uid={effectiveUid}
-                shiftTypes={shiftTypes}
-                rotaConfig={rotaConfig}
-                rotaPatterns={rotaPatterns}
-                dayOverrides={dayOverrides}
-                manualShifts={manualShifts}
-                myPartnerShifts={shifts}
-                overtimeLogs={overtimeLogs}
-                homeTimeZone={homeTimeZone}
-                hasPartner={Boolean(partnership)}
-                partnerDisplayName={partnerDisplayName}
-                myAvailability={myAvailability}
-                partnerAvailability={partnerAvailability}
-                partnerRotaConfig={partnerRotaConfig}
-                partnerRotaPatterns={partnerRotaPatterns}
-                partnerShiftTypes={partnerShiftTypes}
-                partnerManualShifts={partnerManualShifts}
-                partnerShifts={partnerShifts}
-                isOnline={isOnline && !offlineFallbackActive}
-                initialSelectedDate={calendarJumpDate}
-                onClearInitialSelectedDate={() => setCalendarJumpDate(null)}
-                onOpenQuickAdd={handleOpenQuickAdd}
-                onOpenRosterImport={handleOpenRosterImport}
-              />
+              <div className="space-y-5">
+                <ShiftCalendarView
+                  uid={effectiveUid}
+                  shiftTypes={shiftTypes}
+                  rotaConfig={rotaConfig}
+                  rotaPatterns={rotaPatterns}
+                  dayOverrides={dayOverrides}
+                  manualShifts={manualShifts}
+                  myPartnerShifts={shifts}
+                  overtimeLogs={overtimeLogs}
+                  rosterCodes={rosterCodes}
+                  privateEvents={privateEvents}
+                  sharedEvents={sharedEvents}
+                  partnerSharedEvents={partnerSharedEvents}
+                  leaveAllowance={leaveAllowance}
+                  homeTimeZone={homeTimeZone}
+                  hasPartner={Boolean(partnership)}
+                  partnerDisplayName={partnerDisplayName}
+                  myAvailability={myAvailability}
+                  partnerAvailability={partnerAvailability}
+                  partnerRotaConfig={partnerRotaConfig}
+                  partnerRotaPatterns={partnerRotaPatterns}
+                  partnerShiftTypes={partnerShiftTypes}
+                  partnerManualShifts={partnerManualShifts}
+                  partnerShifts={partnerShifts}
+                  isOnline={isOnline && !offlineFallbackActive}
+                  initialSelectedDate={calendarJumpDate}
+                  onClearInitialSelectedDate={() => setCalendarJumpDate(null)}
+                  onOpenQuickAdd={handleOpenQuickAdd}
+                  onOpenRosterImport={handleOpenRosterImport}
+                />
+
+                <ScheduleRemindersPanel
+                  uid={effectiveUid}
+                  homeTimeZone={homeTimeZone}
+                  shiftTypes={shiftTypes}
+                  rotaConfig={rotaConfig}
+                  rotaPatterns={rotaPatterns}
+                  dayOverrides={dayOverrides}
+                  manualShifts={manualShifts}
+                  myPartnerShifts={shifts}
+                  privateEvents={privateEvents}
+                  sharedEvents={sharedEvents}
+                  partnerSharedEvents={partnerSharedEvents}
+                  partnership={partnership}
+                  partnerDisplayName={partnerDisplayName}
+                  isOnline={isOnline && !offlineFallbackActive}
+                  onInspectDate={handleInspectDate}
+                  onToast={(msg) => setImportToast(msg)}
+                />
+
+                <ImportedFilesPanel
+                  uid={effectiveUid}
+                  myPartnerShifts={shifts}
+                  homeTimeZone={homeTimeZone}
+                  isOnline={isOnline && !offlineFallbackActive}
+                  onOpenRosterImport={handleOpenRosterImport}
+                  onToast={(msg) => setImportToast(msg)}
+                />
+              </div>
             )}
 
             {scheduleSubTab === 'hours' && (
@@ -1204,6 +1357,8 @@ export default function App() {
                 rotaPatterns={rotaPatterns}
                 dayOverrides={dayOverrides}
                 manualShifts={manualShifts}
+                rosterCodes={rosterCodes}
+                myPartnerShifts={shifts}
                 isOnline={isOnline && !offlineFallbackActive}
                 onInspectDate={handleInspectDate}
                 onOpenPatternBuilder={() => {
@@ -1339,6 +1494,8 @@ export default function App() {
               myDayOverrides={dayOverrides}
               myManualShifts={manualShifts}
               myShifts={shifts}
+              myRosterCodes={rosterCodes}
+              myPrivateEvents={privateEvents}
               myOvertimeLogs={overtimeLogs}
               partnerRotaConfig={partnerRotaConfig}
               partnerRotaPatterns={partnerRotaPatterns}
@@ -1367,6 +1524,8 @@ export default function App() {
               initialInviteCode={pendingInviteCode}
               onClearInitialInvite={handleClearInitialInvite}
               onOpenRosterImport={handleOpenRosterImport}
+              combinedCalendarViewStyle={combinedCalendarViewStyle}
+              onChangeCombinedCalendarViewStyle={handleChangeCombinedCalendarViewStyle}
             />
           </div>
         )}
@@ -1437,7 +1596,6 @@ export default function App() {
                 goals={goals}
                 privateShoppingItems={privateShoppingItems}
                 sharedShoppingItems={shoppingItems}
-                privateEvents={privateEvents}
                 projects={projects}
                 partnership={partnership}
                 partnerDisplayName={partnerDisplayName || 'Partner'}
@@ -1573,6 +1731,12 @@ export default function App() {
           homeTimeZone={homeTimeZone}
           existingPartnerShifts={shifts}
           rosterCodes={rosterCodes}
+          dayOverrides={dayOverrides}
+          leaveAllowance={leaveAllowance}
+          leaveRequests={leaveRequests}
+          shiftTypes={shiftTypes}
+          rotaConfig={rotaConfig}
+          rotaPatterns={rotaPatterns}
           initialTab={rosterImportModal.initialTab}
           onClose={() => setRosterImportModal({ open: false })}
           onSaved={(msg) => setImportToast(msg)}
@@ -1583,6 +1747,11 @@ export default function App() {
       {showAccountModal && account && (
         <AccountModal
           account={account}
+          sevenDayViewStyle={sevenDayViewStyle}
+          combinedCalendarViewStyle={combinedCalendarViewStyle}
+          onChangeSevenDayViewStyle={handleChangeSevenDayViewStyle}
+          onChangeCombinedCalendarViewStyle={handleChangeCombinedCalendarViewStyle}
+          onResetHomeLayout={handleResetHomeLayout}
           onClose={() => setShowAccountModal(false)}
           onSignOut={handleSignOut}
           onThemePreferenceChanged={(pref) => setThemePref(pref)}
