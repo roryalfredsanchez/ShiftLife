@@ -273,6 +273,196 @@ export async function updateUserViewPreferences(
   }
 }
 
+export async function updateMinRestHours(uid: string, minRestHours: number): Promise<void> {
+  const path = `users/${uid}`;
+  const clamped = Number.isFinite(minRestHours)
+    ? Math.max(0, Math.min(24, Math.round(minRestHours * 2) / 2))
+    : 0;
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      minRestHours: clamped,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export interface RepeatingCommitmentInput {
+  title: string;
+  daysOfWeek: number[];
+  startTime: string;
+  endTime: string;
+  startDate: string;
+  endDate: string;
+  color: ShiftColor;
+  note: string;
+}
+
+const VALID_SHIFT_COLORS_SET = new Set<ShiftColor>([
+  'amber',
+  'sky',
+  'indigo',
+  'emerald',
+  'rose',
+  'violet',
+  'teal',
+  'slate',
+]);
+
+function normalizeCommitmentPayload(uid: string, input: RepeatingCommitmentInput) {
+  const days = Array.from(
+    new Set(
+      input.daysOfWeek
+        .map((d) => Math.trunc(d))
+        .filter((d) => Number.isFinite(d) && d >= 0 && d <= 6)
+    )
+  ).sort((a, b) => a - b);
+
+  if (days.length === 0) {
+    throw new Error('Pick at least one day of the week.');
+  }
+
+  const startTime = /^\d{2}:\d{2}$/.test(input.startTime) ? input.startTime : '09:00';
+  const endTime = /^\d{2}:\d{2}$/.test(input.endTime) ? input.endTime : '10:00';
+  const startDate = /^\d{4}-\d{2}-\d{2}$/.test(input.startDate.trim()) ? input.startDate.trim() : '';
+  const rawEndDate = /^\d{4}-\d{2}-\d{2}$/.test(input.endDate.trim()) ? input.endDate.trim() : '';
+  const endDate = startDate && rawEndDate && rawEndDate < startDate ? startDate : rawEndDate;
+  const color: ShiftColor = VALID_SHIFT_COLORS_SET.has(input.color) ? input.color : 'violet';
+
+  return {
+    ownerId: uid,
+    title: clampStr(input.title, 80) || 'Commitment',
+    daysOfWeek: days,
+    startTime,
+    endTime,
+    startDate,
+    endDate,
+    color,
+    note: clampStr(input.note, 300),
+  };
+}
+
+export async function saveRepeatingCommitment(
+  uid: string,
+  input: RepeatingCommitmentInput,
+  isShared: boolean,
+  existingId?: string,
+  previousShared?: boolean
+): Promise<string> {
+  const targetCol = isShared ? 'sharedCommitments' : 'privateCommitments';
+  const fields = normalizeCommitmentPayload(uid, input);
+
+  // Moving between private and shared uses an atomic batch so the record never exists in both places
+  if (existingId && previousShared !== undefined && previousShared !== isShared) {
+    const oldCol = previousShared ? 'sharedCommitments' : 'privateCommitments';
+    const newId = makeSafeId(isShared ? 'scm' : 'pcm');
+    const path = `users/${uid}/${targetCol}/${newId}`;
+    try {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'users', uid, targetCol, newId), {
+        ...fields,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      batch.delete(doc(db, 'users', uid, oldCol, existingId));
+      await batch.commit();
+      return newId;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, path);
+    }
+  }
+
+  const id = existingId || makeSafeId(isShared ? 'scm' : 'pcm');
+  const path = `users/${uid}/${targetCol}/${id}`;
+  const ref = doc(db, 'users', uid, targetCol, id);
+  try {
+    if (existingId) {
+      await updateDoc(ref, {
+        title: fields.title,
+        daysOfWeek: fields.daysOfWeek,
+        startTime: fields.startTime,
+        endTime: fields.endTime,
+        startDate: fields.startDate,
+        endDate: fields.endDate,
+        color: fields.color,
+        note: fields.note,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        ...fields,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return id;
+  } catch (error) {
+    handleFirestoreError(error, existingId ? OperationType.UPDATE : OperationType.CREATE, path);
+  }
+}
+
+export async function deleteRepeatingCommitment(
+  uid: string,
+  commitmentId: string,
+  isShared: boolean
+): Promise<void> {
+  const col = isShared ? 'sharedCommitments' : 'privateCommitments';
+  const path = `users/${uid}/${col}/${commitmentId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, col, commitmentId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function dismissWarningsForDay(
+  uid: string,
+  dateIso: string,
+  warningKeys: string[]
+): Promise<void> {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateIso)) return;
+  const cleanedKeys = Array.from(
+    new Set(warningKeys.map((k) => clampStr(k, 140)).filter((k) => k.length > 0))
+  ).slice(0, 30);
+  if (cleanedKeys.length === 0) return;
+
+  const path = `users/${uid}/dismissedWarnings/${dateIso}`;
+  const ref = doc(db, 'users', uid, 'dismissedWarnings', dateIso);
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      const existingKeys = Array.isArray(snap.data()?.dismissedKeys)
+        ? (snap.data().dismissedKeys as string[])
+        : [];
+      const merged = Array.from(new Set([...existingKeys, ...cleanedKeys])).slice(0, 30);
+      await updateDoc(ref, {
+        dismissedKeys: merged,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        ownerId: uid,
+        date: dateIso,
+        dismissedKeys: cleanedKeys,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function restoreWarningsForDay(uid: string, dateIso: string): Promise<void> {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateIso)) return;
+  const path = `users/${uid}/dismissedWarnings/${dateIso}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'dismissedWarnings', dateIso));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
 export async function updatePartnerAvailability(
   uid: string,
   displayName: string,
@@ -3884,6 +4074,9 @@ const USER_SUBCOLLECTIONS = [
   'privateShoppingItems',
   'projects',
   'notes',
+  'privateCommitments',
+  'sharedCommitments',
+  'dismissedWarnings',
 ] as const;
 
 export async function exportAllUserData(uid: string): Promise<Record<string, unknown>> {

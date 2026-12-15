@@ -303,8 +303,8 @@ export const PartnerPrivacyPreview: React.FC<Props> = ({
           </p>
           <p className="text-sm text-slate-700 dark:text-slate-200 tabular-nums">
             Only items you choose to share appear here: {sharedShoppingCount} shared grocery{' '}
-            {sharedShoppingCount === 1 ? 'item' : 'items'}, shared reminders, date ideas, and home
-            board notes. Unlinking stops access immediately.
+            {sharedShoppingCount === 1 ? 'item' : 'items'}, shared reminders, shared repeating
+            commitments, date ideas, and home board notes. Unlinking stops access immediately.
           </p>
         </div>
       </section>
@@ -334,6 +334,10 @@ export const PartnerPrivacyPreview: React.FC<Props> = ({
                 Private events &amp; reminders
                 {privateEventsCount > 0 ? ` (${privateEventsCount} hidden)` : ''}
               </span>
+            </li>
+            <li className="flex items-center gap-2">
+              <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              <span>Private repeating commitments, rest warnings &amp; minimum rest setting</span>
             </li>
             <li className="flex items-center gap-2">
               <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />

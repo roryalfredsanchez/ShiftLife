@@ -23,6 +23,7 @@ import type {
   CombinedCalendarViewStyle,
   CoupleIdea,
   DayOverride,
+  DismissedDayWarning,
   HomeTileConfig,
   HouseholdNote,
   LeaveAllowanceConfig,
@@ -37,6 +38,7 @@ import type {
   Partnership,
   PrivateEvent,
   PrivateShoppingItem,
+  RepeatingCommitment,
   RosterCode,
   RotaConfig,
   RotaPattern,
@@ -64,6 +66,7 @@ import { QuickAddIrregularModal } from './components/QuickAddIrregularModal';
 import { RepeatingPatternModal } from './components/RepeatingPatternModal';
 import { RosterImportModal } from './components/RosterImportModal';
 import { ImportedFilesPanel } from './components/ImportedFilesPanel';
+import { AppointmentsFinderCard } from './components/AppointmentsFinderCard';
 import { ScheduleRemindersPanel } from './components/ScheduleRemindersPanel';
 import { ScheduleTasksPanel } from './components/ScheduleTasksPanel';
 import { OfflineIndicator } from './components/OfflineIndicator';
@@ -191,6 +194,12 @@ export default function App() {
   const [partnerManualShifts, setPartnerManualShifts] = useState<ManualShift[]>([]);
   const [partnerShifts, setPartnerShifts] = useState<PartnerShift[]>([]);
   const [partnerSharedEvents, setPartnerSharedEvents] = useState<SharedEvent[]>([]);
+  const [partnerSharedCommitments, setPartnerSharedCommitments] = useState<RepeatingCommitment[]>([]);
+
+  // Stage 2: Repeating commitments (private by default, opt-in shared) & per-day dismissed warnings
+  const [privateCommitments, setPrivateCommitments] = useState<RepeatingCommitment[]>([]);
+  const [sharedCommitments, setSharedCommitments] = useState<RepeatingCommitment[]>([]);
+  const [dismissedWarnings, setDismissedWarnings] = useState<DismissedDayWarning[]>([]);
 
   // Private Time Off & Tasks state (owner-only; hidden earlier collections remain preserved in Firestore)
   const [leaveRequests, setLeaveRequests] = useState<LeaveRequest[]>([]);
@@ -233,6 +242,10 @@ export default function App() {
     setPartnerManualShifts([]);
     setPartnerShifts([]);
     setPartnerSharedEvents([]);
+    setPartnerSharedCommitments([]);
+    setPrivateCommitments([]);
+    setSharedCommitments([]);
+    setDismissedWarnings([]);
     setLeaveRequests([]);
     setTrips([]);
     setLifeTasks([]);
@@ -516,6 +529,55 @@ export default function App() {
       )
     );
 
+    // Stage 2: Repeating commitments (private & shared) + per-day dismissed warnings
+    unsubs.push(
+      onSnapshot(
+        query(
+          collection(db, `users/${uid}/privateCommitments`),
+          where('ownerId', '==', uid),
+          limit(100)
+        ),
+        (snap) => {
+          setPrivateCommitments(
+            snap.docs.map((d) => ({ id: d.id, ...d.data() }) as RepeatingCommitment)
+          );
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/privateCommitments`)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(
+          collection(db, `users/${uid}/sharedCommitments`),
+          where('ownerId', '==', uid),
+          limit(100)
+        ),
+        (snap) => {
+          setSharedCommitments(
+            snap.docs.map((d) => ({ id: d.id, ...d.data() }) as RepeatingCommitment)
+          );
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/sharedCommitments`)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(
+          collection(db, `users/${uid}/dismissedWarnings`),
+          where('ownerId', '==', uid),
+          limit(400)
+        ),
+        (snap) => {
+          setDismissedWarnings(
+            snap.docs.map((d) => ({ date: d.id, ...d.data() }) as DismissedDayWarning)
+          );
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/dismissedWarnings`)
+      )
+    );
+
     // v2.0 Private Time Off subscriptions (v1 Money collections stay intact in Firestore, hidden from UI)
     unsubs.push(
       onSnapshot(
@@ -655,6 +717,7 @@ export default function App() {
       setPartnerManualShifts([]);
       setPartnerShifts([]);
       setPartnerSharedEvents([]);
+      setPartnerSharedCommitments([]);
       return;
     }
 
@@ -748,7 +811,26 @@ export default function App() {
         (snap) => {
           setPartnerSharedEvents(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as SharedEvent));
         },
-        () => setPartnerSharedEvents([])
+        (err) => {
+          void err;
+          setPartnerSharedEvents([]);
+        }
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(
+          collection(db, `users/${partnerUid}/sharedCommitments`),
+          where('ownerId', '==', partnerUid),
+          limit(100)
+        ),
+        (snap) => {
+          setPartnerSharedCommitments(
+            snap.docs.map((d) => ({ id: d.id, ...d.data() }) as RepeatingCommitment)
+          );
+        },
+        () => setPartnerSharedCommitments([])
       )
     );
 
@@ -1231,6 +1313,11 @@ export default function App() {
                   sharedEvents={sharedEvents}
                   partnerSharedEvents={partnerSharedEvents}
                   leaveAllowance={leaveAllowance}
+                  leaveRequests={leaveRequests}
+                  privateCommitments={privateCommitments}
+                  sharedCommitments={sharedCommitments}
+                  dismissedWarnings={dismissedWarnings}
+                  minRestHours={account?.minRestHours}
                   homeTimeZone={homeTimeZone}
                   hasPartner={Boolean(partnership)}
                   partnerDisplayName={partnerDisplayName}
@@ -1246,6 +1333,29 @@ export default function App() {
                   onClearInitialSelectedDate={() => setCalendarJumpDate(null)}
                   onOpenQuickAdd={handleOpenQuickAdd}
                   onOpenRosterImport={handleOpenRosterImport}
+                />
+
+                <AppointmentsFinderCard
+                  uid={effectiveUid}
+                  homeTimeZone={homeTimeZone}
+                  rotaConfig={rotaConfig}
+                  rotaPatterns={rotaPatterns}
+                  shiftTypes={shiftTypes}
+                  dayOverrides={dayOverrides}
+                  manualShifts={manualShifts}
+                  myPartnerShifts={shifts}
+                  rosterCodes={rosterCodes}
+                  overtimeLogs={overtimeLogs}
+                  leaveRequests={leaveRequests}
+                  privateEvents={privateEvents}
+                  sharedEvents={sharedEvents}
+                  partnerSharedEvents={partnerSharedEvents}
+                  privateCommitments={privateCommitments}
+                  sharedCommitments={sharedCommitments}
+                  nightShiftSleepMinutes={myAvailability?.nightShiftSleepMinutes}
+                  isOnline={isOnline && !offlineFallbackActive}
+                  onSelectDate={handleInspectDate}
+                  onToast={(msg) => setImportToast(msg)}
                 />
 
                 <ImportedFilesPanel
@@ -1315,6 +1425,10 @@ export default function App() {
                 manualShifts={manualShifts}
                 rosterCodes={rosterCodes}
                 myPartnerShifts={shifts}
+                minRestHours={account?.minRestHours}
+                privateCommitments={privateCommitments}
+                sharedCommitments={sharedCommitments}
+                hasPartner={Boolean(partnership)}
                 isOnline={isOnline && !offlineFallbackActive}
                 onInspectDate={handleInspectDate}
                 onOpenPatternBuilder={() => {
@@ -1326,6 +1440,7 @@ export default function App() {
                   setShowPatternBuilder(true);
                 }}
                 onOpenRosterImport={handleOpenRosterImport}
+                onToast={(msg) => setImportToast(msg)}
               />
             )}
           </div>
@@ -1473,6 +1588,8 @@ export default function App() {
               partnerShifts={partnerShifts}
               mySharedEvents={sharedEvents}
               partnerSharedEvents={partnerSharedEvents}
+              mySharedCommitments={sharedCommitments}
+              partnerSharedCommitments={partnerSharedCommitments}
               myInvites={myInvites}
               acceptedInvites={acceptedInvites}
               privateEventsCount={privateEvents.length}

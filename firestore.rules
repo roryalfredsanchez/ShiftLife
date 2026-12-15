@@ -135,7 +135,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'uid', 'displayName', 'email', 'themePreference', 'currency',
           'defaultHourlyRate', 'overtimeMultiplier', 'workPattern', 'aiAssistantEnabled',
-          'sevenDayViewStyle', 'combinedCalendarViewStyle', 'homeLayout',
+          'sevenDayViewStyle', 'combinedCalendarViewStyle', 'homeLayout', 'minRestHours',
           'createdAt', 'updatedAt'
         ])
         && data.uid == uid
@@ -171,6 +171,10 @@ service cloud.firestore {
             && isValidHomeLayoutEntry(data.homeLayout[0])
             && isValidHomeLayoutEntry(data.homeLayout[data.homeLayout.size() - 1])
           )
+        )
+        && (
+          !('minRestHours' in data)
+          || (data.minRestHours is number && data.minRestHours >= 0 && data.minRestHours <= 24)
         )
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -1074,6 +1078,57 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    // Repeating weekly commitment (used for both privateCommitments and sharedCommitments).
+    function isValidRepeatingCommitment(data, uid) {
+      return data.keys().hasAll([
+          'ownerId', 'title', 'daysOfWeek', 'startTime', 'endTime',
+          'startDate', 'endDate', 'color', 'note', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'title', 'daysOfWeek', 'startTime', 'endTime',
+          'startDate', 'endDate', 'color', 'note', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == uid
+        && isValidId(data.ownerId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 80
+        && data.daysOfWeek is list
+        && data.daysOfWeek.size() >= 1
+        && data.daysOfWeek.size() <= 7
+        && data.daysOfWeek[0] is number && data.daysOfWeek[0] >= 0 && data.daysOfWeek[0] <= 6
+        && data.daysOfWeek[data.daysOfWeek.size() - 1] is number
+        && data.daysOfWeek[data.daysOfWeek.size() - 1] >= 0
+        && data.daysOfWeek[data.daysOfWeek.size() - 1] <= 6
+        && isValidTimeStr(data.startTime)
+        && isValidTimeStr(data.endTime)
+        && isValidOptionalDateStr(data.startDate)
+        && isValidOptionalDateStr(data.endDate)
+        && (data.endDate == '' || data.startDate == '' || data.endDate >= data.startDate)
+        && data.color in ['amber', 'sky', 'indigo', 'emerald', 'rose', 'violet', 'teal', 'slate']
+        && data.note is string && data.note.size() <= 300
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Tier A (strictly owner-only): per-day dismissed clash / short-rest warnings.
+    function isValidDismissedDayWarning(data, uid, dateKey) {
+      return data.keys().hasAll(['ownerId', 'date', 'dismissedKeys', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'date', 'dismissedKeys', 'updatedAt'])
+        && data.ownerId == uid
+        && isValidId(data.ownerId)
+        && data.date == dateKey
+        && isValidDateStr(data.date)
+        && data.dismissedKeys is list
+        && data.dismissedKeys.size() >= 1
+        && data.dismissedKeys.size() <= 30
+        && data.dismissedKeys[0] is string
+        && data.dismissedKeys[0].size() >= 1
+        && data.dismissedKeys[0].size() <= 140
+        && data.dismissedKeys[data.dismissedKeys.size() - 1] is string
+        && data.dismissedKeys[data.dismissedKeys.size() - 1].size() >= 1
+        && data.dismissedKeys[data.dismissedKeys.size() - 1].size() <= 140
+        && data.updatedAt is timestamp;
+    }
+
     // =========================================================================
     // USER ROOT & SUBCOLLECTIONS
     // =========================================================================
@@ -1098,7 +1153,7 @@ service cloud.firestore {
           'displayName', 'themePreference', 'currency',
           'defaultHourlyRate', 'overtimeMultiplier', 'workPattern',
           'aiAssistantEnabled', 'sevenDayViewStyle', 'combinedCalendarViewStyle', 'homeLayout',
-          'updatedAt'
+          'minRestHours', 'updatedAt'
         ]);
       allow delete: if isVerifiedOwner(uid) && isValidId(uid);
 
@@ -1831,6 +1886,85 @@ service cloud.firestore {
             'title', 'status', 'targetDate', 'notes', 'checklist', 'updatedAt'
           ]);
         allow delete: if isVerifiedOwner(uid) && isValidId(uid) && isValidId(projectId);
+      }
+
+      // -----------------------------------------------------------------------
+      // TIER A (STRICTLY PRIVATE — OWNER ONLY): PRIVATE REPEATING COMMITMENTS
+      // -----------------------------------------------------------------------
+      match /privateCommitments/{commitmentId} {
+        allow get: if isOwner(uid) && isValidId(uid) && isValidId(commitmentId);
+        allow list: if isOwner(uid) && isValidId(uid) && existing().ownerId == uid;
+        allow create: if isVerifiedOwner(uid)
+          && isValidId(uid)
+          && isValidId(commitmentId)
+          && isValidRepeatingCommitment(incoming(), uid)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isVerifiedOwner(uid)
+          && isValidId(uid)
+          && isValidId(commitmentId)
+          && isValidRepeatingCommitment(incoming(), uid)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'daysOfWeek', 'startTime', 'endTime',
+            'startDate', 'endDate', 'color', 'note', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(uid) && isValidId(uid) && isValidId(commitmentId);
+      }
+
+      // -----------------------------------------------------------------------
+      // TIER B (PARTNER-VISIBLE READ-ONLY): SHARED REPEATING COMMITMENTS
+      // -----------------------------------------------------------------------
+      match /sharedCommitments/{commitmentId} {
+        allow get: if isValidId(uid) && isValidId(commitmentId)
+          && (isOwner(uid) || isLinkedPartner(uid));
+        allow list: if isValidId(uid)
+          && existing().ownerId == uid
+          && (isOwner(uid) || isLinkedPartner(uid));
+        allow create: if isVerifiedOwner(uid)
+          && isValidId(uid)
+          && isValidId(commitmentId)
+          && isValidRepeatingCommitment(incoming(), uid)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isVerifiedOwner(uid)
+          && isValidId(uid)
+          && isValidId(commitmentId)
+          && isValidRepeatingCommitment(incoming(), uid)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'daysOfWeek', 'startTime', 'endTime',
+            'startDate', 'endDate', 'color', 'note', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(uid) && isValidId(uid) && isValidId(commitmentId);
+      }
+
+      // -----------------------------------------------------------------------
+      // TIER A (STRICTLY PRIVATE — OWNER ONLY): PER-DAY DISMISSED WARNINGS
+      // -----------------------------------------------------------------------
+      match /dismissedWarnings/{dateKey} {
+        allow get: if isOwner(uid) && isValidId(uid) && isValidDateStr(dateKey);
+        allow list: if isOwner(uid) && isValidId(uid) && existing().ownerId == uid;
+        allow create: if isVerifiedOwner(uid)
+          && isValidId(uid)
+          && isValidDateStr(dateKey)
+          && isValidDismissedDayWarning(incoming(), uid, dateKey)
+          && incoming().updatedAt == request.time;
+        allow update: if isVerifiedOwner(uid)
+          && isValidId(uid)
+          && isValidDateStr(dateKey)
+          && isValidDismissedDayWarning(incoming(), uid, dateKey)
+          && incoming().ownerId == existing().ownerId
+          && incoming().date == existing().date
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'dismissedKeys', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(uid) && isValidId(uid) && isValidDateStr(dateKey);
       }
     }
 

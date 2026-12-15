@@ -11,6 +11,7 @@ import {
   Moon,
   Pencil,
   Plus,
+  Repeat,
   RotateCcw,
   Trash2,
   TrendingDown,
@@ -20,13 +21,16 @@ import {
 import type {
   DayOverride,
   DayOverrideType,
+  DismissedDayWarning,
   LeaveAllowanceConfig,
+  LeaveRequest,
   ManualShift,
   OvertimeCompensation,
   OvertimeLog,
   PartnerAvailability,
   PartnerShift,
   PrivateEvent,
+  RepeatingCommitment,
   ResolvedRotaDay,
   RosterCode,
   RotaConfig,
@@ -41,6 +45,8 @@ import {
   deleteManualShift,
   deleteOvertimeLog,
   deletePartnerShiftOnly,
+  dismissWarningsForDay,
+  restoreWarningsForDay,
   saveDayOverride,
   saveManualShift,
   saveOvertimeLog,
@@ -78,6 +84,11 @@ import {
   resolveUnifiedShiftColor,
   SHIFT_COLORS,
 } from '../utils/shiftColors';
+import {
+  detectScheduleWarningsForRange,
+  expandCommitmentsForRange,
+  partitionDayWarnings,
+} from '../utils/clashEngine';
 import { SwapImpactPreviewCard } from './SwapImpactPreviewCard';
 
 interface Props {
@@ -94,6 +105,11 @@ interface Props {
   sharedEvents?: SharedEvent[];
   partnerSharedEvents?: SharedEvent[];
   leaveAllowance?: LeaveAllowanceConfig | null;
+  leaveRequests?: LeaveRequest[];
+  privateCommitments?: RepeatingCommitment[];
+  sharedCommitments?: RepeatingCommitment[];
+  dismissedWarnings?: DismissedDayWarning[];
+  minRestHours?: number;
   homeTimeZone?: string;
   hasPartner?: boolean;
   partnerDisplayName?: string | null;
@@ -184,6 +200,11 @@ export const ShiftCalendarView: React.FC<Props> = ({
   sharedEvents = [],
   partnerSharedEvents = [],
   leaveAllowance = null,
+  leaveRequests = [],
+  privateCommitments = [],
+  sharedCommitments = [],
+  dismissedWarnings = [],
+  minRestHours,
   homeTimeZone,
   hasPartner = false,
   partnerDisplayName = null,
@@ -351,6 +372,103 @@ export const ShiftCalendarView: React.FC<Props> = ({
 
     return { leadingBlanks, days };
   }, [activeMonth, rotaConfig, typesMap, overridesMap, manualMap, rotaPatterns, timeZone]);
+
+  const [updatingWarningDay, setUpdatingWarningDay] = useState(false);
+
+  const dismissedByDate = useMemo(() => {
+    const map: Record<string, DismissedDayWarning> = {};
+    for (const d of dismissedWarnings) {
+      map[d.date] = d;
+    }
+    return map;
+  }, [dismissedWarnings]);
+
+  const monthCommitmentsByDate = useMemo(() => {
+    const firstDate = calendarGrid.days[0]?.date;
+    if (!firstDate) return {};
+    return expandCommitmentsForRange({
+      privateCommitments,
+      sharedCommitments,
+      startDateIso: firstDate,
+      dayCount: calendarGrid.days.length,
+      timeZone,
+    });
+  }, [calendarGrid.days, privateCommitments, sharedCommitments, timeZone]);
+
+  const monthWarningsByDate = useMemo(() => {
+    const firstDate = calendarGrid.days[0]?.date;
+    if (!firstDate) return {};
+    return detectScheduleWarningsForRange({
+      startDateIso: firstDate,
+      dayCount: calendarGrid.days.length,
+      timeZone,
+      rotaConfig,
+      rotaPatterns,
+      shiftTypes,
+      dayOverrides,
+      manualShifts,
+      partnerShifts: myPartnerShifts,
+      rosterCodes,
+      overtimeLogs,
+      leaveRequests,
+      privateEvents,
+      sharedEvents,
+      partnerSharedEvents,
+      privateCommitments,
+      sharedCommitments,
+      minRestHours,
+    });
+  }, [
+    calendarGrid.days,
+    timeZone,
+    rotaConfig,
+    rotaPatterns,
+    shiftTypes,
+    dayOverrides,
+    manualShifts,
+    myPartnerShifts,
+    rosterCodes,
+    overtimeLogs,
+    leaveRequests,
+    privateEvents,
+    sharedEvents,
+    partnerSharedEvents,
+    privateCommitments,
+    sharedCommitments,
+    minRestHours,
+  ]);
+
+  const selectedDayWarnings = useMemo(() => {
+    if (!selectedDate) return { active: [], dismissed: [] };
+    return partitionDayWarnings(
+      monthWarningsByDate[selectedDate] ?? [],
+      dismissedByDate[selectedDate]
+    );
+  }, [selectedDate, monthWarningsByDate, dismissedByDate]);
+
+  const handleDismissSelectedDayWarnings = async () => {
+    if (!selectedDate || !isOnline || selectedDayWarnings.active.length === 0) return;
+    setUpdatingWarningDay(true);
+    try {
+      const existing = dismissedByDate[selectedDate]?.dismissedKeys ?? [];
+      const merged = Array.from(
+        new Set([...existing, ...selectedDayWarnings.active.map((w) => w.key)])
+      );
+      await dismissWarningsForDay(uid, selectedDate, merged);
+    } finally {
+      setUpdatingWarningDay(false);
+    }
+  };
+
+  const handleRestoreSelectedDayWarnings = async () => {
+    if (!selectedDate || !isOnline) return;
+    setUpdatingWarningDay(true);
+    try {
+      await restoreWarningsForDay(uid, selectedDate);
+    } finally {
+      setUpdatingWarningDay(false);
+    }
+  };
 
   const overtimeByDate = useMemo(() => {
     const map: Record<string, OvertimeLog[]> = {};
@@ -1238,6 +1356,14 @@ export const ShiftCalendarView: React.FC<Props> = ({
             const dayImported = importedByDate[day.date] ?? [];
             const dayOvertime = overtimeByDate[day.date] ?? [];
             const dayEvents = eventsByDate[day.date] ?? [];
+            const dayCommitments = monthCommitmentsByDate[day.date] ?? [];
+            const dayWarningPartition = partitionDayWarnings(
+              monthWarningsByDate[day.date] ?? [],
+              dismissedByDate[day.date]
+            );
+            const activeDayWarnings = dayWarningPartition.active;
+            const hasHighWarning = activeDayWarnings.some((w) => w.severity === 'high');
+            const hasActiveWarning = activeDayWarnings.length > 0;
             const dayOverride = overridesMap[day.date];
             const isRequestedLeave =
               day.overrideType === 'annual_leave' && dayOverride?.leaveStatus === 'requested';
@@ -1251,7 +1377,8 @@ export const ShiftCalendarView: React.FC<Props> = ({
               (day.shifts.length > 0 ||
                 dayImported.length > 0 ||
                 dayOvertime.length > 0 ||
-                dayEvents.length > 0);
+                dayEvents.length > 0 ||
+                dayCommitments.length > 0);
             const primaryShiftColor: ShiftColor =
               day.shifts.length > 0
                 ? resolveUnifiedShiftColor({
@@ -1283,11 +1410,13 @@ export const ShiftCalendarView: React.FC<Props> = ({
                 type="button"
                 onClick={() => setSelectedDate(day.date)}
                 className={`min-h-[74px] sm:min-h-[96px] p-1.5 sm:p-2 rounded-2xl border text-left flex flex-col justify-between transition-all hover:scale-[1.01] cursor-pointer overflow-hidden ${cellSurfaceClasses} ${
-                  day.hasClashes
+                  hasHighWarning
                     ? 'ring-2 ring-rose-500 dark:ring-rose-400'
-                    : isToday
-                      ? 'ring-2 ring-amber-500 dark:ring-amber-400 ring-offset-1 ring-offset-white dark:ring-offset-[#111726]'
-                      : ''
+                    : hasActiveWarning
+                      ? 'ring-2 ring-amber-500/80 dark:ring-amber-400/80'
+                      : isToday
+                        ? 'ring-2 ring-amber-500 dark:ring-amber-400 ring-offset-1 ring-offset-white dark:ring-offset-[#111726]'
+                        : ''
                 }`}
               >
                 <div className="flex items-start justify-between gap-0.5 w-full">
@@ -1301,18 +1430,29 @@ export const ShiftCalendarView: React.FC<Props> = ({
                     {dayNum}
                   </span>
                   <div className="flex items-center gap-0.5">
-                    {day.hasClashes && (
-                      <AlertTriangle
-                        aria-label="Shift clash"
-                        className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-rose-600 dark:text-rose-400"
-                      />
+                    {hasActiveWarning && (
+                      <span title={activeDayWarnings.map((w) => w.title).join(' · ')}>
+                        <AlertTriangle
+                          aria-label={
+                            activeDayWarnings.length === 1
+                              ? activeDayWarnings[0].title
+                              : `${activeDayWarnings.length} warnings`
+                          }
+                          className={`w-3 h-3 sm:w-3.5 sm:h-3.5 ${
+                            hasHighWarning
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : 'text-amber-600 dark:text-amber-400'
+                          }`}
+                        />
+                      </span>
                     )}
-                    {!day.hasClashes &&
+                    {!hasActiveWarning &&
                       (day.isOverridden ||
                         day.manualShiftCount > 0 ||
                         dayImported.length > 0 ||
                         dayOvertime.length > 0 ||
-                        dayEvents.length > 0) && (
+                        dayEvents.length > 0 ||
+                        dayCommitments.length > 0) && (
                         <span
                           title={
                             isPartlyUsed
@@ -1323,11 +1463,13 @@ export const ShiftCalendarView: React.FC<Props> = ({
                                   ? `${dayImported.length} imported duty/trip`
                                   : day.manualShiftCount > 0
                                     ? `${day.manualShiftCount} manual shift(s)`
-                                    : dayEvents.length > 0
-                                      ? `${dayEvents.length} plan/event`
-                                      : isRequestedLeave
-                                        ? 'Annual leave (Requested)'
-                                        : `Overridden: ${day.overrideType}`
+                                    : dayCommitments.length > 0
+                                      ? `${dayCommitments.length} repeating commitment(s)`
+                                      : dayEvents.length > 0
+                                        ? `${dayEvents.length} plan/event`
+                                        : isRequestedLeave
+                                          ? 'Annual leave (Requested)'
+                                          : `Overridden: ${day.overrideType}`
                           }
                           className={`w-1.5 h-1.5 rounded-full ${
                             dayOvertime.length > 0
@@ -1336,9 +1478,11 @@ export const ShiftCalendarView: React.FC<Props> = ({
                                 ? style.dot
                                 : isPartlyUsed
                                   ? 'bg-amber-500 dark:bg-amber-400'
-                                  : dayEvents.length > 0
-                                    ? 'bg-teal-500 dark:bg-teal-400'
-                                    : 'bg-amber-500 dark:bg-amber-400'
+                                  : dayCommitments.length > 0
+                                    ? 'bg-sky-500 dark:bg-sky-400'
+                                    : dayEvents.length > 0
+                                      ? 'bg-teal-500 dark:bg-teal-400'
+                                      : 'bg-amber-500 dark:bg-amber-400'
                           }`}
                         />
                       )}
@@ -1486,6 +1630,17 @@ export const ShiftCalendarView: React.FC<Props> = ({
                       +{formatMinutesAsHours(dayOtMinutes)} OT
                     </p>
                   )}
+                  {dayCommitments.length > 0 && (
+                    <div className="flex items-center gap-1 min-w-0">
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${getShiftColorStyle(dayCommitments[0].color).dot}`}
+                      />
+                      <span className="text-[9px] sm:text-[10px] font-medium text-slate-600 dark:text-slate-300 truncate leading-tight">
+                        {dayCommitments[0].title}
+                        {dayCommitments.length > 1 ? ` +${dayCommitments.length - 1}` : ''}
+                      </span>
+                    </div>
+                  )}
                 </div>
               </button>
             );
@@ -1569,27 +1724,84 @@ export const ShiftCalendarView: React.FC<Props> = ({
               </button>
             </div>
 
-            {/* Clash Warning Banner */}
-            {selectedDay.hasClashes && (
+            {/* Stage 2 Warnings on This Day (Clashes & Short Rest — inline, dismissible per day) */}
+            {selectedDayWarnings.active.length > 0 && (
               <div
                 role="alert"
-                className="rounded-2xl border border-rose-500/45 bg-rose-500/10 p-3.5 space-y-1.5"
+                className={`rounded-2xl border p-3.5 space-y-2 ${
+                  selectedDayWarnings.active.some((w) => w.severity === 'high')
+                    ? 'border-rose-500/45 bg-rose-500/10'
+                    : 'border-amber-500/45 bg-amber-500/10'
+                }`}
               >
-                <div className="flex items-center gap-2 text-xs font-bold text-rose-700 dark:text-rose-300">
-                  <AlertTriangle className="w-4 h-4 shrink-0" />
-                  <span>Shift clash detected</span>
-                </div>
-                {selectedDay.clashes.map((c, idx) => (
-                  <p
-                    key={idx}
-                    className="text-xs text-rose-800 dark:text-rose-200 font-mono-tabular leading-snug"
+                <div className="flex items-center justify-between gap-2">
+                  <div
+                    className={`flex items-center gap-2 text-xs font-bold ${
+                      selectedDayWarnings.active.some((w) => w.severity === 'high')
+                        ? 'text-rose-700 dark:text-rose-300'
+                        : 'text-amber-800 dark:text-amber-300'
+                    }`}
                   >
-                    {c.shiftA.label} ({c.shiftA.startTime}–{c.shiftA.endTime}
-                    {c.shiftA.date !== selectedDate ? ` from ${c.shiftA.date}` : ''}) overlaps{' '}
-                    {c.shiftB.label} ({c.shiftB.startTime}–{c.shiftB.endTime}) by{' '}
-                    <strong>{formatMinutesAsHours(c.overlapMinutes)}</strong>
-                  </p>
-                ))}
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>
+                      {selectedDayWarnings.active.length === 1
+                        ? selectedDayWarnings.active[0].title
+                        : `${selectedDayWarnings.active.length} warnings on this day`}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={!isOnline || updatingWarningDay}
+                    onClick={() => void handleDismissSelectedDayWarnings()}
+                    className="min-h-[32px] px-2.5 rounded-lg border border-slate-900/15 dark:border-white/15 bg-white/70 dark:bg-black/20 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-black/30 cursor-pointer disabled:opacity-40"
+                  >
+                    {updatingWarningDay ? 'Saving...' : 'Dismiss for this day'}
+                  </button>
+                </div>
+                <div className="space-y-1.5">
+                  {selectedDayWarnings.active.map((w) => (
+                    <div key={w.key} className="text-xs leading-snug">
+                      {selectedDayWarnings.active.length > 1 && (
+                        <p
+                          className={`font-semibold ${
+                            w.severity === 'high'
+                              ? 'text-rose-800 dark:text-rose-200'
+                              : 'text-amber-900 dark:text-amber-200'
+                          }`}
+                        >
+                          {w.title}
+                        </p>
+                      )}
+                      <p
+                        className={
+                          w.severity === 'high'
+                            ? 'text-rose-800 dark:text-rose-200'
+                            : 'text-amber-900 dark:text-amber-200'
+                        }
+                      >
+                        {w.detail}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {selectedDayWarnings.dismissed.length > 0 && (
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200/70 dark:border-white/[0.08] bg-slate-50/70 dark:bg-white/[0.02] px-3 py-2 text-xs text-slate-500 dark:text-slate-400">
+                <span>
+                  {selectedDayWarnings.dismissed.length}{' '}
+                  {selectedDayWarnings.dismissed.length === 1 ? 'warning' : 'warnings'} dismissed
+                  for this day
+                </span>
+                <button
+                  type="button"
+                  disabled={!isOnline || updatingWarningDay}
+                  onClick={() => void handleRestoreSelectedDayWarnings()}
+                  className="font-semibold text-amber-600 dark:text-amber-400 hover:underline cursor-pointer disabled:opacity-40"
+                >
+                  Show again
+                </button>
               </div>
             )}
 
@@ -1614,6 +1826,43 @@ export const ShiftCalendarView: React.FC<Props> = ({
                 <span className="font-mono-tabular font-semibold">
                   {formatMinutesAsHours(selectedDayFreeSummary.freeMinutes)} waking free time
                 </span>
+              </div>
+            )}
+
+            {/* Repeating Commitments on This Date */}
+            {(monthCommitmentsByDate[selectedDate] ?? []).length > 0 && (
+              <div className="space-y-1.5">
+                <span className="flex items-center gap-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  <Repeat className="w-3.5 h-3.5 text-sky-500" />
+                  <span>
+                    Repeating commitments ({(monthCommitmentsByDate[selectedDate] ?? []).length})
+                  </span>
+                </span>
+                <div className="space-y-1.5">
+                  {(monthCommitmentsByDate[selectedDate] ?? []).map((occ) => {
+                    const cStyle = getShiftColorStyle(occ.color);
+                    return (
+                      <div
+                        key={occ.commitmentId}
+                        className={`rounded-2xl border px-3.5 py-2.5 text-xs flex items-center justify-between gap-2 ${cStyle.cellBg} ${cStyle.cellBorder}`}
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className={`w-2 h-2 rounded-full shrink-0 ${cStyle.dot}`} />
+                            <p className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                              {occ.title}
+                            </p>
+                          </div>
+                          <p className="font-mono-tabular text-slate-600 dark:text-slate-300 mt-0.5 pl-3.5">
+                            {occ.startTime}–{occ.endTime}
+                            {occ.isShared ? ' · Shared' : ' · Private'}
+                            {occ.note ? ` · ${occ.note}` : ''}
+                          </p>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             )}
 

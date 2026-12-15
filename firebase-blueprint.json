@@ -72,6 +72,10 @@
           "type": "array",
           "description": "Bounded ordered list of encoded home tile entries (<tileId>:<0|1>:<s|m|l>), max 12 entries."
         },
+        "minRestHours": {
+          "type": "number",
+          "description": "Optional user-defined minimum rest hours between shifts (0..24; 0 or omitted = off)."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -2355,6 +2359,110 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "RepeatingCommitment": {
+      "title": "RepeatingCommitment",
+      "description": "Repeating weekly commitment (e.g. school pickup, class, caring duty) with days of week, start/end times, and optional end date. Stored in privateCommitments (owner-only) by default, or sharedCommitments (partner read-only) when explicitly shared.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "daysOfWeek": {
+          "type": "array",
+          "description": "Bounded array of weekday numbers 0 (Sun) through 6 (Sat), 1..7 entries."
+        },
+        "startTime": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 5,
+          "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+        },
+        "endTime": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 5,
+          "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+        },
+        "startDate": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "endDate": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "color": {
+          "type": "string",
+          "enum": ["amber", "sky", "indigo", "emerald", "rose", "violet", "teal", "slate"]
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "daysOfWeek",
+        "startTime",
+        "endTime",
+        "startDate",
+        "endDate",
+        "color",
+        "note",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DismissedDayWarning": {
+      "title": "DismissedDayWarning",
+      "description": "Strictly private per-day record of clash or short-rest warnings dismissed by the user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "date": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "dismissedKeys": {
+          "type": "array",
+          "description": "Bounded array (1..30) of deterministic warning keys dismissed for this date."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "date",
+        "dismissedKeys",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -2505,6 +2613,18 @@
     "/partnerships/{pairId}/sharedTrips/{tripId}": {
       "schema": { "$ref": "#/entities/SharedTrip" },
       "description": "Opt-in shared trip countdowns and live holiday checklists visible to both active linked partners. Partner can tick off checklist items; only creator can edit details or delete/unshare. Access revoked immediately upon unlinking."
+    },
+    "/users/{uid}/privateCommitments/{commitmentId}": {
+      "schema": { "$ref": "#/entities/RepeatingCommitment" },
+      "description": "Strictly private repeating weekly commitments (default). Owner only."
+    },
+    "/users/{uid}/sharedCommitments/{commitmentId}": {
+      "schema": { "$ref": "#/entities/RepeatingCommitment" },
+      "description": "Repeating weekly commitments explicitly marked Shared by the owner. Owner R/W, active linked partner Read-Only."
+    },
+    "/users/{uid}/dismissedWarnings/{dateKey}": {
+      "schema": { "$ref": "#/entities/DismissedDayWarning" },
+      "description": "Strictly private per-day dismissed clash and short-rest warnings keyed by YYYY-MM-DD. Owner only."
     }
   }
 }

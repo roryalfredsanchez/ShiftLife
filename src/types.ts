@@ -350,6 +350,7 @@ export interface UserAccount {
   sevenDayViewStyle?: SevenDayViewStyle;
   combinedCalendarViewStyle?: CombinedCalendarViewStyle;
   homeLayout?: string[];
+  minRestHours?: number; // Optional user-set minimum rest hours between shifts (0 or omitted = off; no default)
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -749,4 +750,27 @@ export interface DayOffAssistantResponse {
   cautionNote: string;
   suggestions: DayOffSuggestion[];
   usage: DayOffAssistantUsage;
+}
+
+export interface RepeatingCommitment {
+  id: string;
+  ownerId: string;
+  title: string;
+  daysOfWeek: number[]; // 0 = Sun, 1 = Mon, ..., 6 = Sat
+  startTime: string;    // HH:MM
+  endTime: string;      // HH:MM
+  startDate: string;    // YYYY-MM-DD or ''
+  endDate: string;      // YYYY-MM-DD or ''
+  color: ShiftColor;
+  note: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface DismissedDayWarning {
+  id: string;           // YYYY-MM-DD
+  ownerId: string;
+  date: string;         // YYYY-MM-DD
+  dismissedKeys: string[];
+  updatedAt?: Timestamp;
 }

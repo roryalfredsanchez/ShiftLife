@@ -6,6 +6,7 @@ import type {
   PartnerAvailability,
   PartnerShift,
   PrivateEvent,
+  RepeatingCommitment,
   RosterCode,
   RotaConfig,
   RotaPattern,
@@ -82,6 +83,7 @@ export interface PersonScheduleInput {
   partnerShifts: PartnerShift[];
   overtimeLogs?: OvertimeLog[];
   events?: ScheduleEventInput[];
+  commitments?: RepeatingCommitment[];
   buffers: AvailabilityBuffers;
   homeTimeZone?: string;
 }
@@ -448,6 +450,38 @@ export function collectPersonBusyIntervals(
       isPrimaryDuty: true,
       sourceId: `ev_${ev.id}`,
     });
+  }
+
+  // Shared repeating commitments (only commitments explicitly shared are passed here)
+  if ((schedule.commitments?.length ?? 0) > 0) {
+    for (let i = 0; i < paddedCount; i++) {
+      const dateIso = addDays(paddedStart, i);
+      const [y, m, d] = dateIso.split('-').map(Number);
+      const weekday = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+      for (const c of schedule.commitments ?? []) {
+        if (!c.daysOfWeek.includes(weekday)) continue;
+        if (c.startDate && dateIso < c.startDate) continue;
+        if (c.endDate && dateIso > c.endDate) continue;
+        if (!hhmmRe.test(c.startTime) || !hhmmRe.test(c.endTime)) continue;
+        try {
+          const iv = computeShiftInterval(dateIso, c.startTime, c.endTime, 0, personTz);
+          if (iv.endUtcMs <= iv.startUtcMs) continue;
+          if (iv.endUtcMs < windowStartUtc || iv.startUtcMs > windowEndUtc) continue;
+          intervals.push({
+            start: iv.startUtcMs,
+            end: iv.endUtcMs,
+            reason: 'event',
+            label: c.title,
+            color: c.color,
+            isAwayFromHome: false,
+            isPrimaryDuty: true,
+            sourceId: `cm_${c.id}_${dateIso}`,
+          });
+        } catch {
+          // Ignore malformed commitment times
+        }
+      }
+    }
   }
 
   return intervals;

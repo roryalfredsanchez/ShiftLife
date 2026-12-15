@@ -37,6 +37,7 @@ import type {
   PartnerShift,
   Partnership,
   PrivateEvent,
+  RepeatingCommitment,
   RosterCode,
   RotaConfig,
   RotaPattern,
@@ -120,6 +121,8 @@ interface Props {
   partnerShifts: PartnerShift[];
   mySharedEvents: SharedEvent[];
   partnerSharedEvents: SharedEvent[];
+  mySharedCommitments?: RepeatingCommitment[];
+  partnerSharedCommitments?: RepeatingCommitment[];
   myInvites: PartnerInvite[];
   acceptedInvites: PartnerInvite[];
   privateEventsCount: number;
@@ -206,6 +209,7 @@ const EMPTY_PRIVATE_EVENTS: PrivateEvent[] = [];
 const EMPTY_OVERTIME_LOGS: NonNullable<Props['myOvertimeLogs']> = [];
 const EMPTY_SHARED_BILLS: SharedBill[] = [];
 const EMPTY_SHARED_SAVINGS_GOALS: SharedSavingsGoal[] = [];
+const EMPTY_COMMITMENTS: RepeatingCommitment[] = [];
 
 export const TogetherView: React.FC<Props> = ({
   uid,
@@ -234,6 +238,8 @@ export const TogetherView: React.FC<Props> = ({
   partnerShifts,
   mySharedEvents,
   partnerSharedEvents,
+  mySharedCommitments = EMPTY_COMMITMENTS,
+  partnerSharedCommitments = EMPTY_COMMITMENTS,
   myInvites,
   acceptedInvites,
   privateEventsCount,
@@ -488,6 +494,7 @@ export const TogetherView: React.FC<Props> = ({
         partnerShifts: myShifts,
         overtimeLogs: myOvertimeLogs,
         events: myAllScheduleEvents,
+        commitments: mySharedCommitments,
         buffers: myBuffers,
         homeTimeZone: homeTz,
       },
@@ -498,6 +505,7 @@ export const TogetherView: React.FC<Props> = ({
         manualShifts: partnerManualShifts,
         partnerShifts,
         events: partnerSharedEvents,
+        commitments: partnerSharedCommitments,
         buffers: partnerBuffers,
         homeTimeZone: partnerHomeTz,
       },
@@ -516,6 +524,7 @@ export const TogetherView: React.FC<Props> = ({
     myShifts,
     myOvertimeLogs,
     myAllScheduleEvents,
+    mySharedCommitments,
     myBuffers,
     partnerRotaConfig,
     partnerRotaPatterns,
@@ -523,6 +532,7 @@ export const TogetherView: React.FC<Props> = ({
     partnerManualShifts,
     partnerShifts,
     partnerSharedEvents,
+    partnerSharedCommitments,
     partnerBuffers,
   ]);
 
@@ -550,6 +560,7 @@ export const TogetherView: React.FC<Props> = ({
         partnerShifts: myShifts,
         overtimeLogs: myOvertimeLogs,
         events: myAllScheduleEvents,
+        commitments: mySharedCommitments,
         buffers: myBuffers,
         homeTimeZone: homeTz,
       },
@@ -560,6 +571,7 @@ export const TogetherView: React.FC<Props> = ({
         manualShifts: partnerManualShifts,
         partnerShifts,
         events: partnerSharedEvents,
+        commitments: partnerSharedCommitments,
         buffers: partnerBuffers,
         homeTimeZone: partnerHomeTz,
       },
@@ -581,6 +593,7 @@ export const TogetherView: React.FC<Props> = ({
     myShifts,
     myOvertimeLogs,
     myAllScheduleEvents,
+    mySharedCommitments,
     myBuffers,
     partnerRotaConfig,
     partnerRotaPatterns,
@@ -588,6 +601,7 @@ export const TogetherView: React.FC<Props> = ({
     partnerManualShifts,
     partnerShifts,
     partnerSharedEvents,
+    partnerSharedCommitments,
     partnerBuffers,
     mergedSharedEvents,
   ]);

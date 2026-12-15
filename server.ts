@@ -513,6 +513,8 @@ interface ClassifiedGeminiError {
   kind: GeminiErrorKind;
   httpStatus: number;
   retryable: boolean;
+  /** True when another model in the fallback list may still succeed (e.g. per-model quota, timeout, 404, 503). */
+  canTryNextModel: boolean;
   userMessage: string;
   rawSummary: string;
 }
@@ -521,42 +523,45 @@ function classifyGeminiError(err: unknown, context: 'scanner' | 'assistant'): Cl
   const raw = err instanceof Error ? err.message : String(err ?? '');
   const rawSummary = raw.slice(0, 260);
 
-  // 1. Auth / key / misconfiguration
+  // 1. Auth / key / misconfiguration (account-wide — stop immediately)
   if (/API_KEY_INVALID|GEMINI_API_KEY|PERMISSION_DENIED|401|403/i.test(raw)) {
     return {
       kind: 'config',
       httpStatus: 502,
       retryable: false,
+      canTryNextModel: false,
       userMessage:
         'AI service key is missing or invalid. Please check your API key in Settings > Secrets.',
       rawSummary,
     };
   }
 
-  // 2a. Prepayment credits depleted / billing required (HTTP 402 — does NOT reset daily)
-  if (/402|prepayment credits|billing#prepay|billing/i.test(raw)) {
+  // 2a. Prepayment credits depleted (HTTP 402 — account-wide; avoid matching generic "billing details" in 429s)
+  if (/\b402\b|prepayment credits|billing#prepay/i.test(raw)) {
     return {
       kind: 'billing_credits',
       httpStatus: 402,
       retryable: false,
+      canTryNextModel: false,
       userMessage:
         context === 'scanner'
-          ? 'Your Google AI Studio prepayment credits are depleted (this does not reset daily). Link a funded API key in Settings > Secrets or top up credits in AI Studio Billing. Your photo is kept below, and .ics calendar imports still work without AI.'
-          : 'Your Google AI Studio prepayment credits are depleted (this does not reset daily). Link a funded API key in Settings > Secrets or top up credits in AI Studio Billing.',
+          ? 'Your Google AI Studio prepayment credits are depleted. Link a billing-enabled API key in Settings > Secrets or top up credits. Your photo is kept below, and .ics calendar imports still work without AI.'
+          : 'Your Google AI Studio prepayment credits are depleted. Link a billing-enabled API key in Settings > Secrets or top up credits.',
       rawSummary,
     };
   }
 
-  // 2b. Daily free-tier quota cap (resets at midnight Pacific Time)
+  // 2b. Per-model daily free-tier quota cap — another model may still have quota available!
   if (/PerDay|daily|RPD|free_tier_requests|GenerateRequestsPerDay/i.test(raw)) {
     return {
       kind: 'daily_limit',
       httpStatus: 429,
       retryable: false,
+      canTryNextModel: true,
       userMessage:
         context === 'scanner'
-          ? 'Daily AI scanning limit reached (resets at midnight Pacific Time). Your photo is kept below — you can import a calendar (.ics) file right away without AI.'
-          : 'Daily AI limit reached (resets at midnight Pacific Time). Please try again tomorrow.',
+          ? 'Daily free-tier AI scanning quota reached for all models. You can select a billing-enabled API key in Settings > Secrets for higher quota, or import a calendar (.ics) file right away without AI.'
+          : 'Daily free-tier AI quota reached. You can select a billing-enabled API key in Settings > Secrets for higher quota, or try again tomorrow.',
       rawSummary,
     };
   }
@@ -571,6 +576,7 @@ function classifyGeminiError(err: unknown, context: 'scanner' | 'assistant'): Cl
       kind: 'temporary',
       httpStatus: 503,
       retryable: true,
+      canTryNextModel: true,
       userMessage:
         context === 'scanner'
           ? 'Temporary AI scanner delay — we retried automatically and tried a backup model, but the service is still busy. Your photo is still selected, so tap Try again in a moment.'
@@ -584,7 +590,8 @@ function classifyGeminiError(err: unknown, context: 'scanner' | 'assistant'): Cl
     return {
       kind: 'temporary',
       httpStatus: 502,
-      retryable: true,
+      retryable: false,
+      canTryNextModel: true,
       userMessage: 'That AI model was unavailable. Please try again in a moment.',
       rawSummary,
     };
@@ -595,6 +602,7 @@ function classifyGeminiError(err: unknown, context: 'scanner' | 'assistant'): Cl
       kind: 'invalid_response',
       httpStatus: 502,
       retryable: true,
+      canTryNextModel: true,
       userMessage:
         context === 'scanner'
           ? 'Could not read shifts clearly from that photo. Your photo is kept — try again or crop closer to the roster table.'
@@ -607,6 +615,7 @@ function classifyGeminiError(err: unknown, context: 'scanner' | 'assistant'): Cl
     kind: 'unknown',
     httpStatus: 500,
     retryable: false,
+    canTryNextModel: true,
     userMessage:
       context === 'scanner'
         ? 'Could not read that roster photo right now. Your photo is still selected so you can try again.'
@@ -619,19 +628,24 @@ function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// Fast vision OCR model first (completes a full month in ~4-6s with high free-tier quota);
+// gemini-4-hydrogen stays as automatic fallback if the first model hits a transient issue.
 const ROSTER_SCAN_MODELS: Array<{
   model: string;
   thinkingLevel: ThinkingLevel;
   timeoutMs: number;
 }> = [
-  { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, timeoutMs: 28_000 },
-  { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 22_000 },
+  { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 40_000 },
+  { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, timeoutMs: 45_000 },
 ];
 
 async function generateWithTimeoutAndRetries<T>(params: {
   models: Array<{ model: string; thinkingLevel: ThinkingLevel; timeoutMs: number }>;
   context: 'scanner' | 'assistant';
-  runModel: (cfg: { model: string; thinkingLevel: ThinkingLevel; timeoutMs: number }) => Promise<T>;
+  runModel: (
+    cfg: { model: string; thinkingLevel: ThinkingLevel; timeoutMs: number },
+    abortSignal: AbortSignal
+  ) => Promise<T>;
 }): Promise<{ result: T; modelUsed: string; attempts: number }> {
   const backoffDelaysMs = [1200, 2500];
   let lastError: unknown = null;
@@ -639,34 +653,45 @@ async function generateWithTimeoutAndRetries<T>(params: {
 
   for (let mIdx = 0; mIdx < params.models.length; mIdx++) {
     const modelCfg = params.models[mIdx];
-    const maxAttemptsForModel = mIdx === 0 ? 3 : 2;
+    const maxAttemptsForModel = 2;
 
     for (let attempt = 1; attempt <= maxAttemptsForModel; attempt++) {
       totalAttempts++;
+      const abortController = new AbortController();
+      let timedOut = false;
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
       try {
         const result = await Promise.race([
-          params.runModel(modelCfg),
+          params.runModel(modelCfg, abortController.signal),
           new Promise<never>((_, reject) => {
-            timeoutId = setTimeout(() => reject(new Error('AI_TIMEOUT')), modelCfg.timeoutMs);
+            timeoutId = setTimeout(() => {
+              timedOut = true;
+              abortController.abort();
+              reject(new Error('AI_TIMEOUT'));
+            }, modelCfg.timeoutMs);
           }),
         ]);
         return { result, modelUsed: modelCfg.model, attempts: totalAttempts };
       } catch (err) {
-        lastError = err;
-        const classified = classifyGeminiError(err, params.context);
-        console.warn(`[gemini:${params.context}] attempt failed`, {
-          model: modelCfg.model,
-          attempt,
-          maxAttemptsForModel,
-          kind: classified.kind,
-          retryable: classified.retryable,
-          error: classified.rawSummary,
-        });
+        const normalizedErr = timedOut ? new Error('AI_TIMEOUT') : err;
+        lastError = normalizedErr;
+        const classified = classifyGeminiError(normalizedErr, params.context);
+        const hasFallbackModel = mIdx < params.models.length - 1;
 
-        // Stop immediately on daily/credit limits or invalid API key — retrying wastes time
-        if (!classified.retryable) {
-          throw err;
+        // Account-wide fatal errors (invalid API key or depleted credits) — stop immediately
+        if (!classified.retryable && !classified.canTryNextModel) {
+          throw normalizedErr;
+        }
+
+        // Per-model quota limit, 404, or timeout — move immediately to the next model without wasting retries
+        if (!classified.retryable || timedOut) {
+          if (hasFallbackModel) {
+            console.info(
+              `[gemini:${params.context}] ${modelCfg.model} unavailable (${classified.kind}), trying fallback model`
+            );
+            break;
+          }
+          throw normalizedErr;
         }
 
         if (attempt < maxAttemptsForModel) {
@@ -717,6 +742,7 @@ async function parseRosterScreenshotWithGemini(params: {
     'For multi-day crew trips / layovers / nightstops, set kind="trip", isAwayFromHome=true, shiftCategory="travel", startDate=departure date, endDate=return date.',
     'For overnight shifts crossing midnight, set endDate to the next calendar day.',
     'Skip purely blank calendar cells, but include explicit annual leave days and OFF / Rest days with a roster code or explicit OFF marker so the user can review them.',
+    'Keep JSON compact: omit optional fields (detectedTimeZone, detectedColor, uncertainties, uncertaintyNote, endDate when same as startDate) if empty or default.',
   ].join('\n');
 
   const promptText = [
@@ -733,7 +759,7 @@ async function parseRosterScreenshotWithGemini(params: {
   const { result: response, modelUsed, attempts } = await generateWithTimeoutAndRetries({
     models: ROSTER_SCAN_MODELS,
     context: 'scanner',
-    runModel: ({ model, thinkingLevel }) =>
+    runModel: ({ model, thinkingLevel }, abortSignal) =>
       ai.models.generateContent({
         model,
         contents: {
@@ -748,6 +774,7 @@ async function parseRosterScreenshotWithGemini(params: {
           ],
         },
         config: {
+          abortSignal,
           systemInstruction,
           thinkingConfig: { thinkingLevel },
           responseMimeType: 'application/json',
@@ -826,26 +853,11 @@ async function parseRosterScreenshotWithGemini(params: {
                       description: 'Short plain-English explanation of what is uncertain, or empty string.',
                     },
                   },
-                  required: [
-                    'rawCode',
-                    'label',
-                    'startDate',
-                    'startTime',
-                    'endDate',
-                    'endTime',
-                    'detectedTimeZone',
-                    'kind',
-                    'shiftCategory',
-                    'isOff',
-                    'isAwayFromHome',
-                    'detectedColor',
-                    'uncertainties',
-                    'uncertaintyNote',
-                  ],
+                  required: ['label', 'startDate', 'shiftCategory'],
                 },
               },
             },
-            required: ['detectedTimeZoneHint', 'detectedMonthHint', 'entries'],
+            required: ['entries'],
           },
         },
       }),
@@ -856,11 +868,16 @@ async function parseRosterScreenshotWithGemini(params: {
     throw new Error('AI_EMPTY_RESPONSE');
   }
 
-  const parsed = JSON.parse(rawJson) as {
+  let parsed: {
     detectedTimeZoneHint?: string;
     detectedMonthHint?: string;
     entries?: Array<Record<string, unknown>>;
   };
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    throw new Error('AI_INVALID_JSON');
+  }
 
   const allowedUnc = new Set(['date', 'time', 'timezone', 'unknown_code']);
   const allowedCat = new Set(['day', 'night', 'swing', 'on_call', 'travel', 'off']);
@@ -1520,11 +1537,12 @@ async function startServer() {
       const { result: response } = await generateWithTimeoutAndRetries({
         models: DAY_OFF_MODELS,
         context: 'assistant',
-        runModel: ({ model, thinkingLevel }) =>
+        runModel: ({ model, thinkingLevel }, abortSignal) =>
           ai.models.generateContent({
             model,
             contents: `Suggest a day-off plan from this JSON:\n${promptText}`,
             config: {
+              abortSignal,
               systemInstruction,
               thinkingConfig: { thinkingLevel },
               maxOutputTokens: 1024,

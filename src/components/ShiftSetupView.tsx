@@ -16,6 +16,7 @@ import type {
   DayOverride,
   ManualShift,
   PartnerShift,
+  RepeatingCommitment,
   RosterCode,
   RotaConfig,
   RotaPattern,
@@ -45,6 +46,7 @@ import {
 } from '../utils/rotaEngine';
 import { getShiftColorStyle, SHIFT_COLORS } from '../utils/shiftColors';
 import { InfoTip } from './InfoTip';
+import { CommitmentsAndRestSetup } from './CommitmentsAndRestSetup';
 
 interface Props {
   uid: string;
@@ -55,12 +57,17 @@ interface Props {
   manualShifts: ManualShift[];
   rosterCodes?: RosterCode[];
   myPartnerShifts?: PartnerShift[];
+  minRestHours?: number;
+  privateCommitments?: RepeatingCommitment[];
+  sharedCommitments?: RepeatingCommitment[];
+  hasPartner?: boolean;
   isOnline: boolean;
   onPatternSaved?: () => void;
   onInspectDate?: (dateIso: string) => void;
   onOpenPatternBuilder: () => void;
   onEditPattern: (pattern: RotaPattern) => void;
   onOpenRosterImport: (tab?: 'screenshot' | 'ics' | 'codes') => void;
+  onToast?: (msg: string) => void;
 }
 
 const BREAK_PRESETS = [0, 20, 30, 45, 60];
@@ -97,12 +104,17 @@ export const ShiftSetupView: React.FC<Props> = ({
   manualShifts,
   rosterCodes = [],
   myPartnerShifts = [],
+  minRestHours,
+  privateCommitments = [],
+  sharedCommitments = [],
+  hasPartner = false,
   isOnline,
   onPatternSaved,
   onInspectDate,
   onOpenPatternBuilder,
   onEditPattern,
   onOpenRosterImport,
+  onToast,
 }) => {
   const [updatingCodeId, setUpdatingCodeId] = useState<string | null>(null);
   const [codeColorNotice, setCodeColorNotice] = useState<string | null>(null);
@@ -1389,6 +1401,17 @@ export const ShiftSetupView: React.FC<Props> = ({
           </div>
         </section>
       )}
+
+      {/* STAGE 2: MINIMUM REST TIME & REPEATING COMMITMENTS */}
+      <CommitmentsAndRestSetup
+        uid={uid}
+        minRestHours={minRestHours}
+        privateCommitments={privateCommitments}
+        sharedCommitments={sharedCommitments}
+        hasPartner={hasPartner}
+        isOnline={isOnline}
+        onToast={onToast}
+      />
     </div>
   );
 };

@@ -475,9 +475,10 @@ export const AccountModal: React.FC<Props> = ({
                   <span>Private to your account</span>
                 </div>
                 <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                  Your shifts, overtime hours, leave allowance and requests, private tasks, private
-                  reminders, private trips, and learned roster codes belong only to your account.
-                  Nobody else can read or edit them.
+                  Your shifts, overtime hours, minimum rest setting, leave allowance and requests,
+                  private repeating commitments, private tasks, private reminders, private trips,
+                  and learned roster codes belong only to your account. Nobody else can read or edit
+                  them.
                 </p>
               </div>
 
@@ -492,7 +493,8 @@ export const AccountModal: React.FC<Props> = ({
                 <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
                   When linked, your partner sees only your shift availability, optional sleep time
                   after night shifts, shared groceries, shared reminders, shared plans, and any
-                  trip or leave dates you mark as shared. Unlinking revokes access immediately.
+                  repeating commitments, trips, or leave dates you mark as shared. Unlinking revokes
+                  access immediately.
                 </p>
               </div>
 

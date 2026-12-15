@@ -3708,6 +3708,176 @@ describe('ShiftLife Firestore Security Rules — Privacy & Isolation Suite', () 
       })
     ).toBe(false);
   });
+
+  it('Stage 2: enforces minRestHours bounds, private/shared commitment isolation, and owner-only dismissed warnings', () => {
+    const pid = makePairId(ALICE.uid, BOB.uid);
+    engine.seed(`partnerships/${pid}`, {
+      pairId: pid,
+      userA: ALICE.uid,
+      userB: BOB.uid,
+      members: [ALICE.uid, BOB.uid],
+      userADisplayName: 'Alice Mercer',
+      userBDisplayName: 'Bob Mercer',
+      inviteCode: 'PARTNER-STAGE2',
+      status: 'active',
+      linkedAt: now,
+    });
+
+    // 1. minRestHours on users/{uid}: valid 0..24 allowed for owner, out-of-range/wrong-type rejected, partner denied
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}`, ALICE, {
+        minRestHours: 11,
+        updatedAt: now,
+      })
+    ).toBe(true);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}`, ALICE, {
+        minRestHours: 0,
+        updatedAt: now,
+      })
+    ).toBe(true);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}`, ALICE, {
+        minRestHours: 25,
+        updatedAt: now,
+      })
+    ).toBe(false);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}`, ALICE, {
+        minRestHours: -1,
+        updatedAt: now,
+      })
+    ).toBe(false);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}`, BOB, {
+        minRestHours: 8,
+        updatedAt: now,
+      })
+    ).toBe(false);
+
+    // 2. Private repeating commitments: owner-only, strictly invisible to linked partner Bob & outsider Charlie
+    const privateCommitment = {
+      ownerId: ALICE.uid,
+      title: 'School pickup',
+      daysOfWeek: [1, 3, 5],
+      startTime: '15:00',
+      endTime: '15:45',
+      startDate: '2026-09-01',
+      endDate: '2027-07-20',
+      color: 'violet',
+      note: 'Gate B',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/privateCommitments/cm_priv_01`, ALICE, privateCommitment)
+    ).toBe(true);
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/privateCommitments/cm_priv_unverified`, UNVERIFIED_ALICE, privateCommitment)
+    ).toBe(false);
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/privateCommitments/cm_priv_bad_date`, ALICE, {
+        ...privateCommitment,
+        startDate: '2026-10-10',
+        endDate: '2026-10-01',
+      })
+    ).toBe(false);
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/privateCommitments/cm_priv_shadow`, ALICE, {
+        ...privateCommitment,
+        isAdmin: true,
+      })
+    ).toBe(false);
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/privateCommitments/cm_priv_empty_days`, ALICE, {
+        ...privateCommitment,
+        daysOfWeek: [],
+      })
+    ).toBe(false);
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/privateCommitments/cm_priv_bad_day`, ALICE, {
+        ...privateCommitment,
+        daysOfWeek: [7],
+      })
+    ).toBe(false);
+
+    engine.seed(`users/${ALICE.uid}/privateCommitments/cm_priv_01`, privateCommitment);
+    expect(engine.canGet(`users/${ALICE.uid}/privateCommitments/cm_priv_01`, ALICE)).toBe(true);
+    expect(engine.canList(`users/${ALICE.uid}/privateCommitments`, ALICE)).toBe(true);
+    expect(engine.canGet(`users/${ALICE.uid}/privateCommitments/cm_priv_01`, BOB)).toBe(false);
+    expect(engine.canList(`users/${ALICE.uid}/privateCommitments`, BOB)).toBe(false);
+    expect(engine.canDelete(`users/${ALICE.uid}/privateCommitments/cm_priv_01`, BOB)).toBe(false);
+    expect(engine.canGet(`users/${ALICE.uid}/privateCommitments/cm_priv_01`, CHARLIE)).toBe(false);
+
+    // 3. Shared repeating commitments: owner R/W, linked partner Bob read-only, outsider Charlie denied
+    const sharedCommitment = {
+      ownerId: ALICE.uid,
+      title: 'Swim lessons',
+      daysOfWeek: [2, 4],
+      startTime: '17:00',
+      endTime: '18:00',
+      startDate: '',
+      endDate: '',
+      color: 'teal',
+      note: 'Leisure centre',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/sharedCommitments/cm_sh_01`, ALICE, sharedCommitment)
+    ).toBe(true);
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/sharedCommitments/cm_sh_bob`, BOB, sharedCommitment)
+    ).toBe(false);
+    engine.seed(`users/${ALICE.uid}/sharedCommitments/cm_sh_01`, sharedCommitment);
+
+    expect(engine.canGet(`users/${ALICE.uid}/sharedCommitments/cm_sh_01`, ALICE)).toBe(true);
+    expect(engine.canGet(`users/${ALICE.uid}/sharedCommitments/cm_sh_01`, BOB)).toBe(true);
+    expect(engine.canList(`users/${ALICE.uid}/sharedCommitments`, BOB)).toBe(true);
+    expect(engine.canList(`users/${ALICE.uid}/sharedCommitments`, CHARLIE)).toBe(false);
+    expect(engine.canGet(`users/${ALICE.uid}/sharedCommitments/cm_sh_01`, CHARLIE)).toBe(false);
+    expect(
+      engine.canUpdate(`users/${ALICE.uid}/sharedCommitments/cm_sh_01`, BOB, {
+        title: 'Tampered',
+        updatedAt: now,
+      })
+    ).toBe(false);
+    expect(engine.canDelete(`users/${ALICE.uid}/sharedCommitments/cm_sh_01`, BOB)).toBe(false);
+
+    // 4. Dismissed warnings per day: owner-only, keyed by YYYY-MM-DD
+    const dismissedDoc = {
+      ownerId: ALICE.uid,
+      date: '2026-12-20',
+      dismissedKeys: ['short_rest:2026-12-20:late->early'],
+      updatedAt: now,
+    };
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/dismissedWarnings/2026-12-20`, ALICE, dismissedDoc)
+    ).toBe(true);
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/dismissedWarnings/2026-12-21`, ALICE, dismissedDoc)
+    ).toBe(false);
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/dismissedWarnings/not-a-date`, ALICE, {
+        ...dismissedDoc,
+        date: 'not-a-date',
+      })
+    ).toBe(false);
+    expect(
+      engine.canCreate(`users/${ALICE.uid}/dismissedWarnings/2026-12-20`, ALICE, {
+        ...dismissedDoc,
+        dismissedKeys: [],
+      })
+    ).toBe(false);
+
+    engine.seed(`users/${ALICE.uid}/dismissedWarnings/2026-12-20`, dismissedDoc);
+    expect(engine.canGet(`users/${ALICE.uid}/dismissedWarnings/2026-12-20`, ALICE)).toBe(true);
+    expect(engine.canGet(`users/${ALICE.uid}/dismissedWarnings/2026-12-20`, BOB)).toBe(false);
+    expect(engine.canDelete(`users/${ALICE.uid}/dismissedWarnings/2026-12-20`, ALICE)).toBe(true);
+    expect(engine.canDelete(`users/${ALICE.uid}/dismissedWarnings/2026-12-20`, BOB)).toBe(false);
+  });
 });
 
 
