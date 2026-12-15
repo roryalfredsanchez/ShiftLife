@@ -125,8 +125,8 @@ export const SignInScreen: React.FC<Props> = ({
                     Separate documents for private data
                   </p>
                   <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-                    Pay rates, overtime, bills, sleep logs, fatigue ratings, tasks, habits, goals,
-                    and notes never live in partner-readable collections.
+                    Overtime, leave, trips, private tasks, reminders, and notes stay strictly in
+                    your account — hidden from partners and the developer.
                   </p>
                 </div>
               </div>

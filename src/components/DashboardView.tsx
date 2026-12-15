@@ -47,7 +47,6 @@ import type {
   SharedTrip,
   ShiftType,
   ShoppingItem,
-  SleepLog,
   Trip,
 } from '../types';
 import {
@@ -57,12 +56,17 @@ import {
 } from '../utils/rotaEngine';
 import { buildSevenDayTimeline } from '../utils/timelineMath';
 import {
+  buildCombinedCalendarDays,
   computeTogetherInsights,
   extractAvailabilityBuffers,
   formatUtcInHomeDateTime,
   parseUtcOrLocalTimestamp,
 } from '../utils/togetherEngine';
-import { computeLeaveBalanceSummary } from '../utils/workAnalytics';
+import {
+  computeHoursSummaryForRange,
+  computeLeaveBalanceSummary,
+  getMonthRange,
+} from '../utils/workAnalytics';
 import {
   computeTripCountdown,
   formatTripCountdownLabel,
@@ -104,8 +108,6 @@ interface Props {
   leaveRequests: LeaveRequest[];
   trips: Trip[];
   sharedTrips: SharedTrip[];
-  sleepLogs: SleepLog[];
-  lifeTasks: LifeTask[];
   shoppingItems?: ShoppingItem[];
   privateShoppingItems?: PrivateShoppingItem[];
   partnership: Partnership | null;
@@ -169,8 +171,6 @@ export const DashboardView: React.FC<Props> = ({
   leaveRequests,
   trips,
   sharedTrips,
-  sleepLogs,
-  lifeTasks,
   shoppingItems = [],
   privateShoppingItems = [],
   partnership,
@@ -495,18 +495,104 @@ export const DashboardView: React.FC<Props> = ({
     };
   }, [partnership, shoppingItems, privateShoppingItems]);
 
-  const avgSleep7d = useMemo(() => {
-    const recent = [...sleepLogs]
-      .sort((a, b) => b.date.localeCompare(a.date))
-      .slice(0, 7);
-    if (recent.length === 0) return null;
-    return Math.round((recent.reduce((acc, s) => acc + s.durationHours, 0) / recent.length) * 10) / 10;
-  }, [sleepLogs]);
+  // Monthly summary replacing the old Insights page: hours worked, overtime, days off, and time together
+  const monthSummary = useMemo(() => {
+    const [y, m] = summary.todayDate.split('-').map(Number);
+    const bounds = getMonthRange(y, m);
+    const hours = computeHoursSummaryForRange({
+      startDate: bounds.startDate,
+      endDate: bounds.endDate,
+      periodMode: 'month',
+      rotaConfig,
+      rotaPatterns,
+      shiftTypes,
+      dayOverrides,
+      manualShifts,
+      partnerShifts: myPartnerShifts,
+      overtimeLogs,
+      timeZone: homeTz,
+    });
 
-  const openTasksCount = useMemo(
-    () => lifeTasks.filter((t) => !t.completed).length,
-    [lifeTasks]
-  );
+    let togetherMinutes: number | null = null;
+    if (partnership) {
+      const combinedDays = buildCombinedCalendarDays({
+        startDateIso: bounds.startDate,
+        dayCount: bounds.dayCount,
+        todayIso: summary.todayDate,
+        homeTimeZone: homeTz,
+        mySchedule: {
+          rotaConfig,
+          rotaPatterns,
+          shiftTypes,
+          rosterCodes,
+          dayOverrides,
+          manualShifts,
+          partnerShifts: myPartnerShifts,
+          overtimeLogs,
+          events: myEvents,
+          buffers: myBuffers,
+          homeTimeZone: homeTz,
+        },
+        partnerSchedule: {
+          rotaConfig: partnerRotaConfig,
+          rotaPatterns: partnerRotaPatterns,
+          shiftTypes: partnerShiftTypes,
+          manualShifts: partnerManualShifts,
+          partnerShifts,
+          events: partnerSharedEvents,
+          buffers: partnerBuffers,
+          homeTimeZone: partnerAvailability?.homeTimeZone || partnerRotaConfig?.timeZone || homeTz,
+        },
+        mergedSharedEvents: [
+          ...sharedEvents.map((e) => ({ ...e, ownerLabel: 'You' })),
+          ...partnerSharedEvents.map((e) => ({
+            ...e,
+            ownerLabel: partnerFirstName || 'Partner',
+          })),
+        ],
+      });
+      togetherMinutes = combinedDays.reduce(
+        (sum, day) => sum + day.togetherBands.reduce((s, b) => s + b.durationMinutes, 0),
+        0
+      );
+    }
+
+    const fmtCompactH = (mins: number) => {
+      if (mins <= 0) return '0h';
+      const hrs = Math.round((mins / 60) * 10) / 10;
+      return Number.isInteger(hrs) ? `${hrs}h` : `${hrs.toFixed(1)}h`;
+    };
+
+    return {
+      monthLabel: bounds.label.split(' ')[0] || 'This month',
+      hoursWorkedLabel: fmtCompactH(hours.totalWorkedMinutes),
+      overtimeLabel: fmtCompactH(hours.totalOvertimeMinutes),
+      daysOffCount: hours.offDays + hours.annualLeaveDays,
+      togetherLabel: togetherMinutes !== null ? fmtCompactH(togetherMinutes) : '—',
+    };
+  }, [
+    summary.todayDate,
+    rotaConfig,
+    rotaPatterns,
+    shiftTypes,
+    dayOverrides,
+    manualShifts,
+    myPartnerShifts,
+    overtimeLogs,
+    homeTz,
+    partnership,
+    myAvailability,
+    partnerAvailability,
+    privateEvents,
+    partnerRotaConfig,
+    partnerRotaPatterns,
+    partnerShiftTypes,
+    partnerManualShifts,
+    partnerShifts,
+    sharedEvents,
+    partnerSharedEvents,
+    partnerFirstName,
+  ]);
 
   const hasAnySchedule =
     summary.hasAnySchedule || rotaPatterns.length > 0 || myPartnerShifts.length > 0;
@@ -1098,10 +1184,10 @@ export const DashboardView: React.FC<Props> = ({
             {!editingLayout && (
               <button
                 type="button"
-                onClick={() => onNavigate('schedule', 'calendar')}
+                onClick={() => onNavigate('schedule', 'tasks')}
                 className="text-xs font-medium text-amber-600 dark:text-amber-400 inline-flex items-center gap-0.5 cursor-pointer"
               >
-                <span>Manage</span>
+                <span>Open</span>
                 <ChevronRight className="w-3.5 h-3.5" />
               </button>
             )}
@@ -1109,7 +1195,7 @@ export const DashboardView: React.FC<Props> = ({
 
           {shown.length === 0 ? (
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              No upcoming reminders — add one on Schedule.
+              No upcoming reminders.
             </p>
           ) : (
             <ul className="divide-y divide-slate-900/[0.05] dark:divide-white/[0.06]">
@@ -1155,7 +1241,7 @@ export const DashboardView: React.FC<Props> = ({
 
           {extraCount > 0 && (
             <p className="text-[11px] text-slate-400 dark:text-slate-500">
-              +{extraCount} more in Schedule
+              +{extraCount} more
             </p>
           )}
         </div>
@@ -1183,11 +1269,7 @@ export const DashboardView: React.FC<Props> = ({
             {!editingLayout && (
               <button
                 type="button"
-                onClick={() =>
-                  activeGroceries.isShared
-                    ? onNavigate('together', 'groceries')
-                    : onNavigate('you', 'life')
-                }
+                onClick={() => onNavigate('together', 'groceries')}
                 className="text-xs font-medium text-teal-600 dark:text-teal-400 inline-flex items-center gap-0.5 cursor-pointer"
               >
                 <span>Open</span>
@@ -1286,53 +1368,78 @@ export const DashboardView: React.FC<Props> = ({
       );
     }
 
-    // quick_stats
+    // quick_stats -> Monthly Summary (hours worked, overtime, days off, time together)
     return (
-      <div
-        className={`grid grid-cols-3 divide-x divide-slate-200/70 dark:divide-white/[0.07] ${
-          size === 'm' ? '-m-4' : '-m-3'
-        }`}
-      >
-        <button
-          type="button"
-          disabled={editingLayout}
-          onClick={() => onNavigate('time_off', 'leave')}
-          className="tap-press p-3.5 text-left hover:bg-slate-50 dark:hover:bg-white/[0.03] cursor-pointer disabled:cursor-default"
-        >
-          <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-            {leaveSummary.hasAllowance ? 'Leave left' : 'Leave used'}
-          </p>
-          <p className="mt-0.5 font-display text-lg font-bold tabular-nums text-slate-900 dark:text-white">
-            {leaveSummary.hasAllowance ? leaveSummary.remaining : leaveSummary.usedDays}
-            <span className="ml-0.5 text-xs font-medium text-slate-500">
-              {leaveSummary.hasAllowance && leaveSummary.unit === 'hours' ? 'h' : 'd'}
+      <div className="space-y-2">
+        {size === 'm' && (
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+              {monthSummary.monthLabel} summary
             </span>
-          </p>
-        </button>
-
-        <button
-          type="button"
-          disabled={editingLayout}
-          onClick={() => onNavigate('you', 'wellbeing')}
-          className="tap-press p-3.5 text-left hover:bg-slate-50 dark:hover:bg-white/[0.03] cursor-pointer disabled:cursor-default"
+            <span className="text-[11px] text-slate-400 dark:text-slate-500">This month</span>
+          </div>
+        )}
+        <div
+          className={`grid grid-cols-4 divide-x divide-slate-200/70 dark:divide-white/[0.07] ${
+            size === 'm' ? '-mx-4 -mb-4 border-t border-slate-200/70 dark:border-white/[0.07]' : '-m-3'
+          }`}
         >
-          <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">7d sleep</p>
-          <p className="mt-0.5 font-display text-lg font-bold tabular-nums text-slate-900 dark:text-white">
-            {avgSleep7d !== null ? `${avgSleep7d}h` : '—'}
-          </p>
-        </button>
+          <button
+            type="button"
+            disabled={editingLayout}
+            onClick={() => onNavigate('schedule', 'hours')}
+            className="tap-press px-2.5 py-3 text-left hover:bg-slate-50 dark:hover:bg-white/[0.03] cursor-pointer disabled:cursor-default min-w-0"
+          >
+            <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400 truncate">
+              Worked
+            </p>
+            <p className="mt-0.5 font-display text-base sm:text-lg font-bold tabular-nums text-slate-900 dark:text-white truncate">
+              {monthSummary.hoursWorkedLabel}
+            </p>
+          </button>
 
-        <button
-          type="button"
-          disabled={editingLayout}
-          onClick={() => onNavigate('you', 'life')}
-          className="tap-press p-3.5 text-left hover:bg-slate-50 dark:hover:bg-white/[0.03] cursor-pointer disabled:cursor-default"
-        >
-          <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Open tasks</p>
-          <p className="mt-0.5 font-display text-lg font-bold tabular-nums text-slate-900 dark:text-white">
-            {openTasksCount}
-          </p>
-        </button>
+          <button
+            type="button"
+            disabled={editingLayout}
+            onClick={() => onNavigate('schedule', 'hours')}
+            className="tap-press px-2.5 py-3 text-left hover:bg-slate-50 dark:hover:bg-white/[0.03] cursor-pointer disabled:cursor-default min-w-0"
+          >
+            <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400 truncate">
+              Overtime
+            </p>
+            <p className="mt-0.5 font-display text-base sm:text-lg font-bold tabular-nums text-amber-600 dark:text-amber-400 truncate">
+              {monthSummary.overtimeLabel}
+            </p>
+          </button>
+
+          <button
+            type="button"
+            disabled={editingLayout}
+            onClick={() => onNavigate('time_off', 'leave')}
+            className="tap-press px-2.5 py-3 text-left hover:bg-slate-50 dark:hover:bg-white/[0.03] cursor-pointer disabled:cursor-default min-w-0"
+          >
+            <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400 truncate">
+              Days off
+            </p>
+            <p className="mt-0.5 font-display text-base sm:text-lg font-bold tabular-nums text-slate-900 dark:text-white truncate">
+              {monthSummary.daysOffCount}d
+            </p>
+          </button>
+
+          <button
+            type="button"
+            disabled={editingLayout}
+            onClick={() => onNavigate('together', 'plans')}
+            className="tap-press px-2.5 py-3 text-left hover:bg-slate-50 dark:hover:bg-white/[0.03] cursor-pointer disabled:cursor-default min-w-0"
+          >
+            <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400 truncate">
+              Together
+            </p>
+            <p className="mt-0.5 font-display text-base sm:text-lg font-bold tabular-nums text-teal-600 dark:text-teal-400 truncate">
+              {monthSummary.togetherLabel}
+            </p>
+          </button>
+        </div>
       </div>
     );
   };
@@ -1366,29 +1473,18 @@ export const DashboardView: React.FC<Props> = ({
         {hasAnySchedule && (
           <div className="flex items-center gap-1.5 shrink-0">
             {!editingLayout ? (
-              <>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setDraftLayout(homeLayout);
-                    setEditingLayout(true);
-                  }}
-                  aria-label="Customise home screen"
-                  className="tap-press min-h-[40px] px-3 rounded-xl border border-slate-200/90 dark:border-white/10 bg-white/80 dark:bg-[#0F1A2E]/90 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer hover:border-amber-400/60"
-                >
-                  <SlidersHorizontal className="w-3.5 h-3.5" />
-                  <span className="hidden xs:inline sm:inline">Customise</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={!isOnline}
-                  onClick={() => onOpenQuickAdd()}
-                  className="tap-press min-h-[40px] px-3.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 whitespace-nowrap shadow-sm shadow-amber-500/20"
-                >
-                  <CalendarPlus className="w-4 h-4" strokeWidth={2} />
-                  <span>Add shift</span>
-                </button>
-              </>
+              <button
+                type="button"
+                onClick={() => {
+                  setDraftLayout(homeLayout);
+                  setEditingLayout(true);
+                }}
+                aria-label="Customise home screen"
+                className="tap-press min-h-[40px] px-3 rounded-xl border border-slate-200/90 dark:border-white/10 bg-white/80 dark:bg-[#0F1A2E]/90 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer hover:border-amber-400/60"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <span>Customise</span>
+              </button>
             ) : (
               <>
                 <button

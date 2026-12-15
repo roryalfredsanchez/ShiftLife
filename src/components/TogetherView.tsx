@@ -87,6 +87,7 @@ import { CombinedTogetherCalendar } from './CombinedTogetherCalendar';
 import { CrewDutyAndImportModal } from './CrewDutyAndImportModal';
 import { InfoTip } from './InfoTip';
 import { PartnerPrivacyPreview } from './PartnerPrivacyPreview';
+import { ScheduleRemindersPanel } from './ScheduleRemindersPanel';
 import { SharedGroceryList } from './SharedGroceryList';
 import { SwapImpactPreviewCard } from './SwapImpactPreviewCard';
 import { TogetherHubPanel } from './TogetherHubPanel';
@@ -137,6 +138,8 @@ interface Props {
   onOpenRosterImport: (tab?: 'screenshot' | 'ics' | 'codes') => void;
   combinedCalendarViewStyle?: CombinedCalendarViewStyle;
   onChangeCombinedCalendarViewStyle?: (style: CombinedCalendarViewStyle) => void;
+  onInspectDate?: (dateIso: string) => void;
+  onToast?: (message: string) => void;
 }
 
 const HOME_TIME_ZONES = [
@@ -249,6 +252,8 @@ export const TogetherView: React.FC<Props> = ({
   onOpenRosterImport,
   combinedCalendarViewStyle = 'compact_list',
   onChangeCombinedCalendarViewStyle,
+  onInspectDate,
+  onToast,
 }) => {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [showPrivacyPreview, setShowPrivacyPreview] = useState(false);
@@ -996,11 +1001,7 @@ export const TogetherView: React.FC<Props> = ({
         myDayOverrides={myDayOverrides}
         privateEventsCount={privateEventsCount}
         overtimeLogsCount={overtimeLogsCount}
-        wellbeingLogsCount={wellbeingLogsCount}
         sharedShoppingCount={shoppingItems.length}
-        sharedBillsCount={sharedBills.length}
-        sharedSavingsCount={sharedSavingsGoals.length}
-        privateMoneyCount={privateMoneyCount}
         privateLifeCount={privateLifeCount}
         onBack={() => setShowPrivacyPreview(false)}
       />
@@ -1018,6 +1019,31 @@ export const TogetherView: React.FC<Props> = ({
         shoppingItems={shoppingItems}
         isOnline={isOnline}
         onGoToPlans={() => onChangeSubTab?.('plans')}
+      />
+    );
+  }
+
+  // Dedicated Shared Reminders sub-tab
+  if (subTab === 'reminders') {
+    return (
+      <ScheduleRemindersPanel
+        uid={uid}
+        homeTimeZone={homeTz}
+        shiftTypes={myShiftTypes}
+        rotaConfig={myRotaConfig}
+        rotaPatterns={myRotaPatterns}
+        dayOverrides={myDayOverrides}
+        manualShifts={myManualShifts}
+        myPartnerShifts={myShifts}
+        privateEvents={myPrivateEvents}
+        sharedEvents={mySharedEvents}
+        partnerSharedEvents={partnerSharedEvents}
+        partnership={partnership}
+        partnerDisplayName={partnerDisplayName}
+        isOnline={isOnline}
+        mode="shared"
+        onInspectDate={onInspectDate}
+        onToast={onToast}
       />
     );
   }
@@ -2099,12 +2125,14 @@ export const TogetherView: React.FC<Props> = ({
             <div className="space-y-0.5">
               <p className="text-sm font-semibold text-[#0F172A] dark:text-[#F1F4F8] flex items-center gap-2">
                 <Clock className="w-4 h-4 text-slate-500 dark:text-slate-400" />
-                <span>My availability, travel &amp; night-shift sleep</span>
+                <span>Availability &amp; buffers</span>
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                 {myBuffers.travelBeforeMinutes}m before · {myBuffers.travelAfterMinutes}m after ·{' '}
-                {formatMinutesAsHours(myBuffers.nightShiftSleepMinutes)} sleep after nights ·{' '}
-                {homeTz}
+                {myBuffers.nightShiftSleepMinutes > 0
+                  ? `${formatMinutesAsHours(myBuffers.nightShiftSleepMinutes)} sleep after night shifts`
+                  : 'Sleep after night shifts: off'}{' '}
+                · {homeTz}
               </p>
             </div>
 
@@ -2114,7 +2142,7 @@ export const TogetherView: React.FC<Props> = ({
               className="tap-press min-h-[40px] px-3.5 rounded-xl bg-slate-900/[0.05] dark:bg-white/[0.06] text-xs font-medium text-[#0F172A] dark:text-[#F1F4F8] inline-flex items-center gap-1.5 cursor-pointer"
             >
               <SlidersHorizontal className="w-3.5 h-3.5" />
-              <span>{showBufferEditor ? 'Close' : 'Adjust buffers'}</span>
+              <span>{showBufferEditor ? 'Close' : 'Edit'}</span>
             </button>
           </div>
 
@@ -2171,10 +2199,10 @@ export const TogetherView: React.FC<Props> = ({
                     htmlFor="buf-sleep"
                     className="flex items-center gap-1 text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
                   >
-                    <span>Sleep after night shifts (hours)</span>
+                    <span>Sleep time after night shifts (optional, hours)</span>
                     <InfoTip
-                      label="About post-night sleep buffer"
-                      text="Automatically blocks daytime recovery hours after any night shift so your partner isn't shown you as free while sleeping."
+                      label="About sleep time after night shifts"
+                      text="Used only in Together to work out when you and your partner are both awake and free. Set to 0 to turn off."
                     />
                   </label>
                   <input

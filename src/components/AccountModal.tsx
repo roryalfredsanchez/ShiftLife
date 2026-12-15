@@ -7,7 +7,6 @@ import {
   LogOut,
   RotateCcw,
   ShieldCheck,
-  Sparkles,
   Trash2,
   Users,
   X,
@@ -211,7 +210,7 @@ export const AccountModal: React.FC<Props> = ({
             }`}
           >
             <Info className="w-3.5 h-3.5" />
-            <span>App info</span>
+            <span>Privacy &amp; info</span>
           </button>
         </div>
 
@@ -406,8 +405,9 @@ export const AccountModal: React.FC<Props> = ({
                     Permanently delete your ShiftLife account?
                   </p>
                   <p className="text-xs text-rose-900/80 dark:text-rose-300/80 leading-relaxed">
-                    Unlinks any partner and permanently deletes all shifts, leave, trips, private
-                    records, and hidden v1 money data. Type <strong>DELETE</strong> to confirm.
+                    Unlinks any partner and permanently deletes all shifts, leave, trips, tasks,
+                    reminders, and any archived earlier records. Type <strong>DELETE</strong> to
+                    confirm.
                   </p>
                   <input
                     value={deleteConfirmText}
@@ -454,11 +454,11 @@ export const AccountModal: React.FC<Props> = ({
                   ShiftLife
                 </p>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Rota, Time Off &amp; Together planner
+                  Shifts, Time Off &amp; Together
                 </p>
               </div>
               <span className="rounded-xl bg-amber-500/15 px-3 py-1.5 text-xs font-bold tabular-nums text-amber-700 dark:text-amber-300">
-                Version {APP_VERSION}
+                v{APP_VERSION}
               </span>
             </div>
 
@@ -466,18 +466,18 @@ export const AccountModal: React.FC<Props> = ({
 
             <div className="space-y-3 pt-1">
               <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-                Privacy &amp; sharing
+                Privacy &amp; your data
               </h3>
 
               <div className="rounded-2xl border border-slate-200/80 dark:border-white/[0.07] bg-slate-50/70 dark:bg-[#0B0F1A]/80 p-3.5 space-y-1.5">
                 <div className="flex items-center gap-2 text-xs font-semibold text-slate-900 dark:text-white">
                   <Lock className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                  <span>Private by default</span>
+                  <span>Private to your account</span>
                 </div>
                 <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                  Your shifts, overtime hours, sleep, wellbeing, tasks, habits, goals, leave
-                  balance, and private trips belong only to your account. Nobody else can read or
-                  change them.
+                  Your shifts, overtime hours, leave allowance and requests, private tasks, private
+                  reminders, private trips, and learned roster codes belong only to your account.
+                  Nobody else can read or edit them.
                 </p>
               </div>
 
@@ -485,36 +485,37 @@ export const AccountModal: React.FC<Props> = ({
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-xs font-semibold text-slate-900 dark:text-white">
                     <Users className="w-3.5 h-3.5 text-teal-500 shrink-0" />
-                    <span>Shared with your linked partner</span>
+                    <span>Shared only when you link a partner</span>
                   </div>
                   <SharedBadge />
                 </div>
                 <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                  When linked, your partner sees only what you choose to share: shift availability,
-                  the live grocery list, shared plans, ideas, home board, and any trip or leave
-                  dates you explicitly mark as shared. Unlinking revokes access immediately.
+                  When linked, your partner sees only your shift availability, optional sleep time
+                  after night shifts, shared groceries, shared reminders, shared plans, and any
+                  trip or leave dates you mark as shared. Unlinking revokes access immediately.
                 </p>
               </div>
 
-              <div className="rounded-2xl border border-slate-200/80 dark:border-white/[0.07] bg-slate-50/70 dark:bg-[#0B0F1A]/80 p-3.5 space-y-1.5">
+              <div className="rounded-2xl border border-teal-500/25 bg-teal-500/[0.06] dark:bg-teal-500/[0.08] p-3.5 space-y-1.5">
                 <div className="flex items-center gap-2 text-xs font-semibold text-slate-900 dark:text-white">
-                  <Sparkles className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                  <span>Optional AI day-off assistant</span>
+                  <ShieldCheck className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
+                  <span>What the developer can view: Nothing</span>
                 </div>
                 <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                  Off until you enable it in You → Insights. It uses only your schedule and what
-                  your partner already shares, and never changes anything without your confirmation.
+                  There is no admin dashboard, no analytics or ad tracking, and no developer access
+                  to your personal schedule or records. Uploaded roster photos are read in memory
+                  and discarded immediately—never saved. Per-user database rules protect every
+                  record, and you can export or delete everything anytime.
                 </p>
               </div>
 
               <div className="rounded-2xl border border-slate-200/80 dark:border-white/[0.07] bg-slate-50/70 dark:bg-[#0B0F1A]/80 p-3.5 space-y-1">
                 <p className="text-xs font-semibold text-slate-900 dark:text-white">
-                  Money data from v1
+                  Archived earlier data
                 </p>
                 <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                  My Money has been replaced by Time Off in v2.0. Any earlier money records stay
-                  privately stored in your account (not deleted) and remain included in JSON export
-                  and account deletion.
+                  Any records from hidden older sections stay privately stored in your account (not
+                  deleted) and remain included in Export and Delete account.
                 </p>
               </div>
             </div>

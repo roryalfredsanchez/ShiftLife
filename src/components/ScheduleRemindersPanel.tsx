@@ -49,6 +49,7 @@ interface Props {
   partnership: Partnership | null;
   partnerDisplayName: string | null;
   isOnline: boolean;
+  mode?: 'all' | 'private' | 'shared';
   onInspectDate?: (dateIso: string) => void;
   onToast?: (message: string) => void;
 }
@@ -103,6 +104,7 @@ export const ScheduleRemindersPanel: React.FC<Props> = ({
   partnership,
   partnerDisplayName,
   isOnline,
+  mode = 'all',
   onInspectDate,
   onToast,
 }) => {
@@ -115,7 +117,7 @@ export const ScheduleRemindersPanel: React.FC<Props> = ({
   const [date, setDate] = useState(todayIso);
   const [time, setTime] = useState('09:00');
   const [selectedShiftLink, setSelectedShiftLink] = useState('');
-  const [shareWithPartner, setShareWithPartner] = useState(false);
+  const [shareWithPartner, setShareWithPartner] = useState(mode === 'shared');
   const [saving, setSaving] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
 
@@ -162,7 +164,7 @@ export const ScheduleRemindersPanel: React.FC<Props> = ({
     return options;
   }, [date, rotaConfig, shiftTypes, dayOverrides, manualShifts, rotaPatterns, myPartnerShifts, tz]);
 
-  // Unified reminders list (private + shared + partner's shared reminders)
+  // Filtered reminders list based on mode ('private' in Schedule, 'shared' in Together, or 'all')
   const mergedReminders = useMemo(() => {
     type ReminderItem = (PrivateEvent | SharedEvent) & {
       isShared: boolean;
@@ -170,20 +172,24 @@ export const ScheduleRemindersPanel: React.FC<Props> = ({
     };
     const items: ReminderItem[] = [];
 
-    for (const ev of privateEvents) {
-      if (ev.kind === 'reminder') {
-        items.push({ ...ev, isShared: false, isPartnerOwned: false });
-      }
-    }
-    for (const ev of sharedEvents) {
-      if (ev.kind === 'reminder') {
-        items.push({ ...ev, isShared: true, isPartnerOwned: false });
-      }
-    }
-    if (partnership) {
-      for (const ev of partnerSharedEvents) {
+    if (mode !== 'shared') {
+      for (const ev of privateEvents) {
         if (ev.kind === 'reminder') {
-          items.push({ ...ev, isShared: true, isPartnerOwned: true });
+          items.push({ ...ev, isShared: false, isPartnerOwned: false });
+        }
+      }
+    }
+    if (mode !== 'private') {
+      for (const ev of sharedEvents) {
+        if (ev.kind === 'reminder') {
+          items.push({ ...ev, isShared: true, isPartnerOwned: false });
+        }
+      }
+      if (partnership) {
+        for (const ev of partnerSharedEvents) {
+          if (ev.kind === 'reminder') {
+            items.push({ ...ev, isShared: true, isPartnerOwned: true });
+          }
         }
       }
     }
@@ -194,11 +200,14 @@ export const ScheduleRemindersPanel: React.FC<Props> = ({
       }
       return (a.startAt || '').localeCompare(b.startAt || '');
     });
-  }, [privateEvents, sharedEvents, partnerSharedEvents, partnership]);
+  }, [privateEvents, sharedEvents, partnerSharedEvents, partnership, mode]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isOnline || !title.trim() || !date) return;
+    if (mode === 'shared' && !partnership) return;
+    const isSharedTarget =
+      mode === 'shared' ? true : mode === 'private' ? false : Boolean(partnership && shareWithPartner);
     setSaving(true);
     try {
       const matchedShift = shiftOptionsForDate.find((opt) => opt.label === selectedShiftLink);
@@ -209,18 +218,18 @@ export const ScheduleRemindersPanel: React.FC<Props> = ({
         endAt: '',
         location: '',
         note: '',
-        isShared: Boolean(partnership && shareWithPartner),
+        isShared: isSharedTarget,
         linkedShiftDate: matchedShift ? matchedShift.date : '',
         linkedShiftLabel: matchedShift ? matchedShift.label : '',
       });
       setTitle('');
       setSelectedShiftLink('');
-      setShareWithPartner(false);
+      setShareWithPartner(mode === 'shared');
       setShowForm(false);
       onToast?.(
-        partnership && shareWithPartner
+        isSharedTarget
           ? `Shared reminder added with ${partnerFirstName}.`
-          : 'Reminder added.'
+          : 'Private reminder added.'
       );
     } catch {
       onToast?.('Could not save reminder.');
@@ -264,25 +273,46 @@ export const ScheduleRemindersPanel: React.FC<Props> = ({
     }
   };
 
+  const headingText =
+    mode === 'private'
+      ? 'Private reminders'
+      : mode === 'shared'
+        ? 'Shared reminders'
+        : 'Reminders';
+  const openCount = mergedReminders.filter((r) => !r.completed).length;
+
   return (
     <section className="rounded-3xl border border-slate-200/80 dark:border-white/[0.08] bg-white/95 dark:bg-[#0F1A2E]/95 p-5 sm:p-6 shadow-sm space-y-4">
       <div className="flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2 min-w-0">
-          <Bell className="w-4 h-4 text-amber-500 shrink-0" />
-          <h2 className="font-display text-base sm:text-lg font-semibold text-slate-900 dark:text-white truncate">
-            Reminders
-          </h2>
-          {mergedReminders.filter((r) => !r.completed).length > 0 && (
-            <span className="rounded-lg bg-slate-100 dark:bg-white/[0.08] px-2 py-0.5 text-xs font-semibold tabular-nums text-slate-700 dark:text-slate-200">
-              {mergedReminders.filter((r) => !r.completed).length}
-            </span>
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <Bell className={`w-4 h-4 shrink-0 ${mode === 'shared' ? 'text-teal-500' : 'text-amber-500'}`} />
+            <h2 className="font-display text-base sm:text-lg font-semibold text-slate-900 dark:text-white truncate">
+              {headingText}
+            </h2>
+            {openCount > 0 && (
+              <span className="text-xs font-semibold tabular-nums text-slate-500 dark:text-slate-400">
+                · {openCount}
+              </span>
+            )}
+          </div>
+          {mode === 'private' && (
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 inline-flex items-center gap-1">
+              <Lock className="w-3 h-3 shrink-0" />
+              <span>Private unless you share one</span>
+            </p>
+          )}
+          {mode === 'shared' && partnership && (
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+              Visible to you and {partnerFirstName}
+            </p>
           )}
         </div>
         <button
           type="button"
-          disabled={!isOnline}
+          disabled={!isOnline || (mode === 'shared' && !partnership)}
           onClick={() => setShowForm((v) => !v)}
-          className="tap-press min-h-[40px] px-3.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+          className="tap-press min-h-[40px] px-3.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 shrink-0"
         >
           <Plus className="w-4 h-4" />
           <span>{showForm ? 'Close' : 'Add reminder'}</span>
@@ -352,7 +382,7 @@ export const ScheduleRemindersPanel: React.FC<Props> = ({
             )}
           </div>
 
-          {partnership && (
+          {mode === 'all' && partnership && (
             <label className="flex min-h-[36px] items-center gap-2.5 text-xs text-slate-700 dark:text-slate-200 cursor-pointer">
               <input
                 type="checkbox"
@@ -378,7 +408,11 @@ export const ScheduleRemindersPanel: React.FC<Props> = ({
 
       {mergedReminders.length === 0 ? (
         <p className="text-sm text-slate-500 dark:text-slate-400 py-1">
-          No reminders yet. Add one above and optionally link it to a shift.
+          {mode === 'shared'
+            ? partnership
+              ? `No shared reminders with ${partnerFirstName} yet.`
+              : 'Link with a partner in Plans to share reminders.'
+            : 'No reminders yet.'}
         </p>
       ) : (
         <div className="divide-y divide-slate-200/70 dark:divide-white/[0.06]">

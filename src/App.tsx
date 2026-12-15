@@ -13,9 +13,8 @@ import {
   Home,
   Moon,
   Plane,
-  Settings,
   Sun,
-  User as UserIcon,
+  UserCircle2,
   Users,
 } from 'lucide-react';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
@@ -24,14 +23,10 @@ import type {
   CombinedCalendarViewStyle,
   CoupleIdea,
   DayOverride,
-  ExercisePlan,
-  Goal,
-  Habit,
   HomeTileConfig,
   HouseholdNote,
   LeaveAllowanceConfig,
   LeaveRequest,
-  LifeProject,
   LifeTask,
   ManualShift,
   NavSection,
@@ -51,14 +46,11 @@ import type {
   SharedTrip,
   ShiftType,
   ShoppingItem,
-  SleepLog,
   ThemePreference,
   TimeOffSubTab,
   TogetherSubTab,
   Trip,
   UserAccount,
-  WellbeingCheckin,
-  YouSubTab,
 } from './types';
 import { SignInScreen } from './components/SignInScreen';
 import { DashboardView } from './components/DashboardView';
@@ -67,15 +59,13 @@ import { HoursAndLeaveView } from './components/HoursAndLeaveView';
 import { ShiftSetupView } from './components/ShiftSetupView';
 import { TimeOffView } from './components/TimeOffView';
 import { TogetherView } from './components/TogetherView';
-import { WellbeingView } from './components/WellbeingView';
-import { LifeView } from './components/LifeView';
-import { InsightsView } from './components/InsightsView';
 import { AccountModal } from './components/AccountModal';
 import { QuickAddIrregularModal } from './components/QuickAddIrregularModal';
 import { RepeatingPatternModal } from './components/RepeatingPatternModal';
 import { RosterImportModal } from './components/RosterImportModal';
 import { ImportedFilesPanel } from './components/ImportedFilesPanel';
 import { ScheduleRemindersPanel } from './components/ScheduleRemindersPanel';
+import { ScheduleTasksPanel } from './components/ScheduleTasksPanel';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import {
@@ -83,7 +73,7 @@ import {
   loadOfflineRotaSnapshot,
   saveOfflineRotaSnapshot,
 } from './utils/offlineRotaCache';
-import { DEFAULT_TIME_ZONE, indexOverrides } from './utils/rotaEngine';
+import { DEFAULT_TIME_ZONE } from './utils/rotaEngine';
 import {
   decodeHomeLayout,
   DEFAULT_COMBINED_CALENDAR_VIEW_STYLE,
@@ -103,9 +93,8 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: 'dashboard', label: 'Home', icon: Home },
   { id: 'schedule', label: 'Schedule', icon: CalendarDays },
-  { id: 'time_off', label: 'Time Off', icon: Plane },
   { id: 'together', label: 'Together', icon: Users },
-  { id: 'you', label: 'You', icon: UserIcon },
+  { id: 'time_off', label: 'Time Off', icon: Plane },
 ];
 
 function resolveDark(pref: ThemePreference): boolean {
@@ -129,7 +118,6 @@ export default function App() {
   const [scheduleSubTab, setScheduleSubTab] = useState<ScheduleSubTab>('calendar');
   const [timeOffSubTab, setTimeOffSubTab] = useState<TimeOffSubTab>('leave');
   const [togetherSubTab, setTogetherSubTab] = useState<TogetherSubTab>('plans');
-  const [youSubTab, setYouSubTab] = useState<YouSubTab>('wellbeing');
   const [calendarJumpDate, setCalendarJumpDate] = useState<string | null>(null);
   const [showAccountModal, setShowAccountModal] = useState(false);
   const [showPatternBuilder, setShowPatternBuilder] = useState(false);
@@ -204,19 +192,11 @@ export default function App() {
   const [partnerShifts, setPartnerShifts] = useState<PartnerShift[]>([]);
   const [partnerSharedEvents, setPartnerSharedEvents] = useState<SharedEvent[]>([]);
 
-  // V4 Private My Wellbeing state (Tier A — owner-only, NEVER shared with partner)
-  const [sleepLogs, setSleepLogs] = useState<SleepLog[]>([]);
-  const [wellbeingCheckins, setWellbeingCheckins] = useState<WellbeingCheckin[]>([]);
-  const [exercisePlans, setExercisePlans] = useState<ExercisePlan[]>([]);
-
-  // Private Time Off (v2.0) & My Life state (Tier A — owner-only by default; Money data preserved in Firestore but hidden)
+  // Private Time Off & Tasks state (owner-only; hidden earlier collections remain preserved in Firestore)
   const [leaveRequests, setLeaveRequests] = useState<LeaveRequest[]>([]);
   const [trips, setTrips] = useState<Trip[]>([]);
   const [lifeTasks, setLifeTasks] = useState<LifeTask[]>([]);
-  const [habits, setHabits] = useState<Habit[]>([]);
-  const [goals, setGoals] = useState<Goal[]>([]);
   const [privateShoppingItems, setPrivateShoppingItems] = useState<PrivateShoppingItem[]>([]);
-  const [projects, setProjects] = useState<LifeProject[]>([]);
 
   // Collaborative Opt-In Shared Hub state (scoped strictly to active partnership)
   const [shoppingItems, setShoppingItems] = useState<ShoppingItem[]>([]);
@@ -253,16 +233,10 @@ export default function App() {
     setPartnerManualShifts([]);
     setPartnerShifts([]);
     setPartnerSharedEvents([]);
-    setSleepLogs([]);
-    setWellbeingCheckins([]);
-    setExercisePlans([]);
     setLeaveRequests([]);
     setTrips([]);
     setLifeTasks([]);
-    setHabits([]);
-    setGoals([]);
     setPrivateShoppingItems([]);
-    setProjects([]);
     setShoppingItems([]);
     setCoupleIdeas([]);
     setHouseholdNotes([]);
@@ -563,7 +537,7 @@ export default function App() {
       )
     );
 
-    // V5 Strictly Private My Life subscriptions
+    // Private tasks (used in Schedule -> Tasks) & private shopping fallback
     unsubs.push(
       onSnapshot(
         query(collection(db, `users/${uid}/lifeTasks`), where('ownerId', '==', uid), limit(300)),
@@ -571,26 +545,6 @@ export default function App() {
           setLifeTasks(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as LifeTask));
         },
         (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/lifeTasks`)
-      )
-    );
-
-    unsubs.push(
-      onSnapshot(
-        query(collection(db, `users/${uid}/habits`), where('ownerId', '==', uid), limit(100)),
-        (snap) => {
-          setHabits(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Habit));
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/habits`)
-      )
-    );
-
-    unsubs.push(
-      onSnapshot(
-        query(collection(db, `users/${uid}/goals`), where('ownerId', '==', uid), limit(100)),
-        (snap) => {
-          setGoals(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Goal));
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/goals`)
       )
     );
 
@@ -612,16 +566,6 @@ export default function App() {
 
     unsubs.push(
       onSnapshot(
-        query(collection(db, `users/${uid}/projects`), where('ownerId', '==', uid), limit(100)),
-        (snap) => {
-          setProjects(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as LifeProject));
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/projects`)
-      )
-    );
-
-    unsubs.push(
-      onSnapshot(
         query(collection(db, 'partnerInvites'), where('inviterUid', '==', uid), limit(20)),
         (snap) => {
           setMyInvites(snap.docs.map((d) => d.data() as PartnerInvite));
@@ -637,46 +581,6 @@ export default function App() {
           setAcceptedInvites(snap.docs.map((d) => d.data() as PartnerInvite));
         },
         (err) => handleFirestoreError(err, OperationType.LIST, 'partnerInvites')
-      )
-    );
-
-    unsubs.push(
-      onSnapshot(
-        query(collection(db, `users/${uid}/sleepLogs`), where('ownerId', '==', uid), limit(180)),
-        (snap) => {
-          setSleepLogs(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as SleepLog));
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/sleepLogs`)
-      )
-    );
-
-    unsubs.push(
-      onSnapshot(
-        query(
-          collection(db, `users/${uid}/wellbeingCheckins`),
-          where('ownerId', '==', uid),
-          limit(180)
-        ),
-        (snap) => {
-          setWellbeingCheckins(
-            snap.docs.map((d) => ({ id: d.id, ...d.data() }) as WellbeingCheckin)
-          );
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/wellbeingCheckins`)
-      )
-    );
-
-    unsubs.push(
-      onSnapshot(
-        query(
-          collection(db, `users/${uid}/exercisePlans`),
-          where('ownerId', '==', uid),
-          limit(180)
-        ),
-        (snap) => {
-          setExercisePlans(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as ExercisePlan));
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/exercisePlans`)
       )
     );
 
@@ -927,7 +831,6 @@ export default function App() {
     };
   }, [authReady, uid, activePairId]);
 
-  const overridesByDate = useMemo(() => indexOverrides(dayOverrides), [dayOverrides]);
   const homeTimeZone =
     myAvailability?.homeTimeZone ||
     rotaConfig?.timeZone ||
@@ -936,14 +839,24 @@ export default function App() {
 
   const navigateTo = (nextSection: NavSection, nextSubTab?: string) => {
     setSection(nextSection);
-    if (nextSection === 'schedule' && (nextSubTab === 'calendar' || nextSubTab === 'hours' || nextSubTab === 'setup')) {
+    if (
+      nextSection === 'schedule' &&
+      (nextSubTab === 'calendar' ||
+        nextSubTab === 'tasks' ||
+        nextSubTab === 'hours' ||
+        nextSubTab === 'setup')
+    ) {
       setScheduleSubTab(nextSubTab);
-    } else if (nextSection === 'time_off' && (nextSubTab === 'leave' || nextSubTab === 'suggestions' || nextSubTab === 'trips')) {
+    } else if (
+      nextSection === 'time_off' &&
+      (nextSubTab === 'leave' || nextSubTab === 'suggestions' || nextSubTab === 'trips')
+    ) {
       setTimeOffSubTab(nextSubTab);
-    } else if (nextSection === 'together' && (nextSubTab === 'plans' || nextSubTab === 'groceries')) {
+    } else if (
+      nextSection === 'together' &&
+      (nextSubTab === 'plans' || nextSubTab === 'groceries' || nextSubTab === 'reminders')
+    ) {
       setTogetherSubTab(nextSubTab);
-    } else if (nextSection === 'you' && (nextSubTab === 'wellbeing' || nextSubTab === 'life' || nextSubTab === 'insights')) {
-      setYouSubTab(nextSubTab);
     }
   };
 
@@ -1139,7 +1052,7 @@ export default function App() {
             </span>
           </button>
 
-          {/* Center: 5 Primary Tabs (Desktop) */}
+          {/* Center: 4 Primary Tabs (Desktop) */}
           <nav aria-label="Primary sections" className="hidden lg:flex items-center gap-1">
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
@@ -1162,7 +1075,7 @@ export default function App() {
             })}
           </nav>
 
-          {/* Right: Theme + Settings */}
+          {/* Right: Theme + Profile (Settings & Privacy/App info on Home) */}
           <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
@@ -1176,14 +1089,15 @@ export default function App() {
                 <Moon className="w-[19px] h-[19px]" strokeWidth={1.75} />
               )}
             </button>
-            {account && (
+            {section === 'dashboard' && account && (
               <button
                 type="button"
                 onClick={() => setShowAccountModal(true)}
-                aria-label="Settings and app info"
-                className="tap-press min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-900/[0.05] dark:hover:bg-white/[0.06] cursor-pointer"
+                aria-label="Profile, settings and privacy info"
+                title="Settings & privacy info"
+                className="tap-press min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-700 dark:text-slate-200 hover:bg-slate-900/[0.05] dark:hover:bg-white/[0.06] cursor-pointer"
               >
-                <Settings className="w-[19px] h-[19px]" strokeWidth={1.75} />
+                <UserCircle2 className="w-[22px] h-[22px]" strokeWidth={1.75} />
               </button>
             )}
           </div>
@@ -1229,8 +1143,6 @@ export default function App() {
             leaveRequests={leaveRequests}
             trips={trips}
             sharedTrips={sharedTrips}
-            sleepLogs={sleepLogs}
-            lifeTasks={lifeTasks}
             shoppingItems={shoppingItems}
             privateShoppingItems={privateShoppingItems}
             partnership={partnership}
@@ -1258,17 +1170,30 @@ export default function App() {
           />
         )}
 
-        {/* TAB 2: SCHEDULE (Calendar · Hours · Setup) */}
+        {/* TAB 2: SCHEDULE (Calendar · Tasks · Hours · Setup) */}
         {section === 'schedule' && (
           <div className="space-y-5">
             <div
               role="tablist"
               aria-label="Schedule sections"
-              className="grid grid-cols-3 p-1 rounded-2xl bg-slate-200/70 dark:bg-[#111B2E] border border-slate-200/80 dark:border-white/[0.06]"
+              className="grid grid-cols-4 p-1 rounded-2xl bg-slate-200/70 dark:bg-[#111B2E] border border-slate-200/80 dark:border-white/[0.06]"
             >
               {(
                 [
                   { id: 'calendar', label: 'Calendar' },
+                  {
+                    id: 'tasks',
+                    label: `Tasks${
+                      lifeTasks.filter((t) => !t.completed).length +
+                        privateEvents.filter((e) => !e.completed).length >
+                      0
+                        ? ` (${
+                            lifeTasks.filter((t) => !t.completed).length +
+                            privateEvents.filter((e) => !e.completed).length
+                          })`
+                        : ''
+                    }`,
+                  },
                   { id: 'hours', label: 'Hours' },
                   { id: 'setup', label: 'Setup' },
                 ] as const
@@ -1323,7 +1248,21 @@ export default function App() {
                   onOpenRosterImport={handleOpenRosterImport}
                 />
 
+                <ImportedFilesPanel
+                  uid={effectiveUid}
+                  myPartnerShifts={shifts}
+                  homeTimeZone={homeTimeZone}
+                  isOnline={isOnline && !offlineFallbackActive}
+                  onOpenRosterImport={handleOpenRosterImport}
+                  onToast={(msg) => setImportToast(msg)}
+                />
+              </div>
+            )}
+
+            {scheduleSubTab === 'tasks' && (
+              <div className="space-y-5">
                 <ScheduleRemindersPanel
+                  mode="private"
                   uid={effectiveUid}
                   homeTimeZone={homeTimeZone}
                   shiftTypes={shiftTypes}
@@ -1342,12 +1281,10 @@ export default function App() {
                   onToast={(msg) => setImportToast(msg)}
                 />
 
-                <ImportedFilesPanel
+                <ScheduleTasksPanel
                   uid={effectiveUid}
-                  myPartnerShifts={shifts}
-                  homeTimeZone={homeTimeZone}
+                  tasks={lifeTasks}
                   isOnline={isOnline && !offlineFallbackActive}
-                  onOpenRosterImport={handleOpenRosterImport}
                   onToast={(msg) => setImportToast(msg)}
                 />
               </div>
@@ -1458,13 +1395,13 @@ export default function App() {
           </div>
         )}
 
-        {/* TAB 4: TOGETHER (Plans · Groceries) */}
+        {/* TAB 3: TOGETHER (Plans · Groceries · Reminders) */}
         {section === 'together' && account && (
           <div className="space-y-5">
             <div
               role="tablist"
               aria-label="Together sections"
-              className="grid grid-cols-2 p-1 rounded-2xl bg-slate-200/70 dark:bg-[#111B2E] border border-slate-200/80 dark:border-white/[0.06]"
+              className="grid grid-cols-3 p-1 rounded-2xl bg-slate-200/70 dark:bg-[#111B2E] border border-slate-200/80 dark:border-white/[0.06]"
             >
               {(
                 [
@@ -1474,6 +1411,19 @@ export default function App() {
                     label: `Groceries${
                       shoppingItems.filter((i) => !i.checked).length > 0
                         ? ` (${shoppingItems.filter((i) => !i.checked).length})`
+                        : ''
+                    }`,
+                  },
+                  {
+                    id: 'reminders',
+                    label: `Reminders${
+                      sharedEvents.filter((e) => !e.completed).length +
+                        partnerSharedEvents.filter((e) => !e.completed).length >
+                      0
+                        ? ` (${
+                            sharedEvents.filter((e) => !e.completed).length +
+                            partnerSharedEvents.filter((e) => !e.completed).length
+                          })`
                         : ''
                     }`,
                   },
@@ -1527,22 +1477,15 @@ export default function App() {
               acceptedInvites={acceptedInvites}
               privateEventsCount={privateEvents.length}
               overtimeLogsCount={overtimeLogs.length}
-              wellbeingLogsCount={
-                sleepLogs.length + wellbeingCheckins.length + exercisePlans.length
-              }
-              privateLifeCount={
-                lifeTasks.length +
-                habits.length +
-                goals.length +
-                privateShoppingItems.length +
-                projects.length
-              }
+              privateLifeCount={lifeTasks.length}
               shoppingItems={shoppingItems}
               coupleIdeas={coupleIdeas}
               householdNotes={householdNotes}
               initialInviteCode={pendingInviteCode}
               onClearInitialInvite={handleClearInitialInvite}
               onOpenRosterImport={handleOpenRosterImport}
+              onInspectDate={handleInspectDate}
+              onToast={(msg) => setImportToast(msg)}
               combinedCalendarViewStyle={combinedCalendarViewStyle}
               onChangeCombinedCalendarViewStyle={handleChangeCombinedCalendarViewStyle}
             />
@@ -1551,130 +1494,18 @@ export default function App() {
 
         {section === 'together' && !account && (
           <div className="rounded-3xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#111726] p-6 text-sm text-slate-600 dark:text-slate-300">
-            Partner linking and live groceries require an internet connection. Your Home screen and
-            Schedule remain available offline.
-          </div>
-        )}
-
-        {/* TAB 5: YOU (Wellbeing · Life · Insights) */}
-        {section === 'you' && (
-          <div className="space-y-5">
-            <div
-              role="tablist"
-              aria-label="You sections"
-              className="grid grid-cols-3 p-1 rounded-2xl bg-slate-200/70 dark:bg-[#111B2E] border border-slate-200/80 dark:border-white/[0.06]"
-            >
-              {(
-                [
-                  { id: 'wellbeing', label: 'Wellbeing' },
-                  { id: 'life', label: 'Life' },
-                  { id: 'insights', label: 'Insights' },
-                ] as const
-              ).map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={youSubTab === tab.id}
-                  onClick={() => setYouSubTab(tab.id)}
-                  className={`min-h-[42px] rounded-xl text-xs sm:text-sm font-semibold transition-colors cursor-pointer ${
-                    youSubTab === tab.id
-                      ? 'bg-white dark:bg-[#1B2942] text-slate-900 dark:text-white shadow-xs'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              ))}
-            </div>
-
-            {youSubTab === 'wellbeing' && (
-              <WellbeingView
-                uid={effectiveUid}
-                homeTimeZone={homeTimeZone}
-                sleepLogs={sleepLogs}
-                wellbeingCheckins={wellbeingCheckins}
-                exercisePlans={exercisePlans}
-                rotaConfig={rotaConfig}
-                rotaPatterns={rotaPatterns}
-                shiftTypes={shiftTypes}
-                dayOverrides={overridesByDate}
-                manualShifts={manualShifts}
-                partnerShifts={shifts}
-                onToast={(msg) => setImportToast(msg)}
-              />
-            )}
-
-            {youSubTab === 'life' && account && (
-              <LifeView
-                uid={effectiveUid}
-                account={account}
-                homeTimeZone={homeTimeZone}
-                tasks={lifeTasks}
-                habits={habits}
-                goals={goals}
-                privateShoppingItems={privateShoppingItems}
-                sharedShoppingItems={shoppingItems}
-                projects={projects}
-                partnership={partnership}
-                partnerDisplayName={partnerDisplayName || 'Partner'}
-                onToast={(msg) => setImportToast(msg)}
-              />
-            )}
-
-            {youSubTab === 'life' && !account && (
-              <div className="rounded-3xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#111726] p-6 text-sm text-slate-600 dark:text-slate-300">
-                Reconnect to sync your tasks, habits, lists, and projects.
-              </div>
-            )}
-
-            {youSubTab === 'insights' && (
-              <InsightsView
-                uid={effectiveUid}
-                isOnline={isOnline && !offlineFallbackActive}
-                aiAssistantEnabled={Boolean(account?.aiAssistantEnabled)}
-                homeTimeZone={homeTimeZone}
-                myAvailability={myAvailability}
-                shiftTypes={shiftTypes}
-                rotaConfig={rotaConfig}
-                rotaPatterns={rotaPatterns}
-                dayOverrides={dayOverrides}
-                manualShifts={manualShifts}
-                myPartnerShifts={shifts}
-                overtimeLogs={overtimeLogs}
-                sleepLogs={sleepLogs}
-                wellbeingCheckins={wellbeingCheckins}
-                exercisePlans={exercisePlans}
-                privateEvents={privateEvents}
-                sharedEvents={sharedEvents}
-                lifeTasks={lifeTasks}
-                habits={habits}
-                goals={goals}
-                projects={projects}
-                partnership={partnership}
-                partnerDisplayName={partnerDisplayName}
-                partnerAvailability={partnerAvailability}
-                partnerShiftTypes={partnerShiftTypes}
-                partnerRotaConfig={partnerRotaConfig}
-                partnerRotaPatterns={partnerRotaPatterns}
-                partnerManualShifts={partnerManualShifts}
-                partnerShifts={partnerShifts}
-                partnerSharedEvents={partnerSharedEvents}
-                coupleIdeas={coupleIdeas}
-                onNavigate={navigateTo}
-                onInspectDate={handleInspectDate}
-              />
-            )}
+            Partner linking, shared groceries, and shared reminders require an internet connection.
+            Your Home screen and Schedule remain available offline.
           </div>
         )}
       </main>
 
-      {/* Mobile 5-Tab Bottom Navigation Bar */}
+      {/* Mobile 4-Tab Bottom Navigation Bar */}
       <nav
         aria-label="Bottom navigation"
         className="lg:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-slate-900/[0.08] dark:border-white/[0.08] bg-[#F3F6FB]/95 dark:bg-[#0A1120]/95 backdrop-blur-md pb-safe"
       >
-        <div className="grid grid-cols-5 h-[58px] max-w-lg mx-auto">
+        <div className="grid grid-cols-4 h-[58px] max-w-lg mx-auto">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = section === item.id;

@@ -109,7 +109,7 @@ interface Props {
   partnerSharedEvents: SharedEvent[];
   coupleIdeas: CoupleIdea[];
   sharedSavingsGoals?: SharedSavingsGoal[];
-  onNavigate: (section: NavSection, subTab?: string) => void;
+  onNavigate: (section: NavSection | 'you', subTab?: string) => void;
   onInspectDate: (dateIso: string) => void;
 }
 

@@ -156,9 +156,11 @@ export const PartnerPrivacyPreview: React.FC<Props> = ({
               </p>
             </div>
             <div>
-              <p className="text-xs text-slate-500 dark:text-slate-400">Sleep after night shifts</p>
+              <p className="text-xs text-slate-500 dark:text-slate-400">Sleep time after night shifts</p>
               <p className="font-medium text-[#0F172A] dark:text-[#F1F4F8]">
-                {formatMinutesAsHours(buffers.nightShiftSleepMinutes)}
+                {buffers.nightShiftSleepMinutes > 0
+                  ? formatMinutesAsHours(buffers.nightShiftSleepMinutes)
+                  : 'Off'}
               </p>
             </div>
           </div>
@@ -294,29 +296,27 @@ export const PartnerPrivacyPreview: React.FC<Props> = ({
             </ul>
           )}
         </div>
-        {/* 5. Collaborative shared shopping list, ideas, home board & opt-in shared money */}
+        {/* 5. Collaborative shared grocery list, ideas & home board */}
         <div className="p-4 rounded-2xl bg-white dark:bg-[#111B2E] border border-slate-900/[0.07] dark:border-white/[0.07] space-y-1.5">
           <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            Opt-in shared items (collaborative while linked)
+            Opt-in shared items (while linked)
           </p>
           <p className="text-sm text-slate-700 dark:text-slate-200 tabular-nums">
-            Only items you explicitly choose to share appear here: {sharedShoppingCount} shared
-            shopping {sharedShoppingCount === 1 ? 'item' : 'items'}, {sharedBillsCount} shared{' '}
-            {sharedBillsCount === 1 ? 'bill' : 'bills'}, {sharedSavingsCount} shared savings{' '}
-            {sharedSavingsCount === 1 ? 'goal' : 'goals'}, plus date ideas and home board notes.
-            Unlinking removes access immediately.
+            Only items you choose to share appear here: {sharedShoppingCount} shared grocery{' '}
+            {sharedShoppingCount === 1 ? 'item' : 'items'}, shared reminders, date ideas, and home
+            board notes. Unlinking stops access immediately.
           </p>
         </div>
       </section>
 
-      {/* ALWAYS HIDDEN FROM PARTNER */}
+      {/* ALWAYS HIDDEN FROM PARTNER & DEVELOPER */}
       <section
-        aria-label="Always hidden from your partner"
+        aria-label="Always hidden from your partner and developer"
         className="pt-6 border-t border-slate-900/[0.07] dark:border-white/[0.07] space-y-4"
       >
         <div className="flex items-center gap-2 text-sm font-semibold text-[#0F172A] dark:text-[#F1F4F8]">
           <Lock className="w-4 h-4 text-slate-500 dark:text-slate-400" />
-          <span>Always hidden from your partner</span>
+          <span>Always hidden from your partner &amp; developer</span>
         </div>
 
         <div className="p-4 rounded-2xl bg-slate-900/[0.03] dark:bg-white/[0.03] border border-slate-900/[0.06] dark:border-white/[0.06]">
@@ -324,29 +324,8 @@ export const PartnerPrivacyPreview: React.FC<Props> = ({
             <li className="flex items-center gap-2">
               <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
               <span>
-                My Money: pay settings, salary, private bills, expenses, budgets &amp; private savings
-                {privateMoneyCount > 0 ? ` (${privateMoneyCount} hidden)` : ''}
-              </span>
-            </li>
-            <li className="flex items-center gap-2">
-              <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-              <span>
-                My Wellbeing: sleep logs, energy, fatigue &amp; exercise plans
-                {wellbeingLogsCount > 0 ? ` (${wellbeingLogsCount} hidden)` : ''}
-              </span>
-            </li>
-            <li className="flex items-center gap-2">
-              <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-              <span>
-                My Life: tasks, habits, goals, private shopping lists &amp; projects
+                Private tasks
                 {privateLifeCount > 0 ? ` (${privateLifeCount} hidden)` : ''}
-              </span>
-            </li>
-            <li className="flex items-center gap-2">
-              <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-              <span>
-                Single-day overrides (sickness/leave)
-                {myDayOverrides.length > 0 ? ` (${myDayOverrides.length} hidden)` : ''}
               </span>
             </li>
             <li className="flex items-center gap-2">
@@ -358,11 +337,14 @@ export const PartnerPrivacyPreview: React.FC<Props> = ({
             </li>
             <li className="flex items-center gap-2">
               <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-              <span>Your account email &amp; pay settings</span>
+              <span>
+                Single-day overrides (sickness/leave)
+                {myDayOverrides.length > 0 ? ` (${myDayOverrides.length} hidden)` : ''}
+              </span>
             </li>
             <li className="flex items-center gap-2">
               <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-              <span>Annual leave allowance, balance &amp; leave year settings</span>
+              <span>Annual leave allowance, balance &amp; requests</span>
             </li>
             <li className="flex items-center gap-2">
               <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
@@ -373,11 +355,15 @@ export const PartnerPrivacyPreview: React.FC<Props> = ({
             </li>
             <li className="flex items-center gap-2">
               <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-              <span>Learned roster codes (and screenshots are never stored)</span>
+              <span>Learned roster codes (uploaded photos are never saved)</span>
             </li>
             <li className="flex items-center gap-2">
               <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-              <span>Insights &amp; optional day-off AI assistant preference</span>
+              <span>Your account email, view preferences &amp; archived records</span>
+            </li>
+            <li className="flex items-center gap-2">
+              <ShieldCheck className="w-3.5 h-3.5 text-teal-500 shrink-0" />
+              <span>Developer access: none — nobody else can view your data</span>
             </li>
           </ul>
         </div>

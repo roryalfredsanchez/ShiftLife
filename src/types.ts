@@ -32,12 +32,11 @@ export type LiveShiftStatus = 'on_shift' | 'on_leave' | 'off';
 export type NavSection =
   | 'dashboard'
   | 'schedule'
-  | 'time_off'
   | 'together'
-  | 'you';
-export type ScheduleSubTab = 'calendar' | 'hours' | 'setup';
+  | 'time_off';
+export type ScheduleSubTab = 'calendar' | 'tasks' | 'hours' | 'setup';
 export type TimeOffSubTab = 'leave' | 'suggestions' | 'trips';
-export type TogetherSubTab = 'plans' | 'groceries';
+export type TogetherSubTab = 'plans' | 'groceries' | 'reminders';
 export type YouSubTab = 'wellbeing' | 'life' | 'insights';
 export type UkBankHolidayRegion = 'england-and-wales' | 'scotland' | 'northern-ireland';
 export type LeaveRequestStatus = 'planned' | 'requested' | 'approved' | 'declined';

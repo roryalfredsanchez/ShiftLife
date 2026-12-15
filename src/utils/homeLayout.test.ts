@@ -44,6 +44,7 @@ describe('homeLayout & compact view preferences', () => {
     const visibleDefaultIds = defaults.filter((t) => t.visible).map((t) => t.id);
     expect(visibleDefaultIds).toEqual([
       'next_shift',
+      'quick_stats',
       'seven_day',
       'days_off',
       'next_together',
@@ -87,7 +88,7 @@ describe('homeLayout & compact view preferences', () => {
 
     // Nudge visible tile down & up
     const nudgedDown = nudgeVisibleTile(base, 'next_shift', 'down');
-    expect(nudgedDown[0].id).toBe('seven_day');
+    expect(nudgedDown[0].id).toBe('quick_stats');
     expect(nudgedDown[1].id).toBe('next_shift');
     // Nudging first tile up is a no-op
     expect(nudgeVisibleTile(base, 'next_shift', 'up')).toEqual(base);

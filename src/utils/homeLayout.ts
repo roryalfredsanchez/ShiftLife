@@ -140,16 +140,25 @@ export const HOME_TILE_REGISTRY: ReadonlyArray<HomeTileMeta> = [
   {
     id: 'next_shift',
     label: 'Next Shift',
-    description: 'Live countdown to your current or upcoming shift',
+    description: 'Countdown to your current or next shift',
     allowedSizes: ['s', 'm', 'l'],
     defaultSize: 'm',
     defaultVisible: true,
     halfWidthOnSmall: false,
   },
   {
+    id: 'quick_stats',
+    label: 'Summary',
+    description: 'This month: hours worked, overtime, days off & time together',
+    allowedSizes: ['s', 'm'],
+    defaultSize: 's',
+    defaultVisible: true,
+    halfWidthOnSmall: false,
+  },
+  {
     id: 'seven_day',
     label: '7-Day View',
-    description: 'Your next 7 days using your chosen compact template',
+    description: 'Next 7 days in your chosen compact layout',
     allowedSizes: ['s', 'm', 'l'],
     defaultSize: 'm',
     defaultVisible: true,
@@ -158,7 +167,7 @@ export const HOME_TILE_REGISTRY: ReadonlyArray<HomeTileMeta> = [
   {
     id: 'days_off',
     label: 'Days Off',
-    description: 'Next rest run and annual leave balance',
+    description: 'Next rest run and leave balance',
     allowedSizes: ['s', 'm', 'l'],
     defaultSize: 's',
     defaultVisible: true,
@@ -176,7 +185,7 @@ export const HOME_TILE_REGISTRY: ReadonlyArray<HomeTileMeta> = [
   {
     id: 'reminders',
     label: 'Reminders',
-    description: 'Upcoming private and shared schedule reminders',
+    description: 'Upcoming private and shared reminders',
     allowedSizes: ['s', 'm', 'l'],
     defaultSize: 's',
     defaultVisible: true,
@@ -185,7 +194,7 @@ export const HOME_TILE_REGISTRY: ReadonlyArray<HomeTileMeta> = [
   {
     id: 'groceries',
     label: 'Grocery List',
-    description: 'Quick check-off for shared or personal shopping items',
+    description: 'Quick check-off for shared or personal groceries',
     allowedSizes: ['s', 'm', 'l'],
     defaultSize: 'm',
     defaultVisible: false,
@@ -199,15 +208,6 @@ export const HOME_TILE_REGISTRY: ReadonlyArray<HomeTileMeta> = [
     defaultSize: 's',
     defaultVisible: false,
     halfWidthOnSmall: true,
-  },
-  {
-    id: 'quick_stats',
-    label: 'Quick Stats',
-    description: 'Leave balance, 7-day sleep average & open tasks',
-    allowedSizes: ['s', 'm'],
-    defaultSize: 's',
-    defaultVisible: false,
-    halfWidthOnSmall: false,
   },
 ];
 
