@@ -50,6 +50,9 @@ import {
   saveDayOverride,
   saveManualShift,
   saveOvertimeLog,
+  saveRosterCode,
+  updateAnnualLeaveOverridesBatch,
+  updateImportedShiftsBatch,
   updateMatchingImportedShiftColors,
   updateMatchingManualShiftColors,
 } from '../services/firestoreService';
@@ -286,6 +289,26 @@ export const ShiftCalendarView: React.FC<Props> = ({
   const manualMap = useMemo(() => indexManualShiftsByDate(manualShifts), [manualShifts]);
   const workingTemplates = useMemo(() => shiftTypes.filter((s) => !s.isOff), [shiftTypes]);
   const [resettingColorId, setResettingColorId] = useState<string | null>(null);
+
+  // --- Inline single / batch editor for Imported Shifts inside Day Sheet ---
+  const [editingImportedId, setEditingImportedId] = useState<string | null>(null);
+  const [impEditTitle, setImpEditTitle] = useState('');
+  const [impEditCode, setImpEditCode] = useState('');
+  const [impEditColor, setImpEditColor] = useState<ShiftColor>('sky');
+  const [impEditScope, setImpEditScope] = useState<'single' | 'batch'>('batch');
+  const [savingImpEdit, setSavingImpEdit] = useState(false);
+  const [impEditError, setImpEditError] = useState<string | null>(null);
+  const [impEditNotice, setImpEditNotice] = useState<string | null>(null);
+
+  // --- Inline single / batch editor for Annual Leave inside Day Sheet ---
+  const [editingLeave, setEditingLeave] = useState(false);
+  const [leaveEditLabel, setLeaveEditLabel] = useState('Annual Leave');
+  const [leaveEditCode, setLeaveEditCode] = useState('AL');
+  const [leaveEditColor, setLeaveEditColor] = useState<ShiftColor>('emerald');
+  const [leaveEditScope, setLeaveEditScope] = useState<'single' | 'batch'>('batch');
+  const [savingLeaveEdit, setSavingLeaveEdit] = useState(false);
+  const [leaveEditError, setLeaveEditError] = useState<string | null>(null);
+  const [leaveEditNotice, setLeaveEditNotice] = useState<string | null>(null);
 
   const myEvents = useMemo(
     () => [...privateEvents, ...sharedEvents],
@@ -643,6 +666,12 @@ export const ShiftCalendarView: React.FC<Props> = ({
       setOvLeaveStatus('approved');
     }
     setSheetTab('manual');
+    setEditingImportedId(null);
+    setImpEditError(null);
+    setImpEditNotice(null);
+    setEditingLeave(false);
+    setLeaveEditError(null);
+    setLeaveEditNotice(null);
   }, [
     selectedDate,
     overridesMap,
@@ -1154,6 +1183,185 @@ export const ShiftCalendarView: React.FC<Props> = ({
       setOvError(err instanceof Error ? err.message : 'Unable to revert override.');
     } finally {
       setSavingOv(false);
+    }
+  };
+
+  const findMatchingImportedShifts = (target: PartnerShift): PartnerShift[] => {
+    const normCode = (target.code || '').trim().toUpperCase();
+    const normTitle = target.title.trim().toLowerCase();
+    return myPartnerShifts.filter((ps) => {
+      if (ps.id === target.id) return true;
+      const psCode = (ps.code || '').trim().toUpperCase();
+      if (normCode && psCode && psCode === normCode) return true;
+      if (!normCode && !psCode && ps.title.trim().toLowerCase() === normTitle) return true;
+      if (ps.title.trim().toLowerCase() === normTitle) return true;
+      return false;
+    });
+  };
+
+  const startEditImportedShift = (ps: PartnerShift) => {
+    const resolved = resolveUnifiedShiftColor({
+      storedColor: ps.color,
+      code: ps.code,
+      title: ps.title,
+      shiftCategory: ps.shiftCategory,
+      isAwayFromHome: ps.isAwayFromHome,
+      shiftTypes,
+      rosterCodes,
+    });
+    const matches = findMatchingImportedShifts(ps);
+    setEditingImportedId(ps.id);
+    setImpEditTitle(ps.title);
+    setImpEditCode(ps.code || '');
+    setImpEditColor(resolved.color);
+    setImpEditScope(matches.length > 1 ? 'batch' : 'single');
+    setImpEditError(null);
+    setImpEditNotice(null);
+  };
+
+  const handleSaveImportedShiftEdit = async (ps: PartnerShift) => {
+    if (!isOnline) return;
+    const cleanTitle = impEditTitle.trim();
+    const cleanCode = impEditCode.trim().toUpperCase().replace(/[^A-Z0-9_/+\-. ]/g, '').slice(0, 24);
+    if (!cleanTitle) {
+      setImpEditError('Enter a displayed name.');
+      return;
+    }
+    setSavingImpEdit(true);
+    setImpEditError(null);
+    setImpEditNotice(null);
+    try {
+      const matches = findMatchingImportedShifts(ps);
+      const targetIds = impEditScope === 'batch' ? matches.map((m) => m.id) : [ps.id];
+      const count = await updateImportedShiftsBatch(uid, targetIds, {
+        title: cleanTitle,
+        code: cleanCode,
+        color: impEditColor,
+      });
+
+      if (impEditScope === 'batch') {
+        const origCode = (ps.code || '').trim().toUpperCase();
+        const origTitle = ps.title.trim().toLowerCase();
+        const matchedRc = rosterCodes.find(
+          (rc) =>
+            (origCode && rc.code.trim().toUpperCase() === origCode) ||
+            rc.label.trim().toLowerCase() === origTitle
+        );
+        const codeToSave = cleanCode || matchedRc?.code || origCode;
+        if (codeToSave) {
+          const sMs = parseUtcOrLocalTimestamp(ps.startAt, timeZone);
+          const eMs = parseUtcOrLocalTimestamp(ps.endAt, timeZone);
+          const fallbackStart = !Number.isNaN(sMs) ? formatUtcInHomeTimeHHMM(sMs, timeZone) : '';
+          const fallbackEnd = !Number.isNaN(eMs) ? formatUtcInHomeTimeHHMM(eMs, timeZone) : '';
+          await saveRosterCode(uid, {
+            id: matchedRc?.id,
+            code: codeToSave,
+            label: cleanTitle,
+            isOff: ps.shiftCategory === 'off',
+            isAwayFromHome: Boolean(ps.isAwayFromHome),
+            startTime: matchedRc?.startTime || fallbackStart,
+            endTime: matchedRc?.endTime || fallbackEnd,
+            shiftCategory: ps.shiftCategory,
+            color: impEditColor,
+            isAnnualLeave: false,
+          });
+        }
+      }
+
+      setEditingImportedId(null);
+      setImpEditNotice(
+        count > 1
+          ? `Updated ${count} matching shifts to ${cleanTitle}.`
+          : `Updated shift to ${cleanTitle}.`
+      );
+    } catch (err) {
+      setImpEditError(formatUserFriendlyError(err, 'Could not update shift.'));
+    } finally {
+      setSavingImpEdit(false);
+    }
+  };
+
+  const findMatchingAnnualLeaveDates = (currentLabel: string): string[] => {
+    const normTarget = (currentLabel || 'Annual Leave').trim().toLowerCase();
+    return dayOverrides
+      .filter((ov) => {
+        if (ov.overrideType !== 'annual_leave') return false;
+        const ovLabel = (ov.customLabel || 'Annual Leave').trim().toLowerCase();
+        return ovLabel === normTarget;
+      })
+      .map((ov) => ov.date);
+  };
+
+  const findMatchingAnnualLeaveCode = (currentLabel: string): RosterCode | undefined => {
+    const normTarget = (currentLabel || 'Annual Leave').trim().toUpperCase();
+    return (
+      rosterCodes.find(
+        (rc) =>
+          rc.label.trim().toUpperCase() === normTarget || rc.code.trim().toUpperCase() === normTarget
+      ) ||
+      rosterCodes.find((rc) => rc.isAnnualLeave) ||
+      rosterCodes.find((rc) => rc.code.trim().toUpperCase() === 'AL')
+    );
+  };
+
+  const startEditAnnualLeave = () => {
+    if (!selectedDay || !selectedDate) return;
+    const currentLabel = selectedDay.label || 'Annual Leave';
+    const matchedRc = findMatchingAnnualLeaveCode(currentLabel);
+    const matchingDates = findMatchingAnnualLeaveDates(currentLabel);
+    setLeaveEditLabel(currentLabel);
+    setLeaveEditCode(matchedRc?.code || 'AL');
+    setLeaveEditColor(resolveAnnualLeaveColor(rosterCodes, shiftTypes, currentLabel));
+    setLeaveEditScope(matchingDates.length > 1 ? 'batch' : 'single');
+    setLeaveEditError(null);
+    setLeaveEditNotice(null);
+    setEditingLeave(true);
+  };
+
+  const handleSaveAnnualLeaveEdit = async () => {
+    if (!selectedDate || !selectedDay || !isOnline) return;
+    const cleanLabel = leaveEditLabel.trim();
+    const cleanCode =
+      leaveEditCode.trim().toUpperCase().replace(/[^A-Z0-9_/+\-. ]/g, '').slice(0, 24) || 'AL';
+    if (!cleanLabel) {
+      setLeaveEditError('Enter a displayed name (e.g. Annual Leave or Holiday).');
+      return;
+    }
+    setSavingLeaveEdit(true);
+    setLeaveEditError(null);
+    setLeaveEditNotice(null);
+    try {
+      const currentLabel = selectedDay.label || 'Annual Leave';
+      const matchedRc = findMatchingAnnualLeaveCode(currentLabel);
+      const matchingDates = findMatchingAnnualLeaveDates(currentLabel);
+      const targetDates =
+        leaveEditScope === 'batch' && matchingDates.length > 0 ? matchingDates : [selectedDate];
+      const count = await updateAnnualLeaveOverridesBatch(uid, targetDates, cleanLabel);
+
+      await saveRosterCode(uid, {
+        id: matchedRc?.id,
+        code: cleanCode,
+        label: leaveEditScope === 'batch' ? cleanLabel : matchedRc?.label || cleanLabel,
+        isOff: true,
+        isAnnualLeave: true,
+        isAwayFromHome: false,
+        startTime: '',
+        endTime: '',
+        shiftCategory: 'off',
+        color: leaveEditColor,
+      });
+
+      setOvCustomLabel(cleanLabel);
+      setEditingLeave(false);
+      setLeaveEditNotice(
+        count > 1
+          ? `Updated ${count} Annual Leave days to "${cleanLabel}" (${cleanCode}, ${getShiftColorStyle(leaveEditColor).label}).`
+          : `Updated this day to "${cleanLabel}" (${getShiftColorStyle(leaveEditColor).label}).`
+      );
+    } catch (err) {
+      setLeaveEditError(formatUserFriendlyError(err, 'Could not update Annual Leave.'));
+    } finally {
+      setSavingLeaveEdit(false);
     }
   };
 
@@ -1903,6 +2111,11 @@ export const ShiftCalendarView: React.FC<Props> = ({
                 <span className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
                   Imported shifts &amp; duties ({(importedByDate[selectedDate] ?? []).length})
                 </span>
+                {impEditNotice && (
+                  <p role="status" className="text-xs font-medium text-teal-600 dark:text-teal-400">
+                    {impEditNotice}
+                  </p>
+                )}
                 {(importedByDate[selectedDate] ?? []).map((ps) => {
                   const sMs = parseUtcOrLocalTimestamp(ps.startAt, timeZone);
                   const eMs = parseUtcOrLocalTimestamp(ps.endAt, timeZone);
@@ -1916,62 +2129,198 @@ export const ShiftCalendarView: React.FC<Props> = ({
                     rosterCodes,
                   });
                   const pStyle = getShiftColorStyle(colorRes.color);
+                  const isEditingThis = editingImportedId === ps.id;
+                  const matchingCount = isEditingThis ? findMatchingImportedShifts(ps).length : 0;
+
                   return (
                     <div
                       key={ps.id}
-                      className={`rounded-2xl border p-3.5 flex items-center justify-between gap-2.5 ${pStyle.cellBg} ${pStyle.cellBorder}`}
+                      className={`rounded-2xl border p-3.5 space-y-3 ${pStyle.cellBg} ${pStyle.cellBorder}`}
                     >
-                      <div className="min-w-0 space-y-1">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className={`w-2 h-2 rounded-full shrink-0 ${pStyle.dot}`} />
-                          <span className={`text-sm font-bold truncate ${pStyle.codeText}`}>
-                            {ps.title}
-                          </span>
-                          <span className="text-xs text-slate-500 dark:text-slate-400">
-                            · {pStyle.label}
-                            {' · '}
-                            {ps.source === 'screenshot' ? 'Screenshot' : ps.source === 'ics' ? '.ics' : 'Duty'}
-                            {ps.isAwayFromHome ? ' · Away from home' : ''}
-                          </span>
-                        </div>
-                        {colorRes.isCustomColor && colorRes.matchedShiftType && (
-                          <div className="flex flex-wrap items-center gap-2 text-[11px]">
-                            <span className="px-2 py-0.5 rounded-md bg-slate-900/10 dark:bg-white/10 font-semibold text-slate-700 dark:text-slate-200">
-                              Imported colour ({pStyle.label})
+                      <div className="flex items-center justify-between gap-2.5">
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className={`w-2 h-2 rounded-full shrink-0 ${pStyle.dot}`} />
+                            <span className={`text-sm font-bold truncate ${pStyle.codeText}`}>
+                              {ps.title}
                             </span>
+                            {ps.code && (
+                              <span className="text-[11px] font-mono-tabular font-semibold px-1.5 py-0.5 rounded-md bg-slate-900/10 dark:bg-white/10 text-slate-700 dark:text-slate-200">
+                                {ps.code}
+                              </span>
+                            )}
+                            <span className="text-xs text-slate-500 dark:text-slate-400">
+                              · {pStyle.label}
+                              {' · '}
+                              {ps.source === 'screenshot' ? 'Screenshot' : ps.source === 'ics' ? '.ics' : 'Duty'}
+                              {ps.isAwayFromHome ? ' · Away from home' : ''}
+                            </span>
+                          </div>
+                          {colorRes.isCustomColor && colorRes.matchedShiftType && !isEditingThis && (
+                            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                              <span className="px-2 py-0.5 rounded-md bg-slate-900/10 dark:bg-white/10 font-semibold text-slate-700 dark:text-slate-200">
+                                Imported colour ({pStyle.label})
+                              </span>
+                              <button
+                                type="button"
+                                disabled={!isOnline || resettingColorId === ps.id}
+                                onClick={() =>
+                                  void handleResetImportedShiftColor(
+                                    ps.id,
+                                    colorRes.matchedShiftType!.color
+                                  )
+                                }
+                                className="text-amber-700 dark:text-amber-300 font-semibold underline underline-offset-2 cursor-pointer disabled:opacity-40"
+                              >
+                                {resettingColorId === ps.id
+                                  ? 'Resetting...'
+                                  : `Reset to ${colorRes.matchedShiftType.name} colour (${getShiftColorStyle(colorRes.matchedShiftType.color).label})`}
+                              </button>
+                            </div>
+                          )}
+                          {!Number.isNaN(sMs) && !Number.isNaN(eMs) && (
+                            <p className="text-xs font-mono-tabular text-slate-600 dark:text-slate-300">
+                              {formatUtcInHomeDateTime(sMs, timeZone)} →{' '}
+                              {formatUtcInHomeDateTime(eMs, timeZone)}
+                            </p>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            disabled={!isOnline}
+                            onClick={() =>
+                              isEditingThis ? setEditingImportedId(null) : startEditImportedShift(ps)
+                            }
+                            aria-label={`Edit ${ps.title}`}
+                            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-slate-500 hover:text-amber-600 dark:hover:text-amber-400 hover:bg-amber-500/10 cursor-pointer disabled:opacity-40"
+                          >
+                            <Pencil className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!isOnline}
+                            onClick={() => void deletePartnerShiftOnly(uid, ps.id)}
+                            aria-label={`Delete ${ps.title}`}
+                            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer disabled:opacity-40"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {isEditingThis && (
+                        <div className="pt-3 border-t border-slate-900/10 dark:border-white/10 space-y-3">
+                          <div className="grid grid-cols-3 gap-2">
+                            <div className="col-span-2">
+                              <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                                Displayed name
+                              </label>
+                              <input
+                                value={impEditTitle}
+                                onChange={(e) => setImpEditTitle(e.target.value)}
+                                maxLength={60}
+                                placeholder="e.g. Early"
+                                className="w-full min-h-[40px] rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#0B0F1A] px-3 text-sm text-slate-900 dark:text-slate-100"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                                Code
+                              </label>
+                              <input
+                                value={impEditCode}
+                                onChange={(e) => setImpEditCode(e.target.value)}
+                                maxLength={16}
+                                placeholder="e.g. E1"
+                                className="w-full min-h-[40px] rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#0B0F1A] px-3 text-sm font-mono-tabular uppercase text-slate-900 dark:text-slate-100"
+                              />
+                            </div>
+                          </div>
+
+                          <div>
+                            <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
+                              Colour
+                            </label>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {SHIFT_COLORS.map((c) => {
+                                const active = impEditColor === c.id;
+                                return (
+                                  <button
+                                    key={c.id}
+                                    type="button"
+                                    onClick={() => setImpEditColor(c.id)}
+                                    aria-label={`Set colour to ${c.label}`}
+                                    title={c.label}
+                                    className={`w-7 h-7 rounded-lg flex items-center justify-center cursor-pointer transition-transform ${c.swatch} ${
+                                      active
+                                        ? 'ring-2 ring-offset-1 ring-slate-900 dark:ring-white ring-offset-white dark:ring-offset-[#111726] scale-105'
+                                        : 'opacity-70 hover:opacity-100'
+                                    }`}
+                                  >
+                                    {active && <Check className="w-3.5 h-3.5 text-white" />}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+
+                          {matchingCount > 1 && (
+                            <div className="grid grid-cols-2 gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setImpEditScope('single')}
+                                className={`min-h-[38px] px-2.5 rounded-xl border text-xs font-semibold cursor-pointer ${
+                                  impEditScope === 'single'
+                                    ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900 border-transparent'
+                                    : 'bg-white/70 dark:bg-[#0B0F1A] border-slate-200 dark:border-white/15 text-slate-700 dark:text-slate-300'
+                                }`}
+                              >
+                                This day only
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setImpEditScope('batch')}
+                                className={`min-h-[38px] px-2.5 rounded-xl border text-xs font-semibold cursor-pointer ${
+                                  impEditScope === 'batch'
+                                    ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900 border-transparent'
+                                    : 'bg-white/70 dark:bg-[#0B0F1A] border-slate-200 dark:border-white/15 text-slate-700 dark:text-slate-300'
+                                }`}
+                              >
+                                All matching ({matchingCount})
+                              </button>
+                            </div>
+                          )}
+
+                          {impEditError && (
+                            <p className="text-xs font-medium text-rose-600 dark:text-rose-400">
+                              {impEditError}
+                            </p>
+                          )}
+
+                          <div className="flex items-center justify-end gap-2">
                             <button
                               type="button"
-                              disabled={!isOnline || resettingColorId === ps.id}
-                              onClick={() =>
-                                void handleResetImportedShiftColor(
-                                  ps.id,
-                                  colorRes.matchedShiftType!.color
-                                )
-                              }
-                              className="text-amber-700 dark:text-amber-300 font-semibold underline underline-offset-2 cursor-pointer disabled:opacity-40"
+                              onClick={() => setEditingImportedId(null)}
+                              className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-white/15 bg-white/80 dark:bg-[#0B0F1A] text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer"
                             >
-                              {resettingColorId === ps.id
-                                ? 'Resetting...'
-                                : `Reset to ${colorRes.matchedShiftType.name} colour (${getShiftColorStyle(colorRes.matchedShiftType.color).label})`}
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!isOnline || savingImpEdit}
+                              onClick={() => void handleSaveImportedShiftEdit(ps)}
+                              className="min-h-[38px] px-4 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer disabled:opacity-40"
+                            >
+                              {savingImpEdit
+                                ? 'Saving...'
+                                : impEditScope === 'batch' && matchingCount > 1
+                                  ? `Save to all ${matchingCount}`
+                                  : 'Save'}
                             </button>
                           </div>
-                        )}
-                        {!Number.isNaN(sMs) && !Number.isNaN(eMs) && (
-                          <p className="text-xs font-mono-tabular text-slate-600 dark:text-slate-300">
-                            {formatUtcInHomeDateTime(sMs, timeZone)} →{' '}
-                            {formatUtcInHomeDateTime(eMs, timeZone)}
-                          </p>
-                        )}
-                      </div>
-                      <button
-                        type="button"
-                        disabled={!isOnline}
-                        onClick={() => void deletePartnerShiftOnly(uid, ps.id)}
-                        aria-label={`Delete ${ps.title}`}
-                        className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer disabled:opacity-40 shrink-0"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -1991,19 +2340,183 @@ export const ShiftCalendarView: React.FC<Props> = ({
                 )}
               </div>
 
+              {leaveEditNotice && (
+                <p role="status" className="text-xs font-medium text-teal-600 dark:text-teal-400">
+                  {leaveEditNotice}
+                </p>
+              )}
+
               {selectedDay.shifts.length === 0 ? (
-                <div className="rounded-2xl border border-slate-200/80 dark:border-white/[0.08] bg-slate-50 dark:bg-[#0B0F1A] px-3.5 py-3 text-xs text-slate-500 dark:text-slate-400">
-                  {selectedDay.isLeave
-                    ? `Marked as ${selectedDay.label}${
-                        selectedDay.overrideType === 'annual_leave' &&
-                        overridesMap[selectedDate]?.leaveStatus === 'requested'
-                          ? ' (Requested — not counted as taken yet)'
-                          : selectedDay.overrideType === 'annual_leave'
-                            ? ' (Approved)'
-                            : ''
-                      }. Add a one-off shift below or revert leave.`
-                    : 'No pattern or manual shifts on this date yet. Add a shift below.'}
-                </div>
+                selectedDay.overrideType === 'annual_leave' ? (
+                  (() => {
+                    const alColor = resolveAnnualLeaveColor(rosterCodes, shiftTypes, selectedDay.label);
+                    const alStyle = getShiftColorStyle(alColor);
+                    const matchingLeaveCount = editingLeave
+                      ? findMatchingAnnualLeaveDates(selectedDay.label || 'Annual Leave').length
+                      : 0;
+                    const matchedLeaveRc = findMatchingAnnualLeaveCode(
+                      selectedDay.label || 'Annual Leave'
+                    );
+                    return (
+                      <div
+                        className={`rounded-2xl border p-3.5 space-y-3 ${alStyle.cellBg} ${alStyle.cellBorder}`}
+                      >
+                        <div className="flex items-center justify-between gap-2.5">
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className={`w-2 h-2 rounded-full shrink-0 ${alStyle.dot}`} />
+                              <span className={`text-sm font-bold truncate ${alStyle.codeText}`}>
+                                {selectedDay.label || 'Annual Leave'}
+                              </span>
+                              <span className="text-[11px] font-mono-tabular font-semibold px-1.5 py-0.5 rounded-md bg-slate-900/10 dark:bg-white/10 text-slate-700 dark:text-slate-200">
+                                {matchedLeaveRc?.code || 'AL'}
+                              </span>
+                              <span className="text-xs text-slate-500 dark:text-slate-400">
+                                · {alStyle.label}
+                                {overridesMap[selectedDate]?.leaveStatus === 'requested'
+                                  ? ' · Requested'
+                                  : ' · Approved'}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                              Tap edit to change the code, displayed name, or colour for this day or all matching leave days.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={!isOnline}
+                            onClick={() =>
+                              editingLeave ? setEditingLeave(false) : startEditAnnualLeave()
+                            }
+                            aria-label="Edit Annual Leave"
+                            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-slate-500 hover:text-amber-600 dark:hover:text-amber-400 hover:bg-amber-500/10 cursor-pointer disabled:opacity-40 shrink-0"
+                          >
+                            <Pencil className="w-4 h-4" />
+                          </button>
+                        </div>
+
+                        {editingLeave && (
+                          <div className="pt-3 border-t border-slate-900/10 dark:border-white/10 space-y-3">
+                            <div className="grid grid-cols-3 gap-2">
+                              <div className="col-span-2">
+                                <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                                  Displayed name
+                                </label>
+                                <input
+                                  value={leaveEditLabel}
+                                  onChange={(e) => setLeaveEditLabel(e.target.value)}
+                                  maxLength={60}
+                                  placeholder="e.g. Annual Leave"
+                                  className="w-full min-h-[40px] rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#0B0F1A] px-3 text-sm text-slate-900 dark:text-slate-100"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                                  Code
+                                </label>
+                                <input
+                                  value={leaveEditCode}
+                                  onChange={(e) => setLeaveEditCode(e.target.value)}
+                                  maxLength={16}
+                                  placeholder="AL"
+                                  className="w-full min-h-[40px] rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#0B0F1A] px-3 text-sm font-mono-tabular uppercase text-slate-900 dark:text-slate-100"
+                                />
+                              </div>
+                            </div>
+
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
+                                Colour
+                              </label>
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                {SHIFT_COLORS.map((c) => {
+                                  const active = leaveEditColor === c.id;
+                                  return (
+                                    <button
+                                      key={c.id}
+                                      type="button"
+                                      onClick={() => setLeaveEditColor(c.id)}
+                                      aria-label={`Set Annual Leave colour to ${c.label}`}
+                                      title={c.label}
+                                      className={`w-7 h-7 rounded-lg flex items-center justify-center cursor-pointer transition-transform ${c.swatch} ${
+                                        active
+                                          ? 'ring-2 ring-offset-1 ring-slate-900 dark:ring-white ring-offset-white dark:ring-offset-[#111726] scale-105'
+                                          : 'opacity-70 hover:opacity-100'
+                                      }`}
+                                    >
+                                      {active && <Check className="w-3.5 h-3.5 text-white" />}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+
+                            {matchingLeaveCount > 1 && (
+                              <div className="grid grid-cols-2 gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setLeaveEditScope('single')}
+                                  className={`min-h-[38px] px-2.5 rounded-xl border text-xs font-semibold cursor-pointer ${
+                                    leaveEditScope === 'single'
+                                      ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900 border-transparent'
+                                      : 'bg-white/70 dark:bg-[#0B0F1A] border-slate-200 dark:border-white/15 text-slate-700 dark:text-slate-300'
+                                  }`}
+                                >
+                                  This day only
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setLeaveEditScope('batch')}
+                                  className={`min-h-[38px] px-2.5 rounded-xl border text-xs font-semibold cursor-pointer ${
+                                    leaveEditScope === 'batch'
+                                      ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900 border-transparent'
+                                      : 'bg-white/70 dark:bg-[#0B0F1A] border-slate-200 dark:border-white/15 text-slate-700 dark:text-slate-300'
+                                  }`}
+                                >
+                                  All matching ({matchingLeaveCount})
+                                </button>
+                              </div>
+                            )}
+
+                            {leaveEditError && (
+                              <p className="text-xs font-medium text-rose-600 dark:text-rose-400">
+                                {leaveEditError}
+                              </p>
+                            )}
+
+                            <div className="flex items-center justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setEditingLeave(false)}
+                                className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-white/15 bg-white/80 dark:bg-[#0B0F1A] text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                disabled={!isOnline || savingLeaveEdit}
+                                onClick={() => void handleSaveAnnualLeaveEdit()}
+                                className="min-h-[38px] px-4 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer disabled:opacity-40"
+                              >
+                                {savingLeaveEdit
+                                  ? 'Saving...'
+                                  : leaveEditScope === 'batch' && matchingLeaveCount > 1
+                                    ? `Save to all ${matchingLeaveCount}`
+                                    : 'Save'}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()
+                ) : (
+                  <div className="rounded-2xl border border-slate-200/80 dark:border-white/[0.08] bg-slate-50 dark:bg-[#0B0F1A] px-3.5 py-3 text-xs text-slate-500 dark:text-slate-400">
+                    {selectedDay.isLeave
+                      ? `Marked as ${selectedDay.label}. Add a one-off shift below or revert leave.`
+                      : 'No pattern or manual shifts on this date yet. Add a shift below.'}
+                  </div>
+                )
               ) : (
                 <div className="space-y-2">
                   {selectedDay.shifts.map((sh) => {

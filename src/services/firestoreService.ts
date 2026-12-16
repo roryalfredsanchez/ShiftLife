@@ -1259,6 +1259,81 @@ export async function updateMatchingImportedShiftColors(
   }
 }
 
+export async function updateImportedShiftsBatch(
+  uid: string,
+  shiftIds: string[],
+  updates: {
+    title?: string;
+    code?: string;
+    color?: ShiftColor;
+  }
+): Promise<number> {
+  const uniqueIds = Array.from(new Set(shiftIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return 0;
+
+  const patch: Record<string, unknown> = {
+    updatedAt: serverTimestamp(),
+  };
+  if (typeof updates.title === 'string') {
+    const cleanTitle = clampStr(sanitizeSimpleLabel(updates.title), 100);
+    if (!cleanTitle) {
+      throw new Error('Enter a displayed name for this shift.');
+    }
+    patch.title = cleanTitle;
+  }
+  if (typeof updates.code === 'string') {
+    patch.code = clampStr(normalizeRosterCode(updates.code), 24);
+  }
+  if (updates.color) {
+    patch.color = updates.color;
+  }
+
+  try {
+    const chunkSize = 400;
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+      const slice = uniqueIds.slice(i, i + chunkSize);
+      const batch = writeBatch(db);
+      for (const id of slice) {
+        batch.update(doc(db, 'users', uid, 'partnerShifts', id), patch);
+      }
+      await batch.commit();
+    }
+    return uniqueIds.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}/partnerShifts/batch_edit`);
+  }
+}
+
+export async function updateAnnualLeaveOverridesBatch(
+  uid: string,
+  dates: string[],
+  customLabel: string
+): Promise<number> {
+  const uniqueDates = Array.from(
+    new Set(dates.filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)))
+  );
+  if (uniqueDates.length === 0) return 0;
+
+  const cleanLabel = clampStr(customLabel.trim(), 60);
+  try {
+    const chunkSize = 400;
+    for (let i = 0; i < uniqueDates.length; i += chunkSize) {
+      const slice = uniqueDates.slice(i, i + chunkSize);
+      const batch = writeBatch(db);
+      for (const dateKey of slice) {
+        batch.update(doc(db, 'users', uid, 'dayOverrides', dateKey), {
+          customLabel: cleanLabel,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+    }
+    return uniqueDates.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}/dayOverrides/batch_leave`);
+  }
+}
+
 export async function updateMatchingManualShiftColors(
   uid: string,
   shiftIds: string[],
