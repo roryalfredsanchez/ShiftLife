@@ -81,6 +81,7 @@ import {
 import { formatSignedMinutes, resolveKnownLeaveDayHours } from '../utils/workAnalytics';
 import {
   getShiftColorStyle,
+  resolveAnnualLeaveColor,
   resolveUnifiedShiftColor,
   SHIFT_COLORS,
 } from '../utils/shiftColors';
@@ -1388,17 +1389,19 @@ export const ShiftCalendarView: React.FC<Props> = ({
                     shiftTypes,
                     rosterCodes,
                   }).color
-                : dayImported.length > 0 && !day.isLeave
-                  ? resolveUnifiedShiftColor({
-                      storedColor: dayImported[0].color,
-                      code: dayImported[0].code,
-                      title: dayImported[0].title,
-                      shiftCategory: dayImported[0].shiftCategory,
-                      isAwayFromHome: dayImported[0].isAwayFromHome,
-                      shiftTypes,
-                      rosterCodes,
-                    }).color
-                  : day.color;
+                : day.isLeave && !day.isSickness
+                  ? resolveAnnualLeaveColor(rosterCodes, shiftTypes, day.label)
+                  : dayImported.length > 0 && !day.isLeave
+                    ? resolveUnifiedShiftColor({
+                        storedColor: dayImported[0].color,
+                        code: dayImported[0].code,
+                        title: dayImported[0].title,
+                        shiftCategory: dayImported[0].shiftCategory,
+                        isAwayFromHome: dayImported[0].isAwayFromHome,
+                        shiftTypes,
+                        rosterCodes,
+                      }).color
+                    : day.color;
             const style = getShiftColorStyle(primaryShiftColor);
             const cellSurfaceClasses = isRequestedLeave
               ? 'bg-amber-500/[0.08] dark:bg-amber-500/[0.11] border-dashed border-amber-500/60 dark:border-amber-400/55'
@@ -1669,7 +1672,7 @@ export const ShiftCalendarView: React.FC<Props> = ({
             );
           })}
           {rosterCodes
-            .filter((rc) => rc.color && !rc.isAnnualLeave)
+            .filter((rc) => rc.color)
             .slice(0, 8)
             .map((rc) => {
               const style = getShiftColorStyle(rc.color!);

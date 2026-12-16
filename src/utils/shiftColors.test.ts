@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { RosterCode, ShiftType } from '../types';
-import { getShiftColorStyle, resolveUnifiedShiftColor, SHIFT_COLORS } from './shiftColors';
+import {
+  getShiftColorStyle,
+  resolveAnnualLeaveColor,
+  resolveUnifiedShiftColor,
+  SHIFT_COLORS,
+} from './shiftColors';
 
 const SHIFT_TYPES: ShiftType[] = [
   {
@@ -105,3 +110,64 @@ describe('resolveUnifiedShiftColor', () => {
     }
   });
 });
+
+describe('resolveAnnualLeaveColor', () => {
+  it('uses the saved colour on a RosterCode flagged as isAnnualLeave (e.g. slate)', () => {
+    const leaveCodes: RosterCode[] = [
+      ...ROSTER_CODES,
+      {
+        id: 'rc_al',
+        ownerId: 'u1',
+        code: 'AL',
+        label: 'Annual Leave',
+        isOff: true,
+        isAnnualLeave: true,
+        isAwayFromHome: false,
+        startTime: '',
+        endTime: '',
+        shiftCategory: 'off',
+        color: 'slate',
+      },
+    ];
+    expect(resolveAnnualLeaveColor(leaveCodes, SHIFT_TYPES, 'Annual Leave')).toBe('slate');
+    expect(resolveAnnualLeaveColor(leaveCodes, SHIFT_TYPES)).toBe('slate');
+  });
+
+  it('prefers an exact label/code match when multiple leave codes exist', () => {
+    const leaveCodes: RosterCode[] = [
+      {
+        id: 'rc_al',
+        ownerId: 'u1',
+        code: 'AL',
+        label: 'Annual Leave',
+        isOff: true,
+        isAnnualLeave: true,
+        isAwayFromHome: false,
+        startTime: '',
+        endTime: '',
+        shiftCategory: 'off',
+        color: 'slate',
+      },
+      {
+        id: 'rc_hol',
+        ownerId: 'u1',
+        code: 'HOL',
+        label: 'Summer Holiday',
+        isOff: true,
+        isAnnualLeave: true,
+        isAwayFromHome: false,
+        startTime: '',
+        endTime: '',
+        shiftCategory: 'off',
+        color: 'teal',
+      },
+    ];
+    expect(resolveAnnualLeaveColor(leaveCodes, SHIFT_TYPES, 'Summer Holiday')).toBe('teal');
+    expect(resolveAnnualLeaveColor(leaveCodes, SHIFT_TYPES, 'Annual Leave')).toBe('slate');
+  });
+
+  it('falls back to emerald when no Annual Leave colour is saved', () => {
+    expect(resolveAnnualLeaveColor(ROSTER_CODES, SHIFT_TYPES, 'Annual Leave')).toBe('emerald');
+  });
+});
+

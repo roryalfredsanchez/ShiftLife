@@ -7,12 +7,27 @@
     color-scheme: light;
   }
 
+  html,
+  body {
+    touch-action: manipulation;
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+  }
+
   .dark {
     color-scheme: dark;
   }
 
   .dark body {
     letter-spacing: 0.005em;
+  }
+
+  @media (max-width: 1024px), (pointer: coarse) {
+    input,
+    textarea,
+    select {
+      font-size: 16px !important;
+    }
   }
 
   .font-display {

@@ -220,23 +220,24 @@ async function compressScreenshotForScan(
 ): Promise<{ base64: string; mimeType: string; finalBytes: number }> {
   const detectedMime = (await sniffFileImageMime(file)) || 'image/jpeg';
   const serverDirectTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/heic', 'image/heif']);
+  const browserDirectTypes = new Set(['image/png', 'image/jpeg', 'image/webp']);
 
-  // Small already-supported images can upload directly unless they need format conversion
-  if (file.size <= 350 * 1024 && serverDirectTypes.has(detectedMime)) {
+  // Small already-standard images can upload directly; always attempt JPEG conversion for HEIC/HEIF
+  if (file.size <= 300 * 1024 && browserDirectTypes.has(detectedMime)) {
     const base64 = await readFileAsBase64(file);
     return { base64, mimeType: detectedMime, finalBytes: file.size };
   }
 
-  const TARGET_OPTIMISED_BYTES = 1.2 * 1024 * 1024;
+  const TARGET_OPTIMISED_BYTES = 650 * 1024;
 
   // Try createImageBitmap first (automatically respects phone EXIF orientation)
   if (typeof createImageBitmap === 'function') {
     let bitmap: ImageBitmap | null = null;
     try {
       bitmap = await createImageBitmap(file);
-      let rendered = renderSourceToJpegBase64(bitmap, bitmap.width, bitmap.height, 1400, 0.8);
+      let rendered = renderSourceToJpegBase64(bitmap, bitmap.width, bitmap.height, 1280, 0.78);
       if (rendered.approxBytes > TARGET_OPTIMISED_BYTES) {
-        rendered = renderSourceToJpegBase64(bitmap, bitmap.width, bitmap.height, 1120, 0.7);
+        rendered = renderSourceToJpegBase64(bitmap, bitmap.width, bitmap.height, 1024, 0.68);
       }
       if (rendered.approxBytes <= MAX_UPLOAD_BYTES) {
         return { base64: rendered.base64, mimeType: 'image/jpeg', finalBytes: rendered.approxBytes };
@@ -259,9 +260,9 @@ async function compressScreenshotForScan(
         image.src = objectUrl;
       });
 
-      let rendered = renderSourceToJpegBase64(img, img.naturalWidth, img.naturalHeight, 1400, 0.8);
+      let rendered = renderSourceToJpegBase64(img, img.naturalWidth, img.naturalHeight, 1280, 0.78);
       if (rendered.approxBytes > TARGET_OPTIMISED_BYTES) {
-        rendered = renderSourceToJpegBase64(img, img.naturalWidth, img.naturalHeight, 1120, 0.7);
+        rendered = renderSourceToJpegBase64(img, img.naturalWidth, img.naturalHeight, 1024, 0.68);
       }
       if (rendered.approxBytes <= MAX_UPLOAD_BYTES) {
         return { base64: rendered.base64, mimeType: 'image/jpeg', finalBytes: rendered.approxBytes };
@@ -917,11 +918,20 @@ export const RosterImportModal: React.FC<Props> = ({
             ? 'billing_credits'
             : data?.errorType === 'daily_limit'
               ? 'daily_limit'
-              : data?.errorType === 'temporary' || res.status === 503 || res.status === 429
+              : data?.errorType === 'temporary' ||
+                  res.status === 502 ||
+                  res.status === 503 ||
+                  res.status === 504 ||
+                  res.status === 429
                 ? 'temporary'
                 : 'other';
         setScanErrorKind(kind);
-        setScanError(data?.error || 'Could not read shifts from that screenshot. Your photo is kept below.');
+        setScanError(
+          data?.error ||
+            (res.status === 504 || res.status === 502
+              ? 'The AI scanner took too long to respond. Your photo is kept below — tap Try again.'
+              : 'Could not read shifts from that screenshot. Your photo is kept below.')
+        );
         return;
       }
 

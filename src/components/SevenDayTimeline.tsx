@@ -84,7 +84,7 @@ function getPrimaryShiftSummary(row: TimelineDayRow): DaySummaryBadge {
       code: 'AL',
       label: row.leaveLabel || 'Annual Leave',
       timeRange: 'Full day',
-      color: 'rose',
+      color: row.leaveColor ?? 'emerald',
       isOff: true,
       isLeave: true,
     };
@@ -568,7 +568,7 @@ export const SevenDayTimeline: React.FC<Props> = ({
                       <div
                         className={`relative w-full rounded-md overflow-hidden ${
                           row.baseDayOffKind === 'leave'
-                            ? 'bg-rose-500/[0.09]'
+                            ? getShiftColorStyle(row.leaveColor ?? 'emerald').cellBg
                             : 'bg-slate-900/[0.04] dark:bg-white/[0.04]'
                         } ${hasPartner ? 'h-3.5' : 'h-4.5'}`}
                       >

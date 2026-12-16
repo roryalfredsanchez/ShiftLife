@@ -493,9 +493,11 @@ export const ShiftSetupView: React.FC<Props> = ({
       const updated = matchingShiftIds.length;
       const colorName = getShiftColorStyle(nextColor).label;
       setCodeColorNotice(
-        updated > 0
-          ? `${rc.label} set to ${colorName} (${updated} imported ${updated === 1 ? 'shift' : 'shifts'} updated).`
-          : `${rc.label} set to ${colorName} for future uploads.`
+        rc.isAnnualLeave
+          ? `${rc.label} set to ${colorName} across your calendar and future uploads.`
+          : updated > 0
+            ? `${rc.label} set to ${colorName} (${updated} imported ${updated === 1 ? 'shift' : 'shifts'} updated).`
+            : `${rc.label} set to ${colorName} for future uploads.`
       );
       window.setTimeout(() => setCodeColorNotice(null), 4000);
     } finally {

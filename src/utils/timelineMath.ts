@@ -20,7 +20,7 @@ import {
   getWallClockPartsInTimeZone,
   resolveWallClockToUtcMs,
 } from './rotaEngine';
-import { resolveUnifiedShiftColor } from './shiftColors';
+import { resolveAnnualLeaveColor, resolveUnifiedShiftColor } from './shiftColors';
 import {
   collectPersonBusyIntervals,
   DEFAULT_AVAILABILITY_BUFFERS,
@@ -75,6 +75,7 @@ export interface TimelineDayRow {
   freeMinutes: number;
   isLeave: boolean;
   leaveLabel: string | null;
+  leaveColor?: ShiftColor;
   hasClashes: boolean;
   hasDstChange: boolean;
   /** 0..100 position of current time on Today's row, otherwise null */
@@ -608,6 +609,11 @@ export function buildSevenDayTimeline(params: {
       freeMinutes,
       isLeave: day.isLeave,
       leaveLabel: day.isLeave ? day.label : null,
+      leaveColor: day.isLeave
+        ? day.isSickness
+          ? 'rose'
+          : resolveAnnualLeaveColor(params.myRosterCodes, params.myShiftTypes, day.label)
+        : undefined,
       hasClashes: day.hasClashes,
       hasDstChange: day.dstDeltaMinutes !== 0 || dst !== 'none',
       nowPct,

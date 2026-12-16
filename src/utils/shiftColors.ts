@@ -272,3 +272,52 @@ export function resolveUnifiedShiftColor(params: {
     source: 'default',
   };
 }
+
+/**
+ * Resolves the user's saved colour for Annual Leave days (which are stored as dayOverrides
+ * with overrideType='annual_leave' rather than partnerShifts). Checks saved RosterCodes
+ * marked isAnnualLeave (preferring an exact label/code match when provided), then ShiftTypes,
+ * falling back to 'emerald' when the user has not chosen a colour.
+ */
+export function resolveAnnualLeaveColor(
+  rosterCodes?: RosterCode[],
+  shiftTypes?: ShiftType[],
+  customLabel?: string
+): ShiftColor {
+  const labelKey = normKey(customLabel);
+  const codes = rosterCodes ?? [];
+
+  if (labelKey) {
+    const exactCodeMatch = codes.find(
+      (rc) =>
+        rc.color &&
+        COLOR_MAP[rc.color] &&
+        (normKey(rc.label) === labelKey || normKey(rc.code) === labelKey)
+    );
+    if (exactCodeMatch?.color) return exactCodeMatch.color;
+  }
+
+  const flaggedLeaveCode = codes.find(
+    (rc) => rc.isAnnualLeave && rc.color && COLOR_MAP[rc.color]
+  );
+  if (flaggedLeaveCode?.color) return flaggedLeaveCode.color;
+
+  const namedLeaveCode = codes.find(
+    (rc) =>
+      rc.color &&
+      COLOR_MAP[rc.color] &&
+      (normKey(rc.code) === 'AL' || /\bANNUAL\s*LEAVE\b|\bHOLIDAY\b/.test(normKey(rc.label)))
+  );
+  if (namedLeaveCode?.color) return namedLeaveCode.color;
+
+  const leaveShiftType = (shiftTypes ?? []).find(
+    (st) =>
+      COLOR_MAP[st.color] &&
+      (normKey(st.code) === 'AL' ||
+        (labelKey && normKey(st.name) === labelKey) ||
+        /\bANNUAL\s*LEAVE\b/.test(normKey(st.name)))
+  );
+  if (leaveShiftType) return leaveShiftType.color;
+
+  return 'emerald';
+}

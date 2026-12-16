@@ -16,6 +16,7 @@ interface Props {
   onPrevRange: () => void;
   onTodayRange: () => void;
   onNextRange: () => void;
+  myLeaveColor?: ShiftColor;
 }
 
 function formatDayHeader(iso: string): {
@@ -57,7 +58,8 @@ interface PersonDaySummary {
 
 function summarizePerson(
   blocks: CombinedLaneBlock[],
-  offKind: 'none' | 'rest' | 'leave' = 'none'
+  offKind: 'none' | 'rest' | 'leave' = 'none',
+  leaveColor: ShiftColor = 'emerald'
 ): PersonDaySummary {
   const primary = blocks[0];
   if (primary) {
@@ -74,7 +76,7 @@ function summarizePerson(
     };
   }
   if (offKind === 'leave') {
-    return { code: 'AL', label: 'AL', timeRange: 'Full day', color: 'rose', isOff: true };
+    return { code: 'AL', label: 'AL', timeRange: 'Full day', color: leaveColor, isOff: true };
   }
   return { code: 'OFF', label: 'Off', timeRange: 'Full day', color: 'emerald', isOff: true };
 }
@@ -206,6 +208,7 @@ export const CombinedTogetherCalendar: React.FC<Props> = ({
   onPrevRange,
   onTodayRange,
   onNextRange,
+  myLeaveColor,
 }) => {
   const [expandedDate, setExpandedDate] = useState<string | null>(null);
   const [stripWeekIdx, setStripWeekIdx] = useState<0 | 1>(0);
@@ -316,7 +319,7 @@ export const CombinedTogetherCalendar: React.FC<Props> = ({
           <div className="divide-y divide-slate-900/[0.05] dark:divide-white/[0.06]">
             {days.slice(0, 14).map((day) => {
               const { weekday, dayNum } = formatDayHeader(day.date);
-              const me = summarizePerson(day.myPrimaryBlocks, day.myBaseDayOffKind);
+              const me = summarizePerson(day.myPrimaryBlocks, day.myBaseDayOffKind, myLeaveColor);
               const partner = summarizePerson(day.partnerPrimaryBlocks);
               const myStyle = getShiftColorStyle(me.color);
               const pStyle = getShiftColorStyle(partner.color);
@@ -422,7 +425,7 @@ export const CombinedTogetherCalendar: React.FC<Props> = ({
             <div className="grid grid-cols-7 gap-1">
               {weekStripDays.map((day) => {
                 const { shortLetter, dayNum } = formatDayHeader(day.date);
-                const me = summarizePerson(day.myPrimaryBlocks, day.myBaseDayOffKind);
+                const me = summarizePerson(day.myPrimaryBlocks, day.myBaseDayOffKind, myLeaveColor);
                 const partner = summarizePerson(day.partnerPrimaryBlocks);
                 const myStyle = getShiftColorStyle(me.color);
                 const pStyle = getShiftColorStyle(partner.color);
@@ -652,7 +655,7 @@ export const CombinedTogetherCalendar: React.FC<Props> = ({
                   return <div key={`pad-${idx}`} className="h-[52px]" />;
                 }
                 const { dayNum } = formatDayHeader(day.date);
-                const me = summarizePerson(day.myPrimaryBlocks, day.myBaseDayOffKind);
+                const me = summarizePerson(day.myPrimaryBlocks, day.myBaseDayOffKind, myLeaveColor);
                 const partner = summarizePerson(day.partnerPrimaryBlocks);
                 const myStyle = getShiftColorStyle(me.color);
                 const pStyle = getShiftColorStyle(partner.color);
@@ -715,7 +718,7 @@ export const CombinedTogetherCalendar: React.FC<Props> = ({
         <div className="space-y-1.5">
           {days.slice(0, 14).map((day) => {
             const { weekday, dayNum } = formatDayHeader(day.date);
-            const me = summarizePerson(day.myPrimaryBlocks, day.myBaseDayOffKind);
+            const me = summarizePerson(day.myPrimaryBlocks, day.myBaseDayOffKind, myLeaveColor);
             const partner = summarizePerson(day.partnerPrimaryBlocks);
             const myStyle = getShiftColorStyle(me.color);
             const pStyle = getShiftColorStyle(partner.color);
@@ -797,7 +800,7 @@ export const CombinedTogetherCalendar: React.FC<Props> = ({
           <div className="divide-y divide-slate-900/[0.05] dark:divide-white/[0.06]">
             {days.slice(0, 14).map((day) => {
               const { weekday, dayNum } = formatDayHeader(day.date);
-              const me = summarizePerson(day.myPrimaryBlocks, day.myBaseDayOffKind);
+              const me = summarizePerson(day.myPrimaryBlocks, day.myBaseDayOffKind, myLeaveColor);
               const partner = summarizePerson(day.partnerPrimaryBlocks);
               const myStyle = getShiftColorStyle(me.color);
               const pStyle = getShiftColorStyle(partner.color);

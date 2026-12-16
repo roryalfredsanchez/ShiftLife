@@ -85,6 +85,7 @@ import {
   type CandidateSwapChange,
 } from '../utils/togetherEngine';
 import { CombinedTogetherCalendar } from './CombinedTogetherCalendar';
+import { resolveAnnualLeaveColor } from '../utils/shiftColors';
 import { CrewDutyAndImportModal } from './CrewDutyAndImportModal';
 import { InfoTip } from './InfoTip';
 import { PartnerPrivacyPreview } from './PartnerPrivacyPreview';
@@ -1464,6 +1465,7 @@ export const TogetherView: React.FC<Props> = ({
               onPrevRange={() => setCalendarOffsetDays((d) => d - calendarRangeDays)}
               onTodayRange={() => setCalendarOffsetDays(0)}
               onNextRange={() => setCalendarOffsetDays((d) => d + calendarRangeDays)}
+              myLeaveColor={resolveAnnualLeaveColor(myRosterCodes, myShiftTypes)}
             />
           </div>
 

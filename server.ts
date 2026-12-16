@@ -628,35 +628,89 @@ function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-// Fast vision OCR model first (completes a full month in ~4-6s with high free-tier quota);
-// gemini-4-hydrogen stays as automatic fallback if the first model hits a transient issue.
-const ROSTER_SCAN_MODELS: Array<{
+// Fast vision OCR model first (Interactions API + compact JSON completes a full month in ~5-15s);
+// gemini-4-hydrogen stays as automatic fallback if the first model fails after retry or hits quota.
+type ScanThinkingLevel = 'minimal' | 'low' | 'medium' | 'high';
+
+interface ModelRetryConfig<L = ThinkingLevel | ScanThinkingLevel> {
   model: string;
-  thinkingLevel: ThinkingLevel;
+  thinkingLevel: L;
   timeoutMs: number;
-}> = [
-  { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 40_000 },
-  { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, timeoutMs: 45_000 },
+  maxAttempts?: number;
+}
+
+const ROSTER_SCAN_MODELS: Array<ModelRetryConfig<ScanThinkingLevel>> = [
+  { model: 'gemini-3.5-flash-lite', thinkingLevel: 'minimal', timeoutMs: 50_000, maxAttempts: 2 },
+  { model: 'gemini-4-hydrogen', thinkingLevel: 'low', timeoutMs: 30_000, maxAttempts: 1 },
 ];
 
-async function generateWithTimeoutAndRetries<T>(params: {
-  models: Array<{ model: string; thinkingLevel: ThinkingLevel; timeoutMs: number }>;
+function extractJsonObjectFromText(raw: string): Record<string, unknown> {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error('AI_EMPTY_RESPONSE');
+  }
+  const unfenced = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  try {
+    const parsed = JSON.parse(unfenced);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Try extracting the outermost JSON object if extra text surrounded it
+  }
+  const firstBrace = unfenced.indexOf('{');
+  const lastBrace = unfenced.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    try {
+      const parsed = JSON.parse(unfenced.slice(firstBrace, lastBrace + 1));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Fall through to AI_INVALID_JSON
+    }
+  }
+  throw new Error('AI_INVALID_JSON');
+}
+
+interface AttemptFailureRecord {
+  model: string;
+  kind: GeminiErrorKind;
+  ms: number;
+  err: string;
+}
+
+class GeminiAllAttemptsError extends Error {
+  readonly causeErr: unknown;
+  readonly history: AttemptFailureRecord[];
+  constructor(causeErr: unknown, history: AttemptFailureRecord[]) {
+    super(causeErr instanceof Error ? causeErr.message : String(causeErr ?? 'AI request failed'));
+    this.name = 'GeminiAllAttemptsError';
+    this.causeErr = causeErr;
+    this.history = history;
+  }
+}
+
+async function generateWithTimeoutAndRetries<T, L = ThinkingLevel | ScanThinkingLevel>(params: {
+  models: Array<ModelRetryConfig<L>>;
   context: 'scanner' | 'assistant';
-  runModel: (
-    cfg: { model: string; thinkingLevel: ThinkingLevel; timeoutMs: number },
-    abortSignal: AbortSignal
-  ) => Promise<T>;
+  runModel: (cfg: ModelRetryConfig<L>, abortSignal: AbortSignal) => Promise<T>;
 }): Promise<{ result: T; modelUsed: string; attempts: number }> {
   const backoffDelaysMs = [1200, 2500];
   let lastError: unknown = null;
   let totalAttempts = 0;
+  const history: AttemptFailureRecord[] = [];
 
   for (let mIdx = 0; mIdx < params.models.length; mIdx++) {
     const modelCfg = params.models[mIdx];
-    const maxAttemptsForModel = 2;
+    const maxAttemptsForModel = modelCfg.maxAttempts ?? 2;
 
     for (let attempt = 1; attempt <= maxAttemptsForModel; attempt++) {
       totalAttempts++;
+      const attemptStarted = Date.now();
       const abortController = new AbortController();
       let timedOut = false;
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
@@ -676,27 +730,40 @@ async function generateWithTimeoutAndRetries<T>(params: {
         const normalizedErr = timedOut ? new Error('AI_TIMEOUT') : err;
         lastError = normalizedErr;
         const classified = classifyGeminiError(normalizedErr, params.context);
+        history.push({
+          model: modelCfg.model,
+          kind: classified.kind,
+          ms: Date.now() - attemptStarted,
+          err: classified.rawSummary.slice(0, 140),
+        });
         const hasFallbackModel = mIdx < params.models.length - 1;
 
         // Account-wide fatal errors (invalid API key or depleted credits) — stop immediately
         if (!classified.retryable && !classified.canTryNextModel) {
-          throw normalizedErr;
+          throw new GeminiAllAttemptsError(normalizedErr, history);
         }
 
-        // Per-model quota limit, 404, or timeout — move immediately to the next model without wasting retries
-        if (!classified.retryable || timedOut) {
+        // Per-model quota limit or 404 — move immediately to the next model without wasting retries
+        if (!classified.retryable) {
           if (hasFallbackModel) {
             console.info(
               `[gemini:${params.context}] ${modelCfg.model} unavailable (${classified.kind}), trying fallback model`
             );
             break;
           }
-          throw normalizedErr;
+          throw new GeminiAllAttemptsError(normalizedErr, history);
         }
 
         if (attempt < maxAttemptsForModel) {
           const delay = backoffDelaysMs[Math.min(attempt - 1, backoffDelaysMs.length - 1)];
+          console.info(
+            `[gemini:${params.context}] ${modelCfg.model} attempt ${attempt} failed (${classified.kind}), retrying in ${delay}ms`
+          );
           await sleepMs(delay);
+        } else if (hasFallbackModel) {
+          console.info(
+            `[gemini:${params.context}] ${modelCfg.model} exhausted retries (${classified.kind}), trying fallback model`
+          );
         }
       } finally {
         if (timeoutId !== undefined) clearTimeout(timeoutId);
@@ -704,7 +771,7 @@ async function generateWithTimeoutAndRetries<T>(params: {
     }
   }
 
-  throw lastError ?? new Error('AI service failed after retries.');
+  throw new GeminiAllAttemptsError(lastError ?? new Error('AI service failed after retries.'), history);
 }
 
 async function parseRosterScreenshotWithGemini(params: {
@@ -722,7 +789,7 @@ async function parseRosterScreenshotWithGemini(params: {
       ? params.knownCodes
           .map(
             (c) =>
-              `- ${c.code}: label="${c.label}", category=${c.shiftCategory}, isOff=${c.isOff}, isAnnualLeave=${Boolean(c.isAnnualLeave)}, away=${c.isAwayFromHome}, times=${c.startTime || 'none'}-${c.endTime || 'none'}`
+              `- ${c.code}: label="${c.label}", cat=${c.shiftCategory}, off=${c.isOff}, leave=${Boolean(c.isAnnualLeave)}, away=${c.isAwayFromHome}, times=${c.startTime || 'none'}-${c.endTime || 'none'}`
           )
           .join('\n')
       : 'None taught yet.';
@@ -730,154 +797,69 @@ async function parseRosterScreenshotWithGemini(params: {
   const leaveCodesLine = params.leaveCodes.join(', ');
 
   const systemInstruction = [
-    'You extract work shifts, duties, annual leave, and multi-day trips from screenshots of shift schedules or cabin/flight crew rosters.',
-    'Privacy rule: Extract ONLY dates, times, time zone hints, roster codes, and a simple short label (for example "Early", "Night", "Standby", "Annual Leave", "LHR-JFK trip"). NEVER extract employee names, staff numbers, pay rates, emails, URLs, or personal notes.',
-    `Annual leave rule: ALWAYS extract days marked with any annual leave code (${leaveCodesLine}) or explicit "Annual Leave" / "Holiday" text! Set rawCode to the printed code (e.g. "AL"), label="Annual Leave", isOff=true, shiftCategory="off", startTime="", endTime="", and do NOT flag "unknown_code" or "time" for recognised leave codes.`,
-    'Accuracy rule: Never silently guess without flagging. Whenever anything is missing, ambiguous, or unreadable, include the matching flag in `uncertainties`:',
-    '- "date": year or month was not clearly visible on the screenshot, or day number was clipped/ambiguous.',
-    '- "time": start or end time was missing, blurry, partially cut off, or inferred rather than printed.',
-    '- "timezone": screenshot did not explicitly state UTC/Z vs local time, or showed mixed airport/local time zones.',
-    '- "unknown_code": a short roster code (such as E1, L2, N, SBY, RDO, TRG, etc.) appeared without explicit times and is NOT listed in the user\'s learned roster codes or annual leave codes.',
-    'Colour-coding rule: If the roster image visibly colour-codes cells, badges, bars, or text by shift type, set `detectedColor` to the closest palette match: "sky" (light blue/cyan), "indigo" (dark blue/navy), "emerald" (green), "amber" (yellow/orange/gold), "rose" (red/pink), "violet" (purple/magenta), "teal" (turquoise/sea-green), or "slate" (grey). If the image is plain/uncoloured, set `detectedColor` to "".',
-    'For multi-day crew trips / layovers / nightstops, set kind="trip", isAwayFromHome=true, shiftCategory="travel", startDate=departure date, endDate=return date.',
-    'For overnight shifts crossing midnight, set endDate to the next calendar day.',
-    'Skip purely blank calendar cells, but include explicit annual leave days and OFF / Rest days with a roster code or explicit OFF marker so the user can review them.',
-    'Keep JSON compact: omit optional fields (detectedTimeZone, detectedColor, uncertainties, uncertaintyNote, endDate when same as startDate) if empty or default.',
+    'Extract work shifts, duties, annual leave, and multi-day trips from screenshots of shift schedules or crew rosters.',
+    'Privacy: Extract ONLY dates, times, time zone hints, roster codes, and short shift labels (e.g. "Early", "Night", "Standby", "Annual Leave", "LHR-JFK trip"). NEVER extract names, staff IDs, pay, emails, URLs, or personal notes.',
+    `Annual leave: ALWAYS extract days with any leave code (${leaveCodesLine}) or "Annual Leave"/"Holiday" text with c=<printed code>, l="Annual Leave", off=true, cat="off", and NO "unknown_code"/"time" uncertainty.`,
+    'Uncertainties array `u`: include "date" if year/month/day is unclear; "time" if start/end time is missing/blurry; "timezone" if UTC vs local is unclear; "unknown_code" if an untaught short code has no printed times.',
+    'Colour `col`: if visibly colour-coded, set to closest of "sky","indigo","emerald","amber","rose","violet","teal","slate"; otherwise omit.',
+    'Multi-day trips/layovers: set k="trip", aw=true, cat="travel", d=departure date, ed=return date. Overnight shifts crossing midnight: set ed to next day.',
+    'Skip purely blank calendar cells, but include explicit annual leave and coded OFF/Rest days.',
+    'Return ONLY a single compact valid JSON object (no markdown, no explanation) with this exact shape:',
+    '{"tz":"header TZ or omit","m":"YYYY-MM or omit","e":[{"d":"YYYY-MM-DD","ed":"YYYY-MM-DD if != d","c":"code","l":"short label","s":"HH:MM","en":"HH:MM","tz":"entry TZ","k":"trip","cat":"day|night|swing|on_call|travel|off","off":true,"aw":true,"col":"palette","u":["time"],"un":"short note"}]}',
+    'IMPORTANT: To stay fast, OMIT any field that is empty, false, empty array, k="shift", or ed equal to d.',
   ].join('\n');
 
   const promptText = [
-    `User home time zone: ${params.homeTimeZone}`,
-    `Reference month/year if the screenshot omits year or month: ${params.referenceYearMonth}`,
-    `Recognised annual leave codes (extract every matching day with its rawCode and label="Annual Leave"): ${leaveCodesLine}`,
-    '',
-    'User-taught roster codes (apply these automatically when matched):',
+    `Home TZ: ${params.homeTimeZone}`,
+    `Fallback month/year if omitted on image: ${params.referenceYearMonth}`,
+    `Annual leave codes: ${leaveCodesLine}`,
+    'Taught codes:',
     knownCodesBlock,
-    '',
-    'Extract every visible shift, duty, annual leave day, trip, or coded day from this roster screenshot into the JSON schema.',
+    'Extract every visible shift, annual leave day, trip, or coded day into the compact JSON object.',
   ].join('\n');
 
-  const { result: response, modelUsed, attempts } = await generateWithTimeoutAndRetries({
+  const { result: parsed, modelUsed, attempts } = await generateWithTimeoutAndRetries({
     models: ROSTER_SCAN_MODELS,
     context: 'scanner',
-    runModel: ({ model, thinkingLevel }, abortSignal) =>
-      ai.models.generateContent({
-        model,
-        contents: {
-          parts: [
+    runModel: async ({ model, thinkingLevel }, abortSignal) => {
+      const interaction = await ai.interactions.create(
+        {
+          model,
+          store: false,
+          system_instruction: systemInstruction,
+          input: [
             {
-              inlineData: {
-                mimeType: params.mimeType,
-                data: params.base64Data,
-              },
+              type: 'image',
+              mime_type: params.mimeType,
+              data: params.base64Data,
             },
-            { text: promptText },
+            {
+              type: 'text',
+              text: promptText,
+            },
           ],
-        },
-        config: {
-          abortSignal,
-          systemInstruction,
-          thinkingConfig: { thinkingLevel },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              detectedTimeZoneHint: {
-                type: Type.STRING,
-                description:
-                  'Explicit time zone shown in the screenshot header (e.g. "UTC", "Europe/London", "Local") or empty string if none shown.',
-              },
-              detectedMonthHint: {
-                type: Type.STRING,
-                description: 'Visible month/year header if shown (e.g. "2026-12") or empty string.',
-              },
-              entries: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    rawCode: {
-                      type: Type.STRING,
-                      description: 'Exact roster code printed (e.g. E1, N, SBY, BA117, OFF) or empty string.',
-                    },
-                    label: {
-                      type: Type.STRING,
-                      description: 'Short simple human-readable label only (max 60 chars).',
-                    },
-                    startDate: {
-                      type: Type.STRING,
-                      description: 'Start date in YYYY-MM-DD format.',
-                    },
-                    startTime: {
-                      type: Type.STRING,
-                      description: 'Start time in 24-hour HH:MM format, or empty string if unknown/off.',
-                    },
-                    endDate: {
-                      type: Type.STRING,
-                      description: 'End date in YYYY-MM-DD format.',
-                    },
-                    endTime: {
-                      type: Type.STRING,
-                      description: 'End time in 24-hour HH:MM format, or empty string if unknown/off.',
-                    },
-                    detectedTimeZone: {
-                      type: Type.STRING,
-                      description:
-                        'Time zone for this entry ("UTC", IANA zone like "Europe/London", or "" if not explicitly shown).',
-                    },
-                    kind: {
-                      type: Type.STRING,
-                      description: '"shift" or "trip"',
-                    },
-                    shiftCategory: {
-                      type: Type.STRING,
-                      description: '"day", "night", "swing", "on_call", "travel", or "off"',
-                    },
-                    isOff: {
-                      type: Type.BOOLEAN,
-                    },
-                    isAwayFromHome: {
-                      type: Type.BOOLEAN,
-                    },
-                    detectedColor: {
-                      type: Type.STRING,
-                      description:
-                        'Closest colour if the roster image visibly colour-codes this shift: "sky", "indigo", "emerald", "amber", "rose", "violet", "teal", "slate", or "" if not colour-coded.',
-                    },
-                    uncertainties: {
-                      type: Type.ARRAY,
-                      items: { type: Type.STRING },
-                      description: 'Zero or more of: "date", "time", "timezone", "unknown_code".',
-                    },
-                    uncertaintyNote: {
-                      type: Type.STRING,
-                      description: 'Short plain-English explanation of what is uncertain, or empty string.',
-                    },
-                  },
-                  required: ['label', 'startDate', 'shiftCategory'],
-                },
-              },
-            },
-            required: ['entries'],
+          generation_config: {
+            thinking_level: thinkingLevel,
+            max_output_tokens: 8192,
+          },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
           },
         },
-      }),
+        { signal: abortSignal }
+      );
+
+      // Parse & validate inside runModel so malformed/empty JSON triggers automatic retry
+      return extractJsonObjectFromText(interaction.output_text ?? '');
+    },
   });
 
-  const rawJson = (response.text ?? '').trim();
-  if (!rawJson) {
-    throw new Error('AI_EMPTY_RESPONSE');
-  }
-
-  let parsed: {
-    detectedTimeZoneHint?: string;
-    detectedMonthHint?: string;
-    entries?: Array<Record<string, unknown>>;
-  };
-  try {
-    parsed = JSON.parse(rawJson);
-  } catch {
-    throw new Error('AI_INVALID_JSON');
-  }
+  const rawEntries = Array.isArray(parsed.e)
+    ? (parsed.e as Array<Record<string, unknown>>)
+    : Array.isArray(parsed.entries)
+      ? (parsed.entries as Array<Record<string, unknown>>)
+      : [];
 
   const allowedUnc = new Set(['date', 'time', 'timezone', 'unknown_code']);
   const allowedCat = new Set(['day', 'night', 'swing', 'on_call', 'travel', 'off']);
@@ -978,76 +960,94 @@ async function parseRosterScreenshotWithGemini(params: {
     return { hhmm: '', rolledNextDay: false };
   };
 
-  const cleanEntries = Array.isArray(parsed.entries)
-    ? parsed.entries.slice(0, 120).map((e) => {
-        const rawCode = String(e.rawCode || '')
-          .trim()
-          .toUpperCase()
-          .replace(/[^A-Z0-9_/+\-. ]/g, '')
-          .slice(0, 24);
-        const label = sanitizeSimpleServerLabel(String(e.label || rawCode || 'Duty'));
-        const startDate = normalizeIsoDate(e.startDate);
-        let endDate = normalizeIsoDate(e.endDate) || startDate;
-        const startNorm = normalizeTime(e.startTime, false);
-        const endNorm = normalizeTime(e.endTime, true);
-        const startTime = startNorm.hhmm;
-        const endTime = endNorm.hhmm;
-        const detectedTimeZone = String(e.detectedTimeZone || '').trim().slice(0, 60);
-        const kind = e.kind === 'trip' ? 'trip' : 'shift';
-        const shiftCategory =
-          typeof e.shiftCategory === 'string' && allowedCat.has(e.shiftCategory)
-            ? e.shiftCategory
-            : e.isOff
-              ? 'off'
-              : kind === 'trip'
-                ? 'travel'
-                : 'day';
-        const isOff = Boolean(e.isOff) || shiftCategory === 'off';
-        if (!isOff && startDate && startTime && endTime) {
-          if (
-            endDate < startDate ||
-            (endDate === startDate && (endNorm.rolledNextDay || endTime <= startTime))
-          ) {
-            endDate = addIsoDay(startDate);
-          }
-        }
-        const rawColor = String(e.detectedColor || '')
-          .trim()
-          .toLowerCase();
-        const detectedColor = allowedColors.has(rawColor) ? rawColor : '';
-        const uncertainties = Array.isArray(e.uncertainties)
-          ? Array.from(
-              new Set(
-                e.uncertainties
-                  .map((u) => String(u).trim().toLowerCase())
-                  .filter((u) => allowedUnc.has(u))
-              )
-            )
-          : [];
-        const uncertaintyNote = String(e.uncertaintyNote || '').trim().slice(0, 200);
+  const cleanEntries = rawEntries.slice(0, 120).map((e) => {
+    const rawCodeVal = e.c ?? e.rawCode ?? '';
+    const labelVal = e.l ?? e.label ?? rawCodeVal ?? 'Duty';
+    const startDateVal = e.d ?? e.startDate;
+    const endDateVal = e.ed ?? e.endDate;
+    const startTimeVal = e.s ?? e.startTime;
+    const endTimeVal = e.en ?? e.endTime;
+    const tzVal = e.tz ?? e.detectedTimeZone ?? '';
+    const kindVal = e.k ?? e.kind;
+    const catVal = e.cat ?? e.shiftCategory;
+    const offVal = e.off ?? e.isOff;
+    const awayVal = e.aw ?? e.isAwayFromHome;
+    const colVal = e.col ?? e.detectedColor ?? '';
+    const uncVal = e.u ?? e.uncertainties;
+    const uncNoteVal = e.un ?? e.uncertaintyNote ?? '';
 
-        return {
-          rawCode,
-          label,
-          startDate,
-          startTime,
-          endDate,
-          endTime,
-          detectedTimeZone,
-          kind,
-          shiftCategory,
-          isOff,
-          isAwayFromHome: Boolean(e.isAwayFromHome) || kind === 'trip',
-          detectedColor,
-          uncertainties,
-          uncertaintyNote,
-        };
-      })
-    : [];
+    const rawCode = String(rawCodeVal)
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9_/+\-. ]/g, '')
+      .slice(0, 24);
+    const label = sanitizeSimpleServerLabel(String(labelVal || rawCode || 'Duty'));
+    const startDate = normalizeIsoDate(startDateVal);
+    let endDate = normalizeIsoDate(endDateVal) || startDate;
+    const startNorm = normalizeTime(startTimeVal, false);
+    const endNorm = normalizeTime(endTimeVal, true);
+    const startTime = startNorm.hhmm;
+    const endTime = endNorm.hhmm;
+    const detectedTimeZone = String(tzVal).trim().slice(0, 60);
+    const kind = kindVal === 'trip' ? 'trip' : 'shift';
+    const shiftCategory =
+      typeof catVal === 'string' && allowedCat.has(catVal)
+        ? catVal
+        : offVal
+          ? 'off'
+          : kind === 'trip'
+            ? 'travel'
+            : 'day';
+    const isOff = Boolean(offVal) || shiftCategory === 'off';
+    if (!isOff && startDate && startTime && endTime) {
+      if (
+        endDate < startDate ||
+        (endDate === startDate && (endNorm.rolledNextDay || endTime <= startTime))
+      ) {
+        endDate = addIsoDay(startDate);
+      }
+    }
+    const rawColor = String(colVal).trim().toLowerCase();
+    const detectedColor = allowedColors.has(rawColor) ? rawColor : '';
+    const uncertainties = Array.isArray(uncVal)
+      ? Array.from(
+          new Set(
+            uncVal
+              .map((u) => String(u).trim().toLowerCase())
+              .filter((u) => allowedUnc.has(u))
+          )
+        )
+      : [];
+    const uncertaintyNote = String(uncNoteVal).trim().slice(0, 200);
+
+    return {
+      rawCode,
+      label,
+      startDate,
+      startTime,
+      endDate,
+      endTime,
+      detectedTimeZone,
+      kind,
+      shiftCategory,
+      isOff,
+      isAwayFromHome: Boolean(awayVal) || kind === 'trip',
+      detectedColor,
+      uncertainties,
+      uncertaintyNote,
+    };
+  });
+
+  const detectedTimeZoneHint = String(parsed.tz ?? parsed.detectedTimeZoneHint ?? '')
+    .trim()
+    .slice(0, 60);
+  const detectedMonthHint = String(parsed.m ?? parsed.detectedMonthHint ?? '')
+    .trim()
+    .slice(0, 20);
 
   return {
-    detectedTimeZoneHint: String(parsed.detectedTimeZoneHint || '').trim().slice(0, 60),
-    detectedMonthHint: String(parsed.detectedMonthHint || '').trim().slice(0, 20),
+    detectedTimeZoneHint,
+    detectedMonthHint,
     entries: cleanEntries,
     modelUsed,
     attempts,
@@ -1133,16 +1133,15 @@ async function startServer() {
       });
       res.status(200).json(result);
     } catch (err) {
-      const classified = classifyGeminiError(err, 'scanner');
-      console.error('[roster-screenshot] scan failed', {
-        modelsTried: ROSTER_SCAN_MODELS.map((m) => m.model),
-        mimeType,
-        bytes: decoded.length,
-        latencyMs: Date.now() - startedAt,
-        errorKind: classified.kind,
-        retryable: classified.retryable,
-        error: classified.rawSummary,
-      });
+      const rootErr = err instanceof GeminiAllAttemptsError ? err.causeErr : err;
+      const history = err instanceof GeminiAllAttemptsError ? err.history : [];
+      const classified = classifyGeminiError(rootErr, 'scanner');
+      const historySummary = history
+        .map((h) => `${h.model}:${h.kind}(${h.ms}ms:${h.err})`)
+        .join(' | ');
+      console.error(
+        `[roster-screenshot] scan failed kind=${classified.kind} mime=${mimeType} bytes=${decoded.length} latencyMs=${Date.now() - startedAt} attempts=[${historySummary || classified.rawSummary}]`
+      );
       res.status(classified.httpStatus).json({
         error: classified.userMessage,
         errorType: classified.kind,
